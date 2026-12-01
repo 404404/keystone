@@ -1,0 +1,575 @@
+"""Low-RAM / resource-tuning toggles: CLIP quantization, lazy text encoder, analyzer width cap."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import types
+from io import BytesIO
+from pathlib import Path
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from keystone import embedder as embedder_mod
+from keystone.aiport import AiPortService, PairedCameraState, analyzer_video_filter
+from keystone.aiport_detector import (
+    SmartDetectTracker,
+    SmartZone,
+    SnapshotRingBuffer,
+    YoloxDetector,
+    crop_detection_jpeg,
+)
+from keystone.config import Config, EmbeddingsConfig, load_config
+from keystone.embedder import (
+    CLIP_DIM,
+    CLIP_QUANTIZATIONS,
+    ClipOnnxEmbedder,
+    clip_model_files,
+    normalize_quantization,
+)
+
+# ---------------------------------------------------------------------------
+# Config parsing & validation
+# ---------------------------------------------------------------------------
+
+
+def test_resource_tuning_defaults_are_backward_compatible(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state").resolve_defaults()
+    assert cfg.embeddings.quantization == "fp32"  # existing installs keep vision_model.onnx
+    assert cfg.embeddings.lazy_text_model is True
+    assert cfg.embeddings.text_model_idle_unload_seconds == 0
+    assert cfg.aiport.analyze_max_width == 960  # identical to the old hardcoded scale=960
+
+
+def test_resource_tuning_yaml_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    cfg_file = tmp_path / "keystone.yaml"
+    cfg_file.write_text(
+        f"""
+state_dir: {tmp_path / "state"}
+device:
+  advertise_ip: 127.0.0.1
+embeddings:
+  quantization: INT8
+  lazy_text_model: false
+  text_model_idle_unload_seconds: 600
+aiport:
+  analyze_max_width: 641
+""",
+        encoding="utf-8",
+    )
+    for name in (
+        "KEYSTONE_EMBEDDINGS_QUANTIZATION",
+        "KEYSTONE_EMBEDDINGS_LAZY_TEXT_MODEL",
+        "KEYSTONE_EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS",
+        "KEYSTONE_AIPORT_ANALYZE_MAX_WIDTH",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    cfg = load_config(cfg_file)
+    assert cfg.embeddings.quantization == "int8"
+    assert cfg.embeddings.lazy_text_model is False
+    assert cfg.embeddings.text_model_idle_unload_seconds == 600
+    assert cfg.aiport.analyze_max_width == 640  # rounded down to an even width
+
+    monkeypatch.setenv("KEYSTONE_EMBEDDINGS_QUANTIZATION", "float16")
+    monkeypatch.setenv("KEYSTONE_EMBEDDINGS_LAZY_TEXT_MODEL", "yes")
+    monkeypatch.setenv("KEYSTONE_EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS", "120")
+    monkeypatch.setenv("KEYSTONE_AIPORT_ANALYZE_MAX_WIDTH", "416")
+    cfg = load_config(cfg_file)
+    assert cfg.embeddings.quantization == "fp16"
+    assert cfg.embeddings.lazy_text_model is True
+    assert cfg.embeddings.text_model_idle_unload_seconds == 120
+    assert cfg.aiport.analyze_max_width == 416
+
+
+@pytest.mark.parametrize(
+    ("section", "attr", "value", "match"),
+    [
+        ("embeddings", "quantization", "int4", "quantization"),
+        ("embeddings", "quantization", "quantized", "quantization"),
+        ("embeddings", "text_model_idle_unload_seconds", -1, "idle_unload"),
+        ("aiport", "analyze_max_width", 319, "analyze_max_width"),
+        ("aiport", "analyze_max_width", 0, "analyze_max_width"),
+    ],
+)
+def test_resource_tuning_rejects_invalid_values(tmp_path: Path, section, attr, value, match):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.device.advertise_ip = "127.0.0.1"
+    setattr(getattr(cfg, section), attr, value)
+    with pytest.raises(ValueError, match=match):
+        cfg.resolve_defaults()
+
+
+def test_quantization_names_and_file_selection():
+    assert normalize_quantization("FP32") == "fp32"
+    assert normalize_quantization("") == "fp32"
+    assert normalize_quantization("float16") == "fp16"
+    expected = {
+        "fp32": ("onnx/text_model.onnx", "onnx/vision_model.onnx"),
+        "fp16": ("onnx/text_model_fp16.onnx", "onnx/vision_model_fp16.onnx"),
+        "int8": ("onnx/text_model_int8.onnx", "onnx/vision_model_int8.onnx"),
+        "uint8": ("onnx/text_model_uint8.onnx", "onnx/vision_model_uint8.onnx"),
+        "q4": ("onnx/text_model_q4.onnx", "onnx/vision_model_q4.onnx"),
+        "q4f16": ("onnx/text_model_q4f16.onnx", "onnx/vision_model_q4f16.onnx"),
+    }
+    assert set(expected) == set(CLIP_QUANTIZATIONS)
+    for quant, (text_rel, vision_rel) in expected.items():
+        assert clip_model_files(quant) == ("tokenizer.json", text_rel, vision_rel)
+
+
+# ---------------------------------------------------------------------------
+# ClipOnnxEmbedder with a fake onnxruntime / tokenizers
+# ---------------------------------------------------------------------------
+
+
+class _FakeOrt:
+    """Minimal onnxruntime stand-in that records which model files get loaded."""
+
+    def __init__(self, load_delay: float = 0.0) -> None:
+        self.loads: list[str] = []
+        self.load_delay = load_delay
+        self._mu = threading.Lock()
+        fake = self
+
+        class SessionOptions:
+            intra_op_num_threads = 1
+            log_severity_level = 0
+
+        class _Input:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+        class InferenceSession:
+            def __init__(self, path: str, opts=None, providers=None) -> None:
+                if fake.load_delay:
+                    time.sleep(fake.load_delay)
+                with fake._mu:
+                    fake.loads.append(Path(path).name)
+                self.path = path
+                self.is_text = Path(path).name.startswith("text_model")
+
+            def get_providers(self) -> list[str]:
+                return ["CPUExecutionProvider"]
+
+            def get_inputs(self):
+                return [_Input("input_ids"), _Input("attention_mask")] if self.is_text else [
+                    _Input("pixel_values")
+                ]
+
+            def run(self, outputs, inputs):
+                if self.is_text:
+                    vec = np.zeros((1, CLIP_DIM), dtype=np.float32)
+                    vec[0, int(inputs["input_ids"].sum()) % CLIP_DIM] = 1.0
+                    return [vec]
+                n = inputs["pixel_values"].shape[0]
+                return [np.ones((n, CLIP_DIM), dtype=np.float32)]
+
+        self.module = types.SimpleNamespace(
+            SessionOptions=SessionOptions,
+            InferenceSession=InferenceSession,
+            get_available_providers=lambda: ["CPUExecutionProvider"],
+        )
+
+
+class _FakeTokenizer:
+    @classmethod
+    def from_file(cls, path: str) -> _FakeTokenizer:
+        return cls()
+
+    def no_padding(self) -> None:
+        pass
+
+    def enable_truncation(self, n: int) -> None:
+        pass
+
+    def encode(self, text: str):
+        return types.SimpleNamespace(ids=[49406, *[ord(c) for c in text[:20]], 49407])
+
+
+def _install_fakes(monkeypatch: pytest.MonkeyPatch, load_delay: float = 0.0) -> _FakeOrt:
+    fake = _FakeOrt(load_delay)
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake.module)
+    monkeypatch.setitem(sys.modules, "tokenizers", types.SimpleNamespace(Tokenizer=_FakeTokenizer))
+    return fake
+
+
+def _seed_model_dir(model_dir: Path, quantization: str, *, skip_text: bool = False) -> None:
+    for rel in clip_model_files(quantization):
+        if skip_text and rel.startswith("onnx/text_model"):
+            continue
+        target = model_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"x")
+
+
+def _jpeg(size: tuple[int, int] = (64, 48)) -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", size, (10, 120, 200)).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("quantization", ["fp32", "int8", "fp16"])
+async def test_lazy_text_model_loads_vision_only_then_text_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quantization: str
+):
+    fake = _install_fakes(monkeypatch, load_delay=0.05)
+    model_dir = tmp_path / "clip"
+    _seed_model_dir(model_dir, quantization)
+    emb = ClipOnnxEmbedder(
+        EmbeddingsConfig(model_dir=str(model_dir), quantization=quantization, lazy_text_model=True)
+    )
+    suffix = CLIP_QUANTIZATIONS[quantization]
+
+    await emb.prepare()
+    assert fake.loads == [f"vision_model{suffix}.onnx"]
+    assert emb.text_model_loaded is False
+    assert emb.status()["textModelLoaded"] is False
+    assert emb.status()["quantization"] == quantization
+
+    # Image embedding (event processing path) never touches the text encoder
+    [vec] = await emb.embed_image_crops(_jpeg(), [(0.0, 0.0, 1.0, 1.0)])
+    assert len(vec) == CLIP_DIM
+    assert fake.loads == [f"vision_model{suffix}.onnx"]
+
+    # 25 concurrent Find Anything / reverification queries -> exactly one text load
+    results = await asyncio.gather(*(emb.embed_text(f"query {i}") for i in range(25)))
+    assert all(len(r) == CLIP_DIM and math.isclose(sum(v * v for v in r), 1.0) for r in results)
+    assert fake.loads.count(f"text_model{suffix}.onnx") == 1
+    assert emb.text_model_loads == 1
+    assert emb.status()["textModelLoaded"] is True
+
+    await emb.embed_text("again")
+    assert emb.text_model_loads == 1
+    await emb.close()
+
+
+async def test_eager_text_model_when_lazy_disabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    fake = _install_fakes(monkeypatch)
+    model_dir = tmp_path / "clip"
+    _seed_model_dir(model_dir, "int8")
+    emb = ClipOnnxEmbedder(
+        EmbeddingsConfig(model_dir=str(model_dir), quantization="int8", lazy_text_model=False)
+    )
+    await emb.prepare()
+    assert sorted(fake.loads) == ["text_model_int8.onnx", "vision_model_int8.onnx"]
+    assert emb.text_model_loaded is True
+    await emb.embed_text("a red car")
+    assert emb.text_model_loads == 1
+
+
+async def test_prepare_downloads_text_model_even_when_lazy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """First text query must never block on a ~120-470 MB download."""
+    fake = _install_fakes(monkeypatch)
+    model_dir = tmp_path / "clip"
+    _seed_model_dir(model_dir, "int8", skip_text=True)
+    downloaded: list[str] = []
+
+    def fake_download(url: str, dest: Path) -> None:
+        downloaded.append(url)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"x")
+
+    monkeypatch.setattr(embedder_mod, "_download_file", fake_download)
+    emb = ClipOnnxEmbedder(
+        EmbeddingsConfig(model_dir=str(model_dir), quantization="int8", lazy_text_model=True)
+    )
+    await emb.prepare()
+    assert downloaded == [
+        "https://huggingface.co/Xenova/clip-vit-large-patch14/resolve/main/onnx/text_model_int8.onnx"
+    ]
+    assert fake.loads == ["vision_model_int8.onnx"]
+
+
+async def test_missing_quantized_files_fail_fast_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """An fp32 install switching to int8 with auto_download off must fail at startup."""
+    _install_fakes(monkeypatch)
+    model_dir = tmp_path / "clip"
+    _seed_model_dir(model_dir, "fp32")
+    emb = ClipOnnxEmbedder(
+        EmbeddingsConfig(model_dir=str(model_dir), quantization="int8", auto_download=False)
+    )
+    with pytest.raises(FileNotFoundError, match="quantization=int8"):
+        await emb.prepare()
+
+
+async def test_idle_unload_and_transparent_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    fake = _install_fakes(monkeypatch)
+    model_dir = tmp_path / "clip"
+    _seed_model_dir(model_dir, "int8")
+    emb = ClipOnnxEmbedder(
+        EmbeddingsConfig(
+            model_dir=str(model_dir),
+            quantization="int8",
+            lazy_text_model=True,
+            text_model_idle_unload_seconds=1,
+        )
+    )
+    emb.text_idle_unload_seconds = 0.1  # speed the test up
+    await emb.prepare()
+    first = await emb.embed_text("person at the door")
+    assert emb.text_model_loaded is True
+
+    await asyncio.sleep(0.05)
+    await emb.embed_text("still active")  # re-arms the idle timer
+    await asyncio.sleep(0.07)
+    assert emb.text_model_loaded is True  # 0.07s since last use < 0.1s
+
+    await asyncio.sleep(0.15)
+    assert emb.text_model_loaded is False
+    assert emb.text_model_unloads == 1
+    # Vision keeps working while the text encoder is unloaded
+    await emb.embed_image_crops(_jpeg(), [(0.0, 0.0, 1.0, 1.0)])
+
+    again = await emb.embed_text("person at the door")
+    assert again == first
+    assert emb.text_model_loads == 2
+    assert fake.loads.count("text_model_int8.onnx") == 2
+    await emb.close()
+
+
+async def test_idle_unload_never_breaks_in_flight_encode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _install_fakes(monkeypatch)
+    model_dir = tmp_path / "clip"
+    _seed_model_dir(model_dir, "int8")
+    emb = ClipOnnxEmbedder(
+        EmbeddingsConfig(model_dir=str(model_dir), quantization="int8", lazy_text_model=True)
+    )
+    await emb.prepare()
+    sess = await emb._acquire_text_session()
+    await emb._maybe_unload_text()  # idle window 0 -> unloads immediately
+    assert emb.text_model_loaded is False
+    # The encode that already holds `sess` still completes
+    vec = await asyncio.to_thread(emb._encode_text_sync, "late", sess)
+    assert len(vec) == CLIP_DIM
+
+
+async def test_reverification_works_with_lazy_text_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """worker._run_reverify embeds the verify prompts once via embed_text, then caches them."""
+    from keystone.worker import _VERIFY_PROMPTS
+
+    _install_fakes(monkeypatch)
+    model_dir = tmp_path / "clip"
+    _seed_model_dir(model_dir, "int8")
+    emb = ClipOnnxEmbedder(
+        EmbeddingsConfig(model_dir=str(model_dir), quantization="int8", lazy_text_model=True)
+    )
+    await emb.prepare()
+    vectors = {kind: await emb.embed_text(prompt) for kind, prompt in _VERIFY_PROMPTS.items()}
+    assert set(vectors) == set(_VERIFY_PROMPTS)
+    assert emb.text_model_loads == 1
+
+
+# ---------------------------------------------------------------------------
+# AI Port analyzer width
+# ---------------------------------------------------------------------------
+
+
+def test_analyzer_video_filter_strings():
+    assert analyzer_video_filter(1.0, 960) == "fps=1.0,scale=w='trunc(min(iw,960)/2)*2':h=-2"
+    assert analyzer_video_filter(2, 640) == "fps=2,scale=w='trunc(min(iw,640)/2)*2':h=-2"
+    assert analyzer_video_filter(1.0, 417) == "fps=1.0,scale=w='trunc(min(iw,416)/2)*2':h=-2"
+
+
+def _jpeg_size(data: bytes) -> tuple[int, int]:
+    with Image.open(BytesIO(data)) as img:
+        return img.size
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+@pytest.mark.parametrize(
+    ("src", "max_width", "expected"),
+    [
+        ("1920x1080", 960, (960, 540)),
+        ("1920x1080", 640, (640, 360)),
+        ("1920x1080", 416, (416, 234)),
+        ("640x360", 960, (640, 360)),  # no upscaling of low-res substreams
+        ("641x361", 960, (640, 360)),  # odd sources still yield even MJPEG dimensions
+    ],
+)
+def test_analyzer_filter_with_real_ffmpeg(tmp_path: Path, src: str, max_width: int, expected):
+    video = tmp_path / f"{src}.mp4"
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+         "-i", f"testsrc=size={src}:rate=5", "-t", "1", "-y", str(video)],
+        check=True,
+    )
+    out = subprocess.run(
+        ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(video), "-an",
+         "-vf", analyzer_video_filter(1.0, max_width), "-frames:v", "1", "-q:v", "4",
+         "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"],
+        capture_output=True,
+        check=True,
+    )
+    assert _jpeg_size(out.stdout) == expected
+
+
+async def test_analyzer_loop_uses_configured_width(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.device.advertise_ip = "127.0.0.1"
+    cfg.aiport.enabled = True
+    cfg.aiport.analyze_max_width = 416
+    cfg.resolve_defaults()
+
+    class _NoopDetector:
+        async def prepare(self) -> None:
+            return None
+
+        async def detect(self, image_bytes: bytes):
+            return []
+
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_NoopDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://127.0.0.1/s1")
+    cam.tracker = SmartDetectTracker(device_id="CAM1", snapshots=SnapshotRingBuffer())
+    svc._cameras["CAM1"] = cam
+    captured: list[tuple[str, ...]] = []
+
+    async def fake_exec(*args, **kwargs):
+        captured.append(args)
+        svc._cameras.pop("CAM1", None)  # end the loop after one attempt
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr("keystone.aiport.asyncio.create_subprocess_exec", fake_exec)
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=5)
+    vf = captured[0][captured[0].index("-vf") + 1]
+    assert vf == "fps=1.0,scale=w='trunc(min(iw,416)/2)*2':h=-2"
+
+
+# ---------------------------------------------------------------------------
+# Coordinate / zone / snapshot accuracy across analyzer widths
+# ---------------------------------------------------------------------------
+
+
+class _OneBoxSession:
+    """Fake YOLOX session emitting one decoded box given in *input-tensor* pixels."""
+
+    def __init__(self, box_xyxy_input: tuple[float, float, float, float], cls_id: int) -> None:
+        x1, y1, x2, y2 = box_xyxy_input
+        row = np.zeros((1, 1, 85), dtype=np.float32)
+        row[0, 0, 0] = (x1 + x2) / 2
+        row[0, 0, 1] = (y1 + y2) / 2
+        row[0, 0, 2] = math.log(x2 - x1)
+        row[0, 0, 3] = math.log(y2 - y1)
+        row[0, 0, 4] = 0.95
+        row[0, 0, 5 + cls_id] = 0.95
+        self.row = row
+
+    def run(self, outputs, feeds):
+        return [self.row.copy()]
+
+
+def _detector_for_frame(variant: str, frame_w: int, frame_h: int, box_norm, cls_id=0):
+    det = YoloxDetector(model_dir=Path("/nonexistent"), variant=variant, auto_download=False)
+    # One anchor at grid (0,0) with stride 1: decoded = raw xy, exp(raw wh)
+    det._grids = np.zeros((1, 1, 2), dtype=np.float32)
+    det._strides = np.ones((1, 1, 1), dtype=np.float32)
+    ratio = min(det.input_size / frame_w, det.input_size / frame_h)
+    nx1, ny1, nx2, ny2 = box_norm
+    det._session = _OneBoxSession(
+        (nx1 * frame_w * ratio, ny1 * frame_h * ratio, nx2 * frame_w * ratio, ny2 * frame_h * ratio),
+        cls_id,
+    )
+    return det
+
+
+def _frame(w: int, h: int) -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", (w, h), (90, 90, 90)).save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("variant", ["yolox_tiny", "yolox_m"])
+def test_detection_coordinates_and_zones_identical_across_widths(variant: str):
+    box_norm = (0.4125, 0.3, 0.5375, 0.75)  # person-sized box in camera space
+    zone = SmartZone(zone_id=2, polygon=[(400.0, 250.0), (600.0, 250.0), (600.0, 800.0), (400.0, 800.0)])
+    exclude = SmartZone(zone_id=9, polygon=[(0.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0)])
+    results = {}
+    for width in (416, 640, 960):
+        height = round(width * 9 / 16 / 2) * 2
+        det = _detector_for_frame(variant, width, height, box_norm)
+        [d] = det._detect_sync(_frame(width, height))
+        tracker = SmartDetectTracker(
+            device_id="CAM", snapshots=SnapshotRingBuffer(), zones=[zone], exclude_zones=[exclude]
+        )
+        results[width] = (d.box_1000, d.box_norm, tracker._matching_zones(d))
+        crop, cw, ch = crop_detection_jpeg(_frame(width, height), d.box_norm)
+        assert _jpeg_size(crop) == (cw, ch)
+        # Crop aspect tracks the normalized box aspect regardless of frame resolution
+        bw = (d.box_norm[2] - d.box_norm[0]) * width
+        bh = (d.box_norm[3] - d.box_norm[1]) * height
+        assert abs(cw / ch - bw / bh) < 0.08
+
+    ref_box, ref_norm, ref_zones = results[960]
+    assert ref_box == (412, 300, 125, 450)
+    assert ref_zones == [2]
+    for width, (box, norm, zones) in results.items():
+        assert all(abs(a - b) <= 1 for a, b in zip(box, ref_box, strict=True)), (width, box)
+        assert all(abs(a - b) < 2e-3 for a, b in zip(norm, ref_norm, strict=True))
+        assert zones == ref_zones
+
+
+def test_exclude_zone_holds_at_small_width():
+    box_norm = (0.05, 0.05, 0.15, 0.18)  # inside the 0..200 exclude square
+    exclude = SmartZone(zone_id=9, polygon=[(0.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0)])
+    for width in (416, 640, 960):
+        height = round(width * 9 / 16 / 2) * 2
+        [d] = _detector_for_frame("yolox_m", width, height, box_norm)._detect_sync(_frame(width, height))
+        tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer(), exclude_zones=[exclude])
+        assert tracker._matching_zones(d) == []
+
+
+def test_min_box_floor_scales_with_analyzer_width():
+    # 1.5% x 3% of frame: 14.4 px wide at 960 (kept) but only 6.2 px at 416. The old fixed
+    # 12 px floor silently dropped it at 416; the scaled floor keeps normalized behavior.
+    box_norm = (0.5, 0.5, 0.515, 0.53)
+    for width in (416, 640, 960):
+        height = round(width * 9 / 16 / 2) * 2
+        dets = _detector_for_frame("yolox_m", width, height, box_norm)._detect_sync(
+            _frame(width, height)
+        )
+        assert len(dets) == 1, width
+    # Still filters genuinely tiny boxes (0.5% of width) at every width
+    for width in (416, 640, 960):
+        height = round(width * 9 / 16 / 2) * 2
+        tiny = (0.5, 0.5, 0.505, 0.51)
+        assert _detector_for_frame("yolox_m", width, height, tiny)._detect_sync(_frame(width, height)) == []
+
+
+# ---------------------------------------------------------------------------
+# Optional: real CLIP weights (set KEYSTONE_CLIP_TEST_DIR to a dir with tokenizer.json + onnx/)
+# ---------------------------------------------------------------------------
+
+_REAL_DIR = os.environ.get("KEYSTONE_CLIP_TEST_DIR", "")
+
+
+@pytest.mark.skipif(not _REAL_DIR, reason="KEYSTONE_CLIP_TEST_DIR not set")
+async def test_real_int8_stays_compatible_with_fp32():
+    def make(quant: str) -> ClipOnnxEmbedder:
+        return ClipOnnxEmbedder(
+            EmbeddingsConfig(model_dir=_REAL_DIR, quantization=quant, auto_download=False, threads=4)
+        )
+
+    fp32, int8 = make("fp32"), make("int8")
+    img = _jpeg((320, 240))
+    [v32] = await fp32.embed_image_crops(img, [(0, 0, 1, 1)])
+    [v8] = await int8.embed_image_crops(img, [(0, 0, 1, 1)])
+    t32 = await fp32.embed_text("a person walking a dog")
+    t8 = await int8.embed_text("a person walking a dog")
+    assert float(np.dot(v32, v8)) > 0.95
+    assert float(np.dot(t32, t8)) > 0.98
+    await fp32.close()
+    await int8.close()

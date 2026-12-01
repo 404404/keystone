@@ -28,6 +28,7 @@ aiport:
   detector_variant: yolox_m         # yolox_tiny (416px) | yolox_s / yolox_m / yolox_l (640px)
   detector_threads: 2
   detect_fps: 1.0
+  analyze_max_width: 960            # Analyzer frame width cap (never upscales, min 320); 640 saves CPU on small hosts
   confidence_threshold: 0.45
 
 vision:
@@ -59,6 +60,9 @@ embeddings:
   enabled: true
   backend: clip                     # clip (768-dim CLIP ViT-L/14 ONNX) | ollama (nomic-embed-text)
   auto_download: true               # Downloads Xenova/clip-vit-large-patch14 ONNX weights once
+  quantization: fp32                # fp32 | int8 (recommended for 2-4 GiB hosts, ~1.2 GB less RAM) | fp16 (GPU EPs only)
+  lazy_text_model: true             # Load the CLIP text encoder on the first Find Anything / reverify query
+  text_model_idle_unload_seconds: 0 # >0 frees the idle text encoder again (reloads in <1s on next query)
   threads: 4
   retroactive_processing: false
   max_objects_per_event: 8

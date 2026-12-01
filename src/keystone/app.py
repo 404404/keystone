@@ -94,6 +94,7 @@ class KeystoneRuntime:
                 "enabled": self.config.embeddings.enabled,
                 "backend": self.config.embeddings.backend,
                 "provider": getattr(self.embedder, "active_provider", "ready"),
+                **(self.embedder.status() if hasattr(self.embedder, "status") else {}),
             },
         }
 

@@ -103,6 +103,10 @@ class EmbeddingsConfig:
     model_dir: str = ""  # Defaults to <state_dir>/models/clip-vit-l-14
     auto_download: bool = True
     hf_repo: str = "Xenova/clip-vit-large-patch14"
+    # CLIP ONNX weights: fp32 (default) | int8 (recommended for 2-4 GiB hosts) | fp16 | uint8 | q4 | q4f16
+    quantization: str = "fp32"
+    lazy_text_model: bool = True  # Load the CLIP text encoder on the first text query, not at startup
+    text_model_idle_unload_seconds: int = 0  # >0 unloads the idle text encoder again (lazy mode only)
     threads: int = 4
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "nomic-embed-text"
@@ -159,6 +163,9 @@ class WebConfig:
     port: int = 8088
 
 
+MIN_ANALYZE_WIDTH = 320
+
+
 @dataclass
 class AiPortConfig:
     enabled: bool = False
@@ -176,6 +183,7 @@ class AiPortConfig:
     detector_auto_download: bool = True
     detector_threads: int = 2
     detect_fps: float = 1.0
+    analyze_max_width: int = 960  # Analyzer frame width cap (never upscales); min 320
     motion_threshold: float = 1.8
     confidence_threshold: float = 0.45
     leave_grace_seconds: float = 3.5
@@ -218,7 +226,26 @@ class Config:
             self.faces.gallery_dir = str(self.state_dir / "faces")
         if not self.faces.model_dir:
             self.faces.model_dir = str(self.state_dir / "models" / "face")
+        self.validate_resource_tuning()
         return self
+
+    def validate_resource_tuning(self) -> None:
+        """Normalize and validate the low-RAM / CPU tuning knobs (raises ValueError)."""
+        from .embedder import normalize_quantization
+
+        self.embeddings.quantization = normalize_quantization(self.embeddings.quantization)
+        if isinstance(self.embeddings.lazy_text_model, str):
+            self.embeddings.lazy_text_model = _as_bool(self.embeddings.lazy_text_model)
+        idle = int(self.embeddings.text_model_idle_unload_seconds or 0)
+        if idle < 0:
+            raise ValueError("embeddings.text_model_idle_unload_seconds must be >= 0")
+        self.embeddings.text_model_idle_unload_seconds = idle
+        width = int(self.aiport.analyze_max_width)
+        if width < MIN_ANALYZE_WIDTH:
+            raise ValueError(
+                f"aiport.analyze_max_width must be >= {MIN_ANALYZE_WIDTH} (got {width})"
+            )
+        self.aiport.analyze_max_width = width - (width % 2)  # MJPEG/yuv420 needs even widths
 
 
 def _as_bool(val: str) -> bool:
@@ -299,6 +326,7 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("AIPORT_MGMT_PORT", cfg.aiport, "mgmt_port", int),
         ("AIPORT_DETECTOR_VARIANT", cfg.aiport, "detector_variant", str),
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
+        ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),
         ("VISION_PROVIDER", cfg.vision, "provider", str),
         ("VISION_BASE_URL", cfg.vision, "base_url", str),
         ("VISION_MODEL", cfg.vision, "model", str),
@@ -313,6 +341,14 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("EMBEDDINGS_MODEL_DIR", cfg.embeddings, "model_dir", str),
         ("EMBEDDINGS_AUTO_DOWNLOAD", cfg.embeddings, "auto_download", _as_bool),
         ("EMBEDDINGS_THREADS", cfg.embeddings, "threads", int),
+        ("EMBEDDINGS_QUANTIZATION", cfg.embeddings, "quantization", str),
+        ("EMBEDDINGS_LAZY_TEXT_MODEL", cfg.embeddings, "lazy_text_model", _as_bool),
+        (
+            "EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS",
+            cfg.embeddings,
+            "text_model_idle_unload_seconds",
+            int,
+        ),
         ("EMBEDDINGS_RETROACTIVE", cfg.embeddings, "retroactive_processing", _as_bool),
         ("FACES_ENABLED", cfg.faces, "enabled", _as_bool),
         ("FACES_GALLERY_DIR", cfg.faces, "gallery_dir", str),

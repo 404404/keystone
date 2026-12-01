@@ -65,6 +65,18 @@ class PairedCameraState:
     frames_analyzed: int = 0
 
 
+def analyzer_video_filter(detect_fps: float, max_width: int) -> str:
+    """ffmpeg -vf chain for the detector sampler: cap width at max_width, never upscale.
+
+    Height is derived (-2 keeps aspect ratio and an even height). Detector boxes, zone tests and
+    snapshot crops all work in normalized 0..1 / 0..1000 coordinates of whatever frame size this
+    produces, so lowering the cap only reduces decode/scale/JPEG CPU and snapshot resolution.
+    """
+    width = max(2, int(max_width))
+    width -= width % 2
+    return f"fps={detect_fps},scale=w='trunc(min(iw,{width})/2)*2':h=-2"
+
+
 class AiPortService:
     """Emulates a native UniFi UP AI PORT X (0xa5f5) supporting up to 10x 1080p ONVIF cameras."""
 
@@ -191,6 +203,7 @@ class AiPortService:
             "connections": self.connections,
             "lastError": self.last_error,
             "totalSmartEvents": self.total_smart_events,
+            "analyzeMaxWidth": self.config.aiport.analyze_max_width,
             "pairedCameras": [
                 {
                     "deviceId": cam.device_id,
@@ -1138,7 +1151,9 @@ class AiPortService:
                     cam.stream_url,
                     "-an",
                     "-vf",
-                    f"fps={self.config.aiport.detect_fps},scale=960:-2",
+                    analyzer_video_filter(
+                        self.config.aiport.detect_fps, self.config.aiport.analyze_max_width
+                    ),
                     "-q:v",
                     "4",
                     "-f",

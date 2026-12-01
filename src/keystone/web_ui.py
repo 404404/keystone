@@ -11,6 +11,14 @@ from aiohttp import web
 from .brand import APP_NAME, APP_VERSION
 
 
+def _clip_detail(emb: dict[str, Any]) -> str:
+    """', int8, text: lazy' style suffix for the Find Anything card (empty for non-CLIP)."""
+    if "quantization" not in emb:
+        return ""
+    text_state = "loaded" if emb.get("textModelLoaded") else "lazy"
+    return f", {emb['quantization']}, text: {text_state}"
+
+
 def _render_dashboard(status: dict[str, Any], events: list[dict[str, Any]]) -> str:
     ctrl = status.get("control", {})
     srch = status.get("search", {})
@@ -128,7 +136,7 @@ def _render_dashboard(status: dict[str, Any], events: list[dict[str, Any]]) -> s
     <div class="card">
       <h2>Find Anything (:7443)</h2>
       <div class="val">{badge(bool(srch.get('connected')))}</div>
-      <div class="muted" style="margin-top:6px">CLIP: {html.escape(str(emb.get('backend', '')))} ({html.escape(str(emb.get('provider', '')))})</div>
+      <div class="muted" style="margin-top:6px">CLIP: {html.escape(str(emb.get('backend', '')))} ({html.escape(str(emb.get('provider', '')))}{html.escape(_clip_detail(emb))})</div>
       <div class="muted">Queries: {int(srch.get('queriesServed', 0))} text / {int(srch.get('imageQueriesServed', 0))} image</div>
     </div>
     <div class="card">

@@ -38,6 +38,9 @@ YOLOX_URLS: dict[str, tuple[str, int]] = {
     ),
 }
 
+_REF_ANALYZE_WIDTH = 960.0
+_MIN_BOX_PX_AT_REF_WIDTH = 12.0
+
 # COCO-80 class index -> (Protect objectType, optional vehicleType attribute)
 _COCO_TO_PROTECT: dict[int, tuple[str, str | None]] = {
     0: ("person", None),
@@ -252,13 +255,18 @@ class YoloxDetector:
                 continue
             grouped.setdefault(mapped[0], []).append(idx)
 
+        # Drop boxes under 12px at the historical 960px analyzer width. Scale the floor with the
+        # frame so aiport.analyze_max_width=416/640 keeps the same normalized minimum size
+        # instead of silently discarding small/distant objects.
+        min_side_px = _MIN_BOX_PX_AT_REF_WIDTH * min(1.0, orig_w / _REF_ANALYZE_WIDTH)
+
         for obj_type, indices in grouped.items():
             idx_arr = np.array(indices, dtype=np.int64)
             keep = _nms(boxes_xyxy[idx_arr], scores_f[idx_arr], self.nms_threshold)
             for k in keep:
                 orig_idx = int(idx_arr[k])
                 bx1, by1, bx2, by2 = boxes_xyxy[orig_idx].tolist()
-                if (bx2 - bx1) < 12 or (by2 - by1) < 12:
+                if (bx2 - bx1) < min_side_px or (by2 - by1) < min_side_px:
                     continue
                 nx1, ny1, nx2, ny2 = bx1 / orig_w, by1 / orig_h, bx2 / orig_w, by2 / orig_h
                 box_1000 = (

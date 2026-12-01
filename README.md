@@ -119,6 +119,23 @@ Model weights are fetched at runtime from the official InsightFace v0.7 release 
 - **Face recognition (optional)**: `scrfd_2.5g` + `w600k_r50` add ~0.3–0.5 GiB RAM and ~0.1–0.3s CPU per scanned frame; budget ~8 GiB for the container with CLIP + YOLOX + faces.
 - **Vision model (Ollama or API)**: Can run on the same machine or on a separate GPU/iGPU box (`vision.base_url`). With `qwen3.5:9b` at 3 frames (`960px`), warm captions take ~24s on an iGPU/NPU host or ~2–5s on a discrete GPU. Set `vision.max_image_side: 640` for ~35–40% faster prompt evaluation.
 
+### Resource tuning (2–4 GiB hosts: Raspberry Pi, N100 mini-PCs, small LXCs/VMs)
+
+| Profile | Settings | CLIP RSS (measured)¹ | Est. Keystone total² |
+| --- | --- | --- | --- |
+| **Full** (default) | `quantization: fp32`, `lazy_text_model: true`, `analyze_max_width: 960` | ~1.6 GB idle, ~2.3 GB after the first text query | ~3.5–4.5 GiB |
+| **Balanced** | `quantization: int8` | ~0.42 GB idle, ~0.55–0.8 GB after the first text query | ~2–3 GiB |
+| **Lite** | `int8`, `text_model_idle_unload_seconds: 300`, `analyze_max_width: 640`, `detector_variant: yolox_tiny`, `embeddings.threads: 2` | ~0.42–0.8 GB | ~1.5–2 GiB |
+
+What each toggle does:
+
+- **`embeddings.quantization`** (`fp32` | `int8` | `fp16` | `uint8` | `q4` | `q4f16`, env `KEYSTONE_EMBEDDINGS_QUANTIZATION`): picks the matching `Xenova/clip-vit-large-patch14` ONNX files (`vision_model_int8.onnx`, …). **`int8` is the recommended low-RAM setting**: ~65–74% less RSS than `fp32` and equal or faster CPU latency. On ARM CPUs, image/text vectors stay closely aligned with `fp32` (cosine ≥ 0.986 / 0.988), so existing `fp32` Protect embeddings stay rank-compatible without re-indexing; on x86 AVX2/AVX-VNNI CPUs, `onnxruntime`'s 8-bit CPU kernels lose noticeably more fidelity (image cosine ~0.94–0.98, text ~0.85–0.96), so keep `fp32` + `lazy_text_model: true` if you have ≥4–6 GiB RAM and care about tight Find Anything ranking. `fp16` is numerically identical to `fp32` but onnxruntime's CPU provider upcasts it, so it uses *more* RAM and is slower on CPU; use it only with a GPU execution provider. `uint8` is similar to or slightly worse than `int8`, and `q4`/`q4f16` run vision ~4x slower on CPU. Switching downloads the new pair once (~410 MB for `int8`); the old `fp32` files stay in `model_dir` until you delete them.
+- **`embeddings.lazy_text_model`** (default `true`, env `KEYSTONE_EMBEDDINGS_LAZY_TEXT_MODEL`): only the vision encoder and tokenizer load at startup; the text encoder (~470 MB `fp32` / ~120 MB `int8` on disk) loads on the first Find Anything `NL_PARSE` query or the first CLIP reverification job (which embeds its verify prompts once and caches them). All model files are still downloaded at startup, so the first query never waits on the network.
+- **`embeddings.text_model_idle_unload_seconds`** (default `0` = keep loaded, env `KEYSTONE_EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS`): frees the text encoder after that many idle seconds; the next query reloads it (well under a second for `int8` from local disk). The allocator may keep part of the freed memory.
+- **`aiport.analyze_max_width`** (default `960`, minimum `320`, env `KEYSTONE_AIPORT_ANALYZE_MAX_WIDTH`): caps the width of frames sampled for motion gating/YOLOX (`scale='min(iw,W)'`, never upscales lower-res streams). Boxes, zones, exclude zones and snapshots use normalized coordinates, so they stay accurate at any width. YOLOX sees 640 px (`yolox_s/m/l`) or 416 px (`yolox_tiny`) input regardless, so `640` (or `416` with `yolox_tiny`) mostly saves decode/scale/JPEG CPU and lowers the resolution of uploaded detection snapshots.
+
+¹ onnxruntime 1.32 `CPUExecutionProvider`, 4 threads, measured per-process RSS. ² Estimates for the whole Keystone process, scaled from the measured CLIP savings; actual usage depends on camera count and detector.
+
 ---
 
 ## Under the hood (Technical details)
