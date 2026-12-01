@@ -52,12 +52,12 @@ class _FakeVision:
     enabled = True
 
     def __init__(self) -> None:
-        self.calls: list[tuple[int, bool, list[float] | None]] = []
+        self.calls: list[tuple[int, bool, list[float] | None, str]] = []
 
     async def describe(self, images, *, frame_offsets_s=None, hint="", summary_only=False):
         assert len(images) >= 1
         assert images[0].startswith(b"\xff\xd8\xff")
-        self.calls.append((len(images), summary_only, frame_offsets_s))
+        self.calls.append((len(images), summary_only, frame_offsets_s, hint))
         return VisionResult(
             description="Red Tesla Model Y parked in the driveway.",
             tags=[] if summary_only else ["red", "tesla", "suv", "driveway"],
@@ -227,6 +227,18 @@ async def test_full_protect_lifecycle_adopt_caption_search_webhook(tmp_path: Pat
     cfg.device.discovery_enabled = False
     cfg.notifier.webhook_url = f"http://127.0.0.1:{webhook_port}/hook"
     cfg.web.enabled = False
+    from keystone.config import CameraContextConfig
+
+    cfg.cameras = {
+        "cam_yard_1": CameraContextConfig(
+            name="Yard",
+            hint="House on the left; uphill driveway exits toward the gate.",
+        ),
+        "cam_gate_2": CameraContextConfig(
+            name="Gate",
+            hint="Bottom leads to house; top is the street.",
+        ),
+    }
 
     runtime = KeystoneRuntime(cfg, embedder=_FakeEmbedder(), vision=_FakeVision())
     await runtime.start()
@@ -303,6 +315,7 @@ async def test_full_protect_lifecycle_adopt_caption_search_webhook(tmp_path: Pat
         assert ram["keyMomentsTags"][0]["keyMomentMs"] == 1500
         assert runtime.vision.calls[0][0] == 3
         assert runtime.vision.calls[0][1] is False
+        assert "Camera layout (Yard): House on the left; uphill driveway exits toward the gate." in runtime.vision.calls[0][3]
         assert len(ram["thumbnailTags"]) == 1
         assert ram["thumbnailTags"][0]["trackerID"] == 42
         assert len(ram["thumbnailTags"][0]["imgEmbed"]) == CLIP_DIM
@@ -331,7 +344,8 @@ async def test_full_protect_lifecycle_adopt_caption_search_webhook(tmp_path: Pat
         q_tags = {t for entry in s_resp.body["keyTags"] for t in entry["tags"]}
         assert {"red", "tesla"} <= q_tags
 
-        # 5. Dispatch on-demand AI Summary (RequestAI -> :7968/on_demand_inference)
+        # 5. Dispatch on-demand AI Summary on a second camera within 90s — verifies both
+        # per-camera layout hint AND CLIP-verified cross-camera context flow into on-demand too.
         _, od_frame = make_request(
             "RequestAI",
             {
@@ -339,16 +353,18 @@ async def test_full_protect_lifecycle_adopt_caption_search_webhook(tmp_path: Pat
                 "timeoutMs": 15000,
                 "resUrl": f"https://127.0.0.1:{media_port}/internal/camera-upload/testtoken123",
                 "payload": {
-                    "cameraId": "cam_yard_1",
+                    "cameraId": "cam_gate_2",
                     "eventId": "evt_ondemand_1",
-                    "videoUrl": "/internal/aiprocessors/video/export?camera=cam_yard_1&channel=0&type=rotating&mute=true&format=ubv&createEvent=false&event=evt_ondemand_1&start=1000&end=3000",
-                    "timestamp": 2000,
+                    "videoUrl": "/internal/aiprocessors/video/export?camera=cam_gate_2&channel=0&type=rotating&mute=true&format=ubv&createEvent=false&event=evt_ondemand_1&start=15000&end=18000",
+                    "timestamp": 16500,
                 },
             },
         )
         await ws.send_bytes(od_frame)
         await asyncio.wait_for(on_demand_event.wait(), timeout=15)
         assert received_on_demand[0] == {"description": "Red Tesla Model Y parked in the driveway."}
+        assert "Camera layout (Gate): Bottom leads to house; top is the street." in runtime.vision.calls[1][3]
+        assert 'Related sighting on Yard' in runtime.vision.calls[1][3]
     finally:
         await runtime.stop()
         for runner in runners:

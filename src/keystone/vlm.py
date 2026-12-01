@@ -25,6 +25,11 @@ DEFAULT_SYSTEM_PROMPT = (
     "(e.g. driving past, turning in, pulling out, walking across, or stationary/parked).\n"
     "Do NOT assume a vehicle is parked unless it stays in the same position across multiple frames; "
     "if only a single frame is shown, avoid claiming it is parked unless clearly stationary in a parking spot.\n"
+    "If camera layout context is provided, use it to describe direction accurately "
+    "(e.g. entering vs. exiting, moving toward vs. away from the house, or driving past on the street).\n"
+    "If a related sighting from another camera is provided, use it ONLY to clarify ambiguous details "
+    "(such as vehicle make or body type) when visually consistent with these frames; "
+    "never copy details that contradict what is visible here.\n"
     "Be concrete, accurate, and concise. Only describe details clearly visible.\n"
     "For vehicles: identify color, make/brand (e.g. Tesla, Toyota, Ford, UPS, FedEx, Amazon, USPS), "
     "and body type (sedan, SUV, pickup truck, van, motorcycle) when visually clear; "
@@ -63,6 +68,7 @@ _SUMMARY_SYSTEM_PROMPT = (
     "Write one concrete, accurate sentence (<= 22 words) describing only what is clearly visible: "
     "vehicle color/make/type, person clothing/accessories/action, or animal species/color.\n"
     "Do not guess whether a vehicle is parked or moving from a single still frame unless visually unmistakable.\n"
+    "If camera layout or related sighting context is provided, use it only when visually consistent with the frame.\n"
     'Return JSON matching this exact schema: {"description": "..."}'
 )
 
@@ -209,8 +215,8 @@ class VisionClient:
             else:
                 user_prompt = "Analyze this security camera event and return the JSON object."
             schema = _JSON_SCHEMA
-        if hint:
-            user_prompt += f" Context: {hint}."
+        if hint.strip():
+            user_prompt += f"\nContext: {hint.strip()}"
 
         provider = self.config.provider.lower()
         if provider == "ollama":

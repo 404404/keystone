@@ -128,8 +128,12 @@ def test_motion_gate_and_smart_detect_tracker_lifecycle():
     assert ev_enter[0]["edgeType"] == "enter"
     assert ev_enter[0]["deviceID"] == "AABBCCDDEEFF"
     assert ev_enter[0]["zonesStatus"] == {"1": {"level": 62, "status": "enter"}}
-    assert all(type(v) is int for v in ev_enter[0]["descriptors"][0]["coord"])
-    assert all(type(v) is int for v in ev_enter[0]["descriptors"][0]["coord3d"])
+    desc = ev_enter[0]["descriptors"][0]
+    assert desc["trackerID"] == 1000
+    assert desc["confidenceLevel"] == 62
+    assert "id" not in desc and "confidence" not in desc
+    assert all(type(v) is int for v in desc["coord"])
+    assert all(type(v) is int for v in desc["coord3d"])
 
     # Moving update after interval
     ev_move = tracker.update([det], bright, wall_ms=2100, stream_ms=1200)
@@ -144,10 +148,15 @@ def test_motion_gate_and_smart_detect_tracker_lifecycle():
     assert leave["zonesStatus"] == {"1": {"level": 62, "status": "leave"}}
     assert len(leave["smartDetectSnapshots"]) == 1
     snap_entry = leave["smartDetectSnapshots"][0]
-    assert snap_entry["trackerId"] == 1000
+    assert snap_entry["trackerID"] == 1000
+    assert "trackerId" not in snap_entry
     assert snap_entry["smartDetectSnapshotType"] == "vehicle"
     assert snap_entry["boundingBox"] == [200, 200, 300, 250]
     assert "smartDetectSnapshotName" not in snap_entry
+    assert leave["trackerIDAttrMap"]["1000"]["trackerId"] == 1000
+    assert leave["trackerIDAttrMap"]["1000"]["confidence"] == 62
+    assert leave["trackerIDAttrMap"]["1000"]["zone"] == [1]
+    assert "trackerIdAttrMap" not in leave
     assert leave["smartDetectSnapshotFullFoVWidth"] == 320
     assert leave["smartDetectSnapshotFullFoVHeight"] == 180
     crop_jpg = snaps.get(snap_entry["smartDetectSnapshot"])

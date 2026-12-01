@@ -86,6 +86,14 @@ class VisionConfig:
     max_frames: int = 3
     max_concurrency: int = 1
     custom_prompt: str = ""
+    cross_camera_context_seconds: int = 90  # 0 disables cross-camera context sharing
+    cross_camera_min_similarity: float = 0.65
+
+
+@dataclass
+class CameraContextConfig:
+    name: str = ""
+    hint: str = ""
 
 
 @dataclass
@@ -155,6 +163,7 @@ class Config:
     embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
     notifier: NotifierConfig = field(default_factory=NotifierConfig)
     web: WebConfig = field(default_factory=WebConfig)
+    cameras: dict[str, CameraContextConfig] = field(default_factory=dict)
     max_video_duration_ms: int = 120_000
     caption_window_ms: int = 15_000
     max_queue_size: int = 64
@@ -180,11 +189,31 @@ def _as_bool(val: str) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _parse_cameras(raw: dict[str, Any]) -> dict[str, CameraContextConfig]:
+    parsed: dict[str, CameraContextConfig] = {}
+    for cam_id, entry in raw.items():
+        key = str(cam_id).strip()
+        if not key or entry is None:
+            continue
+        if isinstance(entry, CameraContextConfig):
+            parsed[key] = entry
+        elif isinstance(entry, str):
+            parsed[key] = CameraContextConfig(hint=entry.strip())
+        elif isinstance(entry, dict):
+            parsed[key] = CameraContextConfig(
+                name=str(entry.get("name") or "").strip(),
+                hint=str(entry.get("hint") or "").strip(),
+            )
+    return parsed
+
+
 def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
     for key, value in data.items():
         if hasattr(obj, key) and value is not None:
             current = getattr(obj, key)
-            if isinstance(current, Path):
+            if isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
+                setattr(obj, key, _parse_cameras(value))
+            elif isinstance(current, Path):
                 setattr(obj, key, Path(value))
             elif hasattr(current, "__dataclass_fields__") and isinstance(value, dict):
                 _merge_dict(current, value)
@@ -241,6 +270,8 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("VISION_KEEP_ALIVE", cfg.vision, "keep_alive", str),
         ("VISION_TIMEOUT", cfg.vision, "timeout_seconds", float),
         ("VISION_MAX_FRAMES", cfg.vision, "max_frames", int),
+        ("VISION_CROSS_CAMERA_SECONDS", cfg.vision, "cross_camera_context_seconds", int),
+        ("VISION_CROSS_CAMERA_MIN_SIMILARITY", cfg.vision, "cross_camera_min_similarity", float),
         ("EMBEDDINGS_ENABLED", cfg.embeddings, "enabled", _as_bool),
         ("EMBEDDINGS_BACKEND", cfg.embeddings, "backend", str),
         ("EMBEDDINGS_MODEL_DIR", cfg.embeddings, "model_dir", str),

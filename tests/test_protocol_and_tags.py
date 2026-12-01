@@ -271,3 +271,90 @@ def test_review_hardening_ucp4_config_cli_control(tmp_path):
     attrs = {"vehicle_color": "red", "vehicle_make": "Tesla", "clothing": "blue jacket", "accessories": "backpack"}
     assert _filter_attributes_for_object(attrs, "person") == {"clothing": "blue jacket", "accessories": "backpack"}
     assert _filter_attributes_for_object(attrs, "vehicle") == {"vehicle_color": "red", "vehicle_make": "Tesla"}
+
+
+def test_camera_hints_and_cross_camera_clip_context(tmp_path):
+    from keystone.config import CameraContextConfig, Config, load_config
+    from keystone.control import DeviceStateStore
+    from keystone.notifier import EventNotifier
+    from keystone.worker import WorkerService
+
+    cfg_file = tmp_path / "cameras.yaml"
+    cfg_file.write_text(
+        "cameras:\n"
+        "  cam_gate:\n"
+        "    name: Driveway Gate\n"
+        "    hint: Bottom leads to house; top is the street.\n"
+        "  cam_yard: House on left, uphill exit at top.\n"
+        "vision:\n"
+        "  cross_camera_context_seconds: 90\n"
+        "  cross_camera_min_similarity: 0.65\n",
+        encoding="utf-8",
+    )
+    loaded = load_config(cfg_file)
+    assert loaded.cameras["cam_gate"] == CameraContextConfig(
+        name="Driveway Gate", hint="Bottom leads to house; top is the street."
+    )
+    assert loaded.cameras["cam_yard"] == CameraContextConfig(
+        name="", hint="House on left, uphill exit at top."
+    )
+
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.cameras = loaded.cameras
+    cfg.vision.cross_camera_context_seconds = 90
+    cfg.vision.cross_camera_min_similarity = 0.65
+    cfg.resolve_defaults()
+    worker = WorkerService(
+        cfg,
+        DeviceStateStore(cfg.state_dir),
+        vision=None,  # type: ignore[arg-type]
+        embedder=None,  # type: ignore[arg-type]
+        vocab=RamTagVocabulary(),
+        notifier=EventNotifier(cfg.notifier),
+        client_ssl_context=None,  # type: ignore[arg-type]
+        media_fingerprint="0" * 64,
+    )
+
+    # Record a white Tesla sighting on cam_gate at t=100s..110s
+    tesla_vec = [0.8, 0.6, 0.0, 0.0]
+    worker._record_sightings(
+        camera_id="cam_gate",
+        start_ms=100_000,
+        end_ms=110_000,
+        description="White Tesla sedan exiting through the gate.",
+        queries=[("vehicle", tesla_vec)],
+    )
+
+    # Same camera never self-references, only gets its own camera layout hint
+    same_cam_hint = worker._build_context_hint(
+        camera_id="cam_gate", start_ms=115_000, end_ms=120_000, queries=[("vehicle", tesla_vec)]
+    )
+    assert "Camera layout (Driveway Gate): Bottom leads to house; top is the street." in same_cam_hint
+    assert "Related sighting" not in same_cam_hint
+
+    # Different camera with matching vehicle CLIP vector within 90s gets BOTH hints
+    similar_vec = [0.78, 0.625, 0.0, 0.0]  # cosine ~0.999
+    other_cam_hint = worker._build_context_hint(
+        camera_id="cam_yard", start_ms=125_000, end_ms=135_000, queries=[("vehicle", similar_vec)]
+    )
+    assert "Camera layout: House on left, uphill exit at top." in other_cam_hint
+    assert 'Related sighting on Driveway Gate (25s earlier): "White Tesla sedan exiting through the gate."' in other_cam_hint
+
+    # Different object class (person vs vehicle) is rejected even with high vector similarity
+    person_hint = worker._build_context_hint(
+        camera_id="cam_yard", start_ms=125_000, end_ms=135_000, queries=[("person", similar_vec)]
+    )
+    assert "Related sighting" not in person_hint
+
+    # Unrelated vehicle (low cosine similarity) is rejected
+    unrelated_vec = [0.0, 0.0, 1.0, 0.0]
+    unrelated_hint = worker._build_context_hint(
+        camera_id="cam_yard", start_ms=125_000, end_ms=135_000, queries=[("vehicle", unrelated_vec)]
+    )
+    assert "Related sighting" not in unrelated_hint
+
+    # Event outside the 90s gap window is rejected
+    expired_hint = worker._build_context_hint(
+        camera_id="cam_yard", start_ms=250_000, end_ms=260_000, queries=[("vehicle", similar_vec)]
+    )
+    assert "Related sighting" not in expired_hint

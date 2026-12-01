@@ -41,6 +41,19 @@ vision:
   max_image_side: 960
   max_frames: 3
   max_concurrency: 1
+  cross_camera_context_seconds: 90  # Share CLIP-verified captions across cameras within this window (0 disables)
+  cross_camera_min_similarity: 0.65 # Minimum CLIP cosine similarity required to share context across cameras
+
+# Optional per-camera spatial hints (keyed by UniFi Protect camera ID).
+# Helps the vision model tell entering vs. exiting, toward vs. away from the house, or passing street traffic.
+# Find camera IDs in the Keystone status dashboard or Protect URLs.
+# cameras:
+#   cam_driveway_gate:
+#     name: Driveway Gate
+#     hint: "Bottom foreground near the gate leads toward the house; top road is the public street. Moving bottom-to-top is exiting; top-to-bottom is entering; moving across the top is driving past on the street."
+#   cam_front_yard:
+#     name: Front Yard
+#     hint: "House is on the left/foreground; uphill driveway at top-center leads away from the house toward the gate."
 
 embeddings:
   enabled: true

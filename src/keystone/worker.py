@@ -78,6 +78,33 @@ class _QueuedJob:
     deadline: float = field(compare=False)
 
 
+@dataclass(slots=True)
+class _RecentSighting:
+    recorded_at: float
+    start_ms: int
+    end_ms: int
+    camera_id: str
+    camera_label: str
+    object_class: str | None
+    description: str
+    embedding: list[float]
+
+
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    """Compute cosine similarity between two equal-length vectors."""
+    if not a or len(a) != len(b):
+        return 0.0
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for x, y in zip(a, b, strict=True):
+        dot += x * y
+        na += x * x
+        nb += y * y
+    denom = math.sqrt(na * nb)
+    return (dot / denom) if denom > 0.0 else 0.0
+
+
 def _pad_xywh_1000(coord: list[float], margin: float = 0.1) -> tuple[float, float, float, float]:
     """Convert Protect 0-1000 [x, y, w, h] box to padded normalized [x1, y1, x2, y2]."""
     x, y, w, h = coord
@@ -279,6 +306,151 @@ class WorkerService:
         self.completed = 0
         self.failed = 0
         self.recent_events: deque[dict[str, Any]] = deque(maxlen=100)
+        self._recent_sightings: deque[_RecentSighting] = deque(maxlen=64)
+
+    def _camera_label(self, camera_id: str) -> str:
+        cam = self.config.cameras.get(camera_id)
+        if cam and cam.name:
+            return cam.name
+        return camera_id
+
+    def _camera_hint(self, camera_id: str) -> str:
+        cam = self.config.cameras.get(camera_id)
+        if not cam:
+            return ""
+        if cam.hint:
+            prefix = f"Camera layout ({cam.name}): " if cam.name else "Camera layout: "
+            text = cam.hint.rstrip(".")
+            return f"{prefix}{text}."
+        if cam.name:
+            return f"Camera: {cam.name}."
+        return ""
+
+    def _find_cross_camera_context(
+        self,
+        *,
+        camera_id: str,
+        start_ms: int,
+        end_ms: int,
+        queries: list[tuple[str | None, list[float]]],
+    ) -> str:
+        window_s = self.config.vision.cross_camera_context_seconds
+        min_sim = self.config.vision.cross_camera_min_similarity
+        if window_s <= 0 or not queries or not self._recent_sightings:
+            return ""
+
+        now = time.monotonic()
+        max_age_s = max(float(window_s) * 4.0, 600.0)
+        while self._recent_sightings and (now - self._recent_sightings[0].recorded_at) > max_age_s:
+            self._recent_sightings.popleft()
+
+        window_ms = window_s * 1000
+        best_sim = -1.0
+        best: _RecentSighting | None = None
+
+        for sighting in self._recent_sightings:
+            if sighting.camera_id == camera_id or not sighting.description:
+                continue
+            if start_ms > 0 and end_ms >= start_ms and sighting.start_ms > 0 and sighting.end_ms >= sighting.start_ms:
+                gap_ms = max(0, max(start_ms, sighting.start_ms) - min(end_ms, sighting.end_ms))
+                if gap_ms > window_ms:
+                    continue
+            elif (now - sighting.recorded_at) > window_s:
+                continue
+
+            for q_class, q_vec in queries:
+                if q_class and sighting.object_class and q_class.lower() != sighting.object_class.lower():
+                    continue
+                sim = _cosine_similarity(q_vec, sighting.embedding)
+                if sim >= min_sim and sim > best_sim:
+                    best_sim = sim
+                    best = sighting
+
+        if best is None:
+            return ""
+
+        if start_ms > 0 and end_ms >= start_ms and best.start_ms > 0 and best.end_ms >= best.start_ms:
+            cur_mid = (start_ms + end_ms) // 2
+            other_mid = (best.start_ms + best.end_ms) // 2
+            delta_s = round((cur_mid - other_mid) / 1000.0)
+        else:
+            delta_s = round(now - best.recorded_at)
+
+        if abs(delta_s) <= 2:
+            rel = "around the same time"
+        elif delta_s > 0:
+            rel = f"{delta_s}s earlier"
+        else:
+            rel = f"{abs(delta_s)}s later"
+
+        LOG.info(
+            "Cross-camera context match for cam=%s from cam=%s (%s, sim=%.3f)",
+            camera_id,
+            best.camera_id,
+            rel,
+            best_sim,
+        )
+        return (
+            f'Related sighting on {best.camera_label} ({rel}): "{best.description}" '
+            "— use ONLY to clarify ambiguous details (such as vehicle make or body type) "
+            "if visually consistent with these frames; never copy details that contradict what is visible here."
+        )
+
+    def _build_context_hint(
+        self,
+        *,
+        camera_id: str,
+        start_ms: int,
+        end_ms: int,
+        queries: list[tuple[str | None, list[float]]],
+    ) -> str:
+        parts = [
+            self._camera_hint(camera_id),
+            self._find_cross_camera_context(
+                camera_id=camera_id,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                queries=queries,
+            ),
+        ]
+        return " ".join(p for p in parts if p)
+
+    def _record_sightings(
+        self,
+        *,
+        camera_id: str,
+        start_ms: int,
+        end_ms: int,
+        description: str,
+        queries: list[tuple[str | None, list[float]]],
+    ) -> None:
+        desc = description.strip()
+        if not desc or self.config.vision.cross_camera_context_seconds <= 0 or not queries:
+            return
+        now = time.monotonic()
+        label = self._camera_label(camera_id)
+        seen_classes: set[str | None] = set()
+        added = 0
+        for obj_class, vec in queries:
+            norm_class = obj_class.lower() if obj_class else None
+            if norm_class in seen_classes:
+                continue
+            seen_classes.add(norm_class)
+            self._recent_sightings.append(
+                _RecentSighting(
+                    recorded_at=now,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    camera_id=camera_id,
+                    camera_label=label,
+                    object_class=norm_class,
+                    description=desc,
+                    embedding=list(vec),
+                )
+            )
+            added += 1
+            if added >= 2:
+                break
 
     @property
     def media_origin(self) -> str:
@@ -643,12 +815,57 @@ class WorkerService:
         vlm_frames = [frame_cache[ts] for ts in chosen]
         vlm_offsets = [(ts - clip_start) / 1000.0 for ts in chosen]
 
-        # Run VLM for rich description + tags + attributes
+        # Precompute CLIP crop embeddings before VLM so they can both corroborate
+        # cross-camera context and be reused verbatim for Find Anything indexing.
+        targets: list[tuple[int, int, tuple[float, float, float, float], str | None, str, float]] = []
+        by_ts: dict[int, list[tuple[int, tuple[float, float, float, float], str | None, str, float]]] = {}
+        clip_vectors_by_ts: dict[int, list[list[float]]] = {}
+        query_embeddings: list[tuple[str | None, list[float]]] = []
+        clip_embed_ms = 0
+
+        if self.config.embeddings.enabled:
+            targets = self._select_index_targets(body, clip_start, clip_end)
+            for tracker, ts, region, kind, mode, conf in targets:
+                by_ts.setdefault(ts, []).append((tracker, region, kind, mode, conf))
+
+            if self.config.embeddings.backend == "clip":
+                t_clip_start = time.monotonic()
+                for ts, objs in sorted(by_ts.items()):
+                    if ts not in frame_cache:
+                        frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000.0)
+                    vectors = await self.embedder.embed_image_crops(frame_cache[ts], [o[1] for o in objs])
+                    clip_vectors_by_ts[ts] = vectors
+                    for (_tracker, _region, kind, _mode, _conf), vec in zip(objs, vectors, strict=True):
+                        query_embeddings.append((kind, vec))
+                if not query_embeddings and self.config.vision.cross_camera_context_seconds > 0 and vlm_frames:
+                    mid_frame = vlm_frames[len(vlm_frames) // 2]
+                    [full_vec] = await self.embedder.embed_image_crops(mid_frame, [(0.0, 0.0, 1.0, 1.0)])
+                    query_embeddings.append((None, full_vec))
+                clip_embed_ms = round((time.monotonic() - t_clip_start) * 1000)
+
+        # Run VLM for rich description + tags + attributes.
+        # Build context hint and record sightings inside _vlm_sem so back-to-back queued
+        # events across cameras immediately see each other's completed descriptions.
         vlm_result = VisionResult(description="", tags=[], attributes={})
         t_vlm_start = time.monotonic()
         if self.vision.enabled:
             async with self._vlm_sem:
-                vlm_result = await self.vision.describe(vlm_frames, frame_offsets_s=vlm_offsets)
+                hint = self._build_context_hint(
+                    camera_id=camera_id,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    queries=query_embeddings,
+                )
+                vlm_result = await self.vision.describe(
+                    vlm_frames, frame_offsets_s=vlm_offsets, hint=hint
+                )
+                self._record_sightings(
+                    camera_id=camera_id,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    description=vlm_result.description,
+                    queries=query_embeddings,
+                )
         infer_txt_ms = round((time.monotonic() - t_vlm_start) * 1000)
 
         # Map VLM output onto Protect's 5,375-tag ramTags vocabulary
@@ -658,7 +875,7 @@ class WorkerService:
             description=vlm_result.description,
         )
 
-        # Embed detected object crops via CLIP ViT-L/14 for Find Anything
+        # Package detected object embeddings & snapshots for Find Anything
         t_tag_start = time.monotonic()
         thumbnail_tags: list[dict[str, Any]] = []
         key_moment_tags: list[dict[str, Any]] = []
@@ -667,13 +884,9 @@ class WorkerService:
         if scene_ram_tags:
             key_moment_tags.append({"keyMomentMs": moments[0], "tags": scene_ram_tags})
 
-        if self.config.embeddings.enabled:
-            targets = self._select_index_targets(body, clip_start, clip_end)
+        if self.config.embeddings.enabled and targets:
             distinct_kinds = {t[3].lower() for t in targets if t[3]}
             single_class_scene = len(distinct_kinds) <= 1
-            by_ts: dict[int, list[tuple[int, tuple[float, float, float, float], str | None, str, float]]] = {}
-            for tracker, ts, region, kind, mode, conf in targets:
-                by_ts.setdefault(ts, []).append((tracker, region, kind, mode, conf))
 
             for ts, objs in sorted(by_ts.items()):
                 if ts not in frame_cache:
@@ -681,7 +894,7 @@ class WorkerService:
                 frame = frame_cache[ts]
 
                 if self.config.embeddings.backend == "clip":
-                    vectors = await self.embedder.embed_image_crops(frame, [o[1] for o in objs])
+                    vectors = clip_vectors_by_ts[ts]
                 else:
                     text_vec = await self.embedder.embed_text(
                         vlm_result.description or " ".join(vlm_result.tags) or "motion"
@@ -743,7 +956,7 @@ class WorkerService:
                         )
                         snapshot_images.append((str(tracker), buf.getvalue()))
 
-        infer_tag_ms = round((time.monotonic() - t_tag_start) * 1000)
+        infer_tag_ms = clip_embed_ms + round((time.monotonic() - t_tag_start) * 1000)
         total_ms = round((time.monotonic() - started) * 1000)
 
         ram_payload: dict[str, Any] = {
@@ -797,11 +1010,35 @@ class WorkerService:
     async def _run_describe_image(self, job: _QueuedJob) -> None:
         started = time.monotonic()
         body = job.payload
+        camera_id = str(body["camera"])
+        start_ms = int(body.get("start") or body.get("keyMoment") or 0)
+        end_ms = int(body.get("end") or start_ms)
         img_bytes = await self._fetch_bytes(self._resolve_controller_url(str(body["reqUrl"])))
+        query_embeddings: list[tuple[str | None, list[float]]] = []
+        if (
+            self.config.embeddings.enabled
+            and self.config.embeddings.backend == "clip"
+            and self.config.vision.cross_camera_context_seconds > 0
+        ):
+            [full_vec] = await self.embedder.embed_image_crops(img_bytes, [(0.0, 0.0, 1.0, 1.0)])
+            query_embeddings.append((None, full_vec))
         vlm_result = VisionResult(description="", tags=[], attributes={})
         if self.vision.enabled:
             async with self._vlm_sem:
-                vlm_result = await self.vision.describe([img_bytes])
+                hint = self._build_context_hint(
+                    camera_id=camera_id,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    queries=query_embeddings,
+                )
+                vlm_result = await self.vision.describe([img_bytes], hint=hint)
+                self._record_sightings(
+                    camera_id=camera_id,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    description=vlm_result.description,
+                    queries=query_embeddings,
+                )
         ram_tags = self.vocab.map_event_tags(
             candidate_tags=vlm_result.tags,
             attributes=vlm_result.attributes,
@@ -809,7 +1046,7 @@ class WorkerService:
         )
         elapsed_ms = round((time.monotonic() - started) * 1000)
         payload = {
-            "cameraId": str(body["camera"]),
+            "cameraId": camera_id,
             "eventId": str(body["event"]),
             "description": vlm_result.description,
             "status": "success",
@@ -876,15 +1113,20 @@ class WorkerService:
 
         target_ts = body.get("timestamp")
         images: list[bytes] = []
+        ev_start_ms = 0
+        ev_end_ms = 0
+        query_cam_id = ""
         for raw_url in raw_urls[:1]:
             resolved = self._resolve_controller_url(raw_url)
             orig_query = dict(parse_qsl(urlsplit(resolved).query))
+            query_cam_id = orig_query.get("camera", "")
             window: tuple[int, int] | None = None
             offset_s = 1.0
             try:
                 start_ms = int(orig_query["start"]) if "start" in orig_query else None
                 end_ms = int(orig_query["end"]) if "end" in orig_query else None
                 if start_ms is not None and end_ms is not None and end_ms > start_ms:
+                    ev_start_ms, ev_end_ms = start_ms, end_ms
                     if isinstance(target_ts, (int, float)):
                         anchor = min(max(int(target_ts), start_ms), end_ms)
                     else:
@@ -910,16 +1152,33 @@ class WorkerService:
                 images.append(await self._extract_frame(data, offset_s))
         if not images:
             raise ValueError("on_demand job provided no usable media")
+        cam_id = str(body.get("cameraId") or body.get("camera") or query_cam_id or "")
+        if ev_start_ms == 0 and isinstance(target_ts, (int, float)):
+            ev_start_ms = ev_end_ms = int(target_ts)
+        query_embeddings: list[tuple[str | None, list[float]]] = []
+        if (
+            self.config.embeddings.enabled
+            and self.config.embeddings.backend == "clip"
+            and self.config.vision.cross_camera_context_seconds > 0
+            and self._recent_sightings
+        ):
+            [full_vec] = await self.embedder.embed_image_crops(images[0], [(0.0, 0.0, 1.0, 1.0)])
+            query_embeddings.append((None, full_vec))
         async with self._vlm_sem:
-            vlm_result = await self.vision.describe(images, summary_only=True)
+            hint = self._build_context_hint(
+                camera_id=cam_id,
+                start_ms=ev_start_ms,
+                end_ms=ev_end_ms,
+                queries=query_embeddings,
+            )
+            vlm_result = await self.vision.describe(images, summary_only=True, hint=hint)
         await self._post_json_callback(job.res_url, {"description": vlm_result.description})
         elapsed_ms = round((time.monotonic() - started) * 1000)
-        cam_id = str(body.get("cameraId") or body.get("camera") or "?")
         evt_id = str(body.get("eventId") or body.get("event") or "?")
         LOG.info(
             "On-demand AI Summary event=%s cam=%s in %.1fs: %r",
             evt_id,
-            cam_id,
+            cam_id or "?",
             elapsed_ms / 1000.0,
             vlm_result.description,
         )

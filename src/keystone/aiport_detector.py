@@ -585,20 +585,21 @@ class SmartDetectTracker:
 
         return events
 
-    def _descriptor(self, tr: _Track, wall_ms: int) -> dict[str, Any]:
-        conf_int = max(1, min(99, round(tr.confidence * 100)))
+    def _descriptor(self, tr: _Track, wall_ms: int, *, use_best: bool = False) -> dict[str, Any]:
+        conf_val = tr.best_conf if (use_best and tr.best_conf > 0) else tr.confidence
+        box_1000 = tr.best_box_1000 if (use_best and tr.best_conf > 0) else tr.box_1000
+        conf_int = max(1, min(99, round(conf_val * 100)))
         attrs: dict[str, Any] = {"color": None, "faceMask": None, "vehicleType": None}
         if tr.object_type == "vehicle" and tr.vehicle_type:
             attrs["vehicleType"] = {"confidence": conf_int, "val": tr.vehicle_type}
         return {
             "attributes": attrs,
-            "confidence": conf_int,
-            "coord": [int(v) for v in tr.box_1000],
+            "confidenceLevel": conf_int,
+            "coord": [int(v) for v in box_1000],
             "coord3d": [-1, -1],
             "depth": None,
             "duration": max(500, wall_ms - tr.first_seen_ms),
             "firstShownTimeMs": tr.first_seen_ms,
-            "id": str(tr.tracker_id),
             "idleSinceTimeMs": 0,
             "intelligenceZones": [],
             "licensePlate": None,
@@ -610,6 +611,7 @@ class SmartDetectTracker:
             "speed": None,
             "stationary": False,
             "timestamp": wall_ms,
+            "trackerID": int(tr.tracker_id),
             "zones": list(tr.zones) or [1],
         }
 
@@ -646,8 +648,7 @@ class SmartDetectTracker:
             "tamperStatus": None,
             "smartDetectSnapshots": None,
             "smartDetectSnapshotFullFoV": "",
-            "attributesForTracks": None,
-            "trackerIdAttrMap": None,
+            "trackerIDAttrMap": None,
         }
 
     def _build_leave_payload(self, *, wall_ms: int, stream_ms: int) -> dict[str, Any]:
@@ -676,7 +677,7 @@ class SmartDetectTracker:
             x, y, bw, bh = tr.best_box_1000
             snaps.append(
                 {
-                    "trackerId": tr.tracker_id,
+                    "trackerID": int(tr.tracker_id),
                     "clockBestWall": tr.best_wall_ms,
                     "clockBestMonotonic": tr.best_stream_ms,
                     "smartDetectSnapshot": fname,
@@ -691,7 +692,7 @@ class SmartDetectTracker:
                 "objectType": tr.object_type,
                 "confidence": conf_int,
                 "zone": list(tr.zones) or [1],
-                "trackerId": tr.tracker_id,
+                "trackerId": int(tr.tracker_id),
             }
             if tr.object_type == "vehicle" and tr.vehicle_type:
                 entry["vehicleType"] = {"confidence": conf_int, "val": tr.vehicle_type}
@@ -703,7 +704,7 @@ class SmartDetectTracker:
             "clockStream": stream_ms,
             "clockStreamRate": 1000,
             "edgeType": "leave",
-            "descriptors": [self._descriptor(tr, wall_ms) for tr in ranked],
+            "descriptors": [self._descriptor(tr, wall_ms, use_best=True) for tr in ranked],
             "zonesStatus": self._zones_status(ranked, "leave", use_best=True),
             "linesStatus": None,
             "loiterZonesStatus": None,
@@ -713,6 +714,5 @@ class SmartDetectTracker:
             "smartDetectSnapshotFullFoV": full_fov_name,
             "smartDetectSnapshotFullFoVWidth": full_fov_w,
             "smartDetectSnapshotFullFoVHeight": full_fov_h,
-            "attributesForTracks": None,
-            "trackerIdAttrMap": attr_map or None,
+            "trackerIDAttrMap": attr_map or None,
         }
