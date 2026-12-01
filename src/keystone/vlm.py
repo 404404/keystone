@@ -26,13 +26,13 @@ DEFAULT_SYSTEM_PROMPT = (
     "Do NOT assume a vehicle is parked unless it stays in the same position across multiple frames; "
     "if only a single frame is shown, avoid claiming it is parked unless clearly stationary in a parking spot.\n"
     "Be concrete, accurate, and concise. Only describe details clearly visible.\n"
-    "For vehicles: identify color, make/brand (e.g. Tesla, Toyota, Ford, UPS, FedEx, Amazon), "
-    "and body type (sedan, SUV, pickup truck, van, motorcycle) when visually clear.\n"
+    "For vehicles: identify color, make/brand (e.g. Tesla, Toyota, Ford, UPS, FedEx, Amazon, USPS), "
+    "and body type (sedan, SUV, pickup truck, van, motorcycle) when visually clear; "
+    "do not guess a specific model name unless clearly distinguishable.\n"
     "For people: identify clothing color/type, accessories (backpack, hat, package), and action.\n"
     "For animals: identify species and color.\n"
     "Return JSON matching this exact schema:\n"
-    '{"description": "One concise sentence (<= 22 words) naming key subject, specifics, and motion/action, e.g. '
-    'Red Tesla Model Y pulling into the driveway.", '
+    '{"description": "One concise sentence (<= 22 words) naming the main subject, clearly visible specifics, and motion/action.", '
     '"tags": ["lowercase", "single-or-two-word", "tags"], '
     '"attributes": {"vehicle_color": "", "vehicle_make": "", "vehicle_type": "", '
     '"clothing": "", "accessories": "", "carrier": ""}}'

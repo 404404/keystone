@@ -158,6 +158,9 @@ def test_select_vlm_timestamps_motion_brackets():
     # Single keyMoment in a 12.5s clip brackets +/- 1.0s around the anchor
     assert select_vlm_timestamps([4760], 0, 12527, 3) == [3760, 4760, 5760]
 
+    # Long clip (>= 15s) with +/- 2.0s bracket spans 4 seconds for slow motion / gate stops
+    assert select_vlm_timestamps([2000], 0, 9500, 3, bracket_ms=2000) == [200, 2000, 4200]
+
     # Single keyMoment near clip start shifts forward and preserves the anchor
     near_start = select_vlm_timestamps([300], 0, 8000, 3)
     assert len(near_start) == 3
@@ -210,6 +213,7 @@ async def test_vision_describe_multiframe_prompt(monkeypatch):
     assert captured["num_images"] == 3
     assert "Frame 1 at t=0.0s, Frame 2 at t=+1.0s, Frame 3 at t=+2.0s" in str(captured["user_prompt"])
     assert "chronological frames" in str(captured["system_prompt"])
+    assert "Model Y" not in str(captured["system_prompt"])
     assert res.description == "White sedan driving past the driveway."
 
 

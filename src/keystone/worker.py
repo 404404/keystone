@@ -630,8 +630,12 @@ class WorkerService:
         mp4_bytes = await self._fetch_bytes(media_url)
 
         # Decode chronological keyframes for VLM description (bracket single keyMoment for motion)
+        # Use a wider +/-2.0s bracket on longer events (>= 15s, e.g. loitering/gate stops) to capture slow motion.
         max_frames = max(1, self.config.vision.max_frames)
-        chosen = select_vlm_timestamps(moments, clip_start, clip_end, max_frames)
+        bracket_ms = 2000 if (end_ms - start_ms) >= 15_000 else 1000
+        chosen = select_vlm_timestamps(
+            moments, clip_start, clip_end, max_frames, bracket_ms=bracket_ms
+        )
 
         frame_cache: dict[int, bytes] = {}
         for ts in chosen:
