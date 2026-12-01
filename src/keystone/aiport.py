@@ -1,0 +1,1235 @@
+"""Native UniFi Protect AI Port X (0xa5f5) emulator for third-party ONVIF cameras."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import hmac
+import json
+import logging
+import secrets
+import ssl
+import time
+import uuid
+import zlib
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import aiohttp
+from aiohttp import web
+
+from .aiport_detector import (
+    MotionGate,
+    SmartDetectTracker,
+    SmartZone,
+    SnapshotRingBuffer,
+    YoloxDetector,
+    parse_protect_zones,
+)
+from .aiport_flv import FlvStreamRelay, redact_credentials
+from .config import Config
+from .control import DeviceStateStore
+from .tls import (
+    PinnedTCPConnector,
+    build_client_ssl_context,
+    build_server_ssl_context,
+    ensure_device_certificate,
+)
+
+LOG = logging.getLogger(__name__)
+
+
+@dataclass
+class PairedCameraState:
+    device_id: str  # Paired camera uppercase MAC
+    stream_url: str
+    width: int = 1920
+    height: int = 1080
+    fps: int = 25
+    audio: bool = True
+    destination: str = ""
+    stream_name: str = ""
+    relay_channel: str = "video1"
+    enabled_types: set[str] = field(default_factory=lambda: {"person", "vehicle", "animal"})
+    zones: list[SmartZone] | None = None
+    exclude_zones: list[SmartZone] = field(default_factory=list)
+    relay: FlvStreamRelay | None = None
+    analyzer_task: asyncio.Task[None] | None = None
+    tracker: SmartDetectTracker | None = None
+    latest_frame: bytes = b""
+    events_emitted: int = 0
+    frames_analyzed: int = 0
+
+
+class AiPortService:
+    """Emulates a native UniFi UP AI PORT X (0xa5f5) supporting up to 10x 1080p ONVIF cameras."""
+
+    def __init__(
+        self,
+        config: Config,
+        *,
+        expected_fingerprint: str,
+        detector: YoloxDetector | None = None,
+    ) -> None:
+        self.config = config
+        self.expected_fingerprint = expected_fingerprint
+        self.state_dir = config.state_dir / "aiport"
+        self.store = DeviceStateStore(self.state_dir, config.aiport.mac)
+        if not self.store.state.get("device_id"):
+            self.store.state["device_id"] = str(uuid.uuid4())
+            self.store.save()
+
+        self.detector = detector or YoloxDetector(
+            model_dir=Path(config.aiport.detector_model_dir or (config.state_dir / "models" / "yolox")),
+            variant=config.aiport.detector_variant,
+            auto_download=config.aiport.detector_auto_download,
+            threads=config.aiport.detector_threads,
+            confidence_threshold=config.aiport.confidence_threshold,
+        )
+        self.snapshots = SnapshotRingBuffer(max_items=256)
+
+        self._started_at = time.monotonic()
+        self._lock = asyncio.Lock()
+        self._wake = asyncio.Event()
+        self._msg_id = 1
+        self._clock_offset_ms = 0
+        self._pending_time_sync: dict[int, int] = {}
+        self._sessions: dict[str, float] = {}
+
+        self._client_ssl: ssl.SSLContext | None = None
+        self._server_ssl: ssl.SSLContext | None = None
+        self._mgmt_runner: web.AppRunner | None = None
+        self._session: aiohttp.ClientSession | None = None
+        self._upload_session: aiohttp.ClientSession | None = None
+        self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._cameras: dict[str, PairedCameraState] = {}
+
+        self.connected = False
+        self.authenticated = False
+        self.connections = 0
+        self.last_error: str | None = None
+        self.command_counts: dict[str, int] = {}
+        self.total_smart_events = 0
+
+    @property
+    def mac(self) -> str:
+        return self.store.mac
+
+    @property
+    def adopted(self) -> bool:
+        return self.store.adopted
+
+    @property
+    def device_id(self) -> str:
+        return str(self.store.state["device_id"])
+
+    def _next_msg_id(self) -> int:
+        mid = self._msg_id
+        self._msg_id += 1
+        return mid
+
+    def _password_matches(self, username: str | None, password: str | None) -> bool:
+        if not isinstance(username, str) or not isinstance(password, str):
+            return False
+        cred = self.store.state.get("credential")
+        if isinstance(cred, dict) and cred.get("salt") and cred.get("hash"):
+            if not hmac.compare_digest(username, str(cred.get("username", ""))):
+                return False
+            derived = hashlib.pbkdf2_hmac(
+                "sha256",
+                password.encode("utf-8"),
+                bytes.fromhex(cred["salt"]),
+                200_000,
+            )
+            return hmac.compare_digest(derived.hex(), str(cred["hash"]))
+        if hmac.compare_digest(username, self.config.aiport.username) and hmac.compare_digest(
+            password, self.config.aiport.password
+        ):
+            return True
+        if (
+            self.config.aiport.username in {"ubnt", "ui"}
+            and self.config.aiport.password in {"ubnt", "ui"}
+            and username in {"ubnt", "ui"}
+            and password in {"ubnt", "ui"}
+        ):
+            return True
+        return False
+
+    def _set_password(self, username: str, new_password: str) -> None:
+        salt = secrets.token_bytes(16)
+        digest = hashlib.pbkdf2_hmac("sha256", new_password.encode("utf-8"), salt, 200_000)
+        self.store.state["credential"] = {
+            "username": username,
+            "salt": salt.hex(),
+            "hash": digest.hex(),
+        }
+        self.store.save()
+
+    def get_discovery_info(self) -> dict[str, Any]:
+        return {
+            "type": self.config.aiport.model,
+            "sysid": self.config.aiport.sysid,
+            "version": self.config.aiport.firmware_version,
+            "mac": self.mac,
+            "uptime": int(time.monotonic() - self._started_at),
+        }
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "model": self.config.aiport.model,
+            "sysid": self.config.aiport.sysid,
+            "mac": self.mac,
+            "adopted": self.adopted,
+            "connected": self.connected,
+            "authenticated": self.authenticated,
+            "connections": self.connections,
+            "lastError": self.last_error,
+            "totalSmartEvents": self.total_smart_events,
+            "pairedCameras": [
+                {
+                    "deviceId": cam.device_id,
+                    "width": cam.width,
+                    "height": cam.height,
+                    "fps": cam.fps,
+                    "streamName": cam.stream_name,
+                    "relayRunning": bool(cam.relay and cam.relay.running),
+                    "bytesSent": cam.relay.bytes_sent if cam.relay else 0,
+                    "framesAnalyzed": cam.frames_analyzed,
+                    "eventsEmitted": cam.events_emitted,
+                }
+                for cam in self._cameras.values()
+            ],
+        }
+
+    def _features_payload(self, *, has_audio: bool = True) -> dict[str, Any]:
+        return {
+            "smartDetect": ["person", "vehicle", "animal"],
+            "motionDetect": ["enhanced", "stable"],
+            "smartDetectZones": True,
+            "smartDetectLines": False,
+            "smartDetectLoiterZones": False,
+            "squareEventThumbnail": True,
+            "audio": ["aac"] if has_audio else [],
+            "audioCodecs": ["aac"] if has_audio else [],
+            "audioStyle": ["nature"],
+            "videoCodecs": ["h264"],
+            "videoMode": ["default"],
+            "videoModeMaxFps": [30],
+            "mic": bool(has_audio),
+            "speaker": False,
+            "ledIR": False,
+            "truedaynight": False,
+            "streamEncryptable": False,
+            "edgeRecording": False,
+            "packageCamera": False,
+            "privacyMasks": {"maxMasks": 0},
+        }
+
+    @staticmethod
+    def _video_channel_payload(
+        *,
+        name: str,
+        width: int,
+        height: int,
+        fps: int,
+        max_bitrate: int,
+        min_bitrate: int = 32000,
+        stream_id: int = 1,
+        stream_ordinal: int = 0,
+        destination: str = "",
+        stream_name: str = "",
+    ) -> dict[str, Any]:
+        return {
+            "avSerializer": {
+                "type": "extendedFlv",
+                "destinations": [destination] if destination else [],
+                "parameters": {"streamName": stream_name},
+            },
+            "autoBitrate": True,
+            "autoFps": True,
+            "bitRateCbrAvg": max_bitrate,
+            "bitRateVbrMax": max_bitrate,
+            "bitRateVbrMin": min_bitrate,
+            "currentVbrBitrate": max_bitrate,
+            "enabled": True,
+            "fps": fps,
+            "gopModel": 0,
+            "height": height,
+            "horizontalFlip": False,
+            "idrInterval": 5,
+            "isCbr": False,
+            "maxFps": max(30, fps),
+            "minClientAdaptiveBitRate": 0,
+            "minMotionAdaptiveBitRate": 0,
+            "name": name,
+            "sourceId": 0,
+            "streamId": stream_id,
+            "streamOrdinal": stream_ordinal,
+            "type": "h264",
+            "validBitrateRangeMax": max_bitrate,
+            "validBitrateRangeMin": min_bitrate,
+            "validFpsValues": [1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 15, 16, 18, 20, 24, 25, 30],
+            "verticalFlip": False,
+            "width": width,
+        }
+
+    @staticmethod
+    def _audio_settings_payload(*, enabled: bool = True) -> dict[str, Any]:
+        return {
+            "bitRate": 64000,
+            "channels": 1,
+            "description": "audio",
+            "enableTemporalNoiseShaping": False,
+            "enabled": enabled,
+            "mode": "aac",
+            "quality": 0,
+            "sampleRate": 48000,
+            "type": "aac",
+            "volume": 100 if enabled else 0,
+        }
+
+    def create_mgmt_app(self) -> web.Application:
+        app = web.Application(client_max_size=64 * 1024)
+        for ver in ("1.1", "1.2"):
+            app.router.add_post(f"/api/{ver}/login", self._http_login)
+            app.router.add_post(f"/api/{ver}/manage", self._http_manage)
+            app.router.add_get(f"/api/{ver}/status", self._http_status)
+            app.router.add_get(f"/api/{ver}/info", self._http_status)
+            app.router.add_post(f"/api/{ver}/info", self._http_status)
+        app.router.add_get("/api/info", self._http_status)
+        return app
+
+    def _session_valid(self, request: web.Request) -> bool:
+        sid = request.cookies.get("AIROS_SESSIONID")
+        if not sid:
+            return False
+        now = time.monotonic()
+        # Prune expired sessions
+        expired = [k for k, exp in self._sessions.items() if exp <= now]
+        for k in expired:
+            self._sessions.pop(k, None)
+        for existing, exp in self._sessions.items():
+            if hmac.compare_digest(sid, existing) and exp > now:
+                return True
+        return False
+
+    async def _http_login(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except ValueError:
+            return web.json_response({"error": "Invalid JSON"}, status=422)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "JSON object required"}, status=422)
+        async with self._lock:
+            if not self._password_matches(body.get("username"), body.get("password")):
+                return web.json_response({"error": "Invalid credentials"}, status=401)
+            sid = secrets.token_hex(16)
+            if len(self._sessions) >= 64:
+                oldest = min(self._sessions, key=self._sessions.__getitem__)
+                self._sessions.pop(oldest, None)
+            self._sessions[sid] = time.monotonic() + 3600.0
+        resp = web.json_response({"status": "ok"})
+        resp.set_cookie("AIROS_SESSIONID", sid, httponly=True, path="/")
+        return resp
+
+    async def _http_status(self, request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "name": self.config.aiport.hostname,
+                "mac": self.mac,
+                "model": self.config.aiport.model,
+                "sysid": self.config.aiport.sysid,
+                "firmwareVersion": self.config.aiport.firmware_version,
+                "uptime": int(time.monotonic() - self._started_at),
+                "adopted": self.adopted,
+            }
+        )
+
+    async def _http_manage(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except ValueError:
+            return web.json_response({"error": "Invalid JSON"}, status=422)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "JSON object required"}, status=422)
+
+        mgmt = body.get("mgmt") if isinstance(body.get("mgmt"), dict) else body
+        token = mgmt.get("token")
+        hosts = mgmt.get("hosts")
+        if not isinstance(token, str) or not token:
+            return web.json_response({"error": "Missing adoption token"}, status=400)
+        if not isinstance(hosts, list) or not hosts:
+            return web.json_response({"error": "Missing controller hosts"}, status=400)
+
+        async with self._lock:
+            if "username" in body or "password" in body:
+                if not self._password_matches(body.get("username"), body.get("password")):
+                    LOG.warning("Rejected AI Port /api/1.2/manage from %s: invalid credentials", request.remote)
+                    return web.json_response({"error": "Invalid credentials"}, status=401)
+            elif not self._session_valid(request):
+                LOG.warning("Rejected AI Port /api/1.2/manage from %s: unauthenticated", request.remote)
+                return web.json_response({"error": "Authentication required"}, status=401)
+
+            allowed_hosts = {self.config.controller.host.lower()}
+            if request.remote:
+                allowed_hosts.add(request.remote.lower())
+            matched = False
+            for entry in hosts:
+                if not isinstance(entry, str):
+                    continue
+                parsed = urlsplit("wss://" + entry)
+                if (
+                    parsed.hostname
+                    and parsed.hostname.lower() in allowed_hosts
+                    and (parsed.port or 7442) == self.config.controller.control_port
+                ):
+                    matched = True
+                    break
+            if not matched:
+                LOG.warning("Rejected AI Port /api/1.2/manage: host mismatch (%r)", hosts)
+                return web.json_response({"error": "Controller host mismatch"}, status=400)
+
+            self.store.state["management"] = {
+                "token": token,
+                "hosts": [f"{self.config.controller.host}:{self.config.controller.control_port}"],
+                "protocol": "wss",
+            }
+            self.store.save()
+            self._wake.set()
+            ws = self._ws
+            if ws is not None and not ws.closed:
+                await ws.close()
+            LOG.info("Accepted Protect AI Port adoption from %s; connecting avclient WSS", request.remote)
+            return web.json_response({"status": "ok"})
+
+    async def start(self) -> None:
+        if self._task is not None:
+            return
+        cert_path, key_path = ensure_device_certificate(
+            self.state_dir, self.mac, self.config.device.advertise_ip
+        )
+        self._client_ssl = build_client_ssl_context(cert_path, key_path)
+        self._server_ssl = (
+            build_server_ssl_context(cert_path, key_path)
+            if self.config.aiport.mgmt_use_tls
+            else None
+        )
+
+        # Warm YOLOX detector upfront so pairing a camera emits smart events immediately
+        await self.detector.prepare()
+
+        # Scrub any legacy persisted paired_cameras (Protect re-sends fresh RTSP URLs via runAllStreams)
+        if "paired_cameras" in self.store.state:
+            self.store.state.pop("paired_cameras", None)
+            self.store.save()
+
+        # Start HTTPS /api/1.2/* management server
+        mgmt_app = self.create_mgmt_app()
+        self._mgmt_runner = web.AppRunner(mgmt_app, access_log=None)
+        await self._mgmt_runner.setup()
+        site = web.TCPSite(
+            self._mgmt_runner,
+            host=self.config.device.bind_host,
+            port=self.config.aiport.mgmt_port,
+            ssl_context=self._server_ssl,
+        )
+        await site.start()
+        LOG.info(
+            "AI Port management %s listening on %s:%d (MAC=%s, model=%s)",
+            "HTTPS" if self._server_ssl else "HTTP",
+            self.config.device.bind_host,
+            self.config.aiport.mgmt_port,
+            self.mac,
+            self.config.aiport.model,
+        )
+
+        connector = PinnedTCPConnector(
+            ssl_context=self._client_ssl,
+            expected_fingerprint=self.expected_fingerprint,
+        )
+        self._session = aiohttp.ClientSession(
+            connector=connector,
+            timeout=aiohttp.ClientTimeout(total=None, sock_connect=15),
+        )
+        upload_connector = PinnedTCPConnector(
+            ssl_context=self._client_ssl,
+            expected_fingerprint=self.expected_fingerprint,
+        )
+        self._upload_session = aiohttp.ClientSession(
+            connector=upload_connector,
+            timeout=aiohttp.ClientTimeout(total=20, sock_connect=10),
+        )
+        self._task = asyncio.create_task(self._run_loop(), name="keystone-aiport")
+
+    async def stop(self) -> None:
+        for cam in list(self._cameras.values()):
+            await self._stop_camera_pipelines(cam)
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+        if self._ws is not None and not self._ws.closed:
+            await self._ws.close()
+        self._ws = None
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+        if self._upload_session is not None and not self._upload_session.closed:
+            await self._upload_session.close()
+        self._upload_session = None
+        if self._mgmt_runner is not None:
+            await self._mgmt_runner.cleanup()
+            self._mgmt_runner = None
+        self.connected = False
+        self.authenticated = False
+
+    def _ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
+        host = self.config.controller.host
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        token = (self.store.state.get("management") or {}).get("token")
+        url = f"wss://{host}:{self.config.controller.control_port}/camera/1.0/ws"
+        if token and not self.adopted:
+            url += f"?token={token}"
+        headers = {
+            "camera-mac": self.mac,
+            "camera-model": self.config.aiport.sysid,
+            "camera-ip": self.config.device.advertise_ip,
+            "camera-firmware": self.config.aiport.firmware_version,
+            "adopted": "true" if self.adopted else "false",
+            "device-id": self.device_id,
+        }
+        return url, headers
+
+    async def _run_loop(self) -> None:
+        backoff = 1.0
+        while True:
+            self._wake.clear()
+            has_token = bool((self.store.state.get("management") or {}).get("token"))
+            if not self.adopted and not has_token:
+                # Wait until Protect calls POST /api/1.2/manage
+                await self._wake.wait()
+                continue
+            try:
+                await self._connect_once()
+                backoff = 1.0
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.connected = False
+                self.authenticated = False
+                self.last_error = redact_credentials(f"{type(exc).__name__}: {exc}")
+                LOG.warning("AI Port avclient WSS disconnected (%s); retrying in %.0fs", self.last_error, backoff)
+                backoff = min(30.0, backoff * 2)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), timeout=backoff)
+
+    async def _send_msg(
+        self,
+        function_name: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        response_expected: bool = False,
+        in_response_to: int = 0,
+    ) -> int:
+        ws = self._ws
+        if ws is None or ws.closed:
+            return 0
+        mid = self._next_msg_id()
+        wall_s = (int(time.time() * 1000) + self._clock_offset_ms) / 1000.0
+        ts_iso = datetime.fromtimestamp(wall_s, tz=UTC).isoformat(timespec="milliseconds").replace(
+            "+00:00", "Z"
+        )
+        frame = {
+            "from": "ubnt_avclient",
+            "to": "UniFiVideo",
+            "responseExpected": response_expected,
+            "functionName": function_name,
+            "payload": payload if payload is not None else {},
+            "messageId": mid,
+            "inResponseTo": in_response_to,
+            "timeStamp": ts_iso,
+        }
+        await ws.send_str(json.dumps(frame, separators=(",", ":")))
+        return mid
+
+    async def _connect_once(self) -> None:
+        assert self._session is not None
+        url, headers = self._ws_url_and_headers()
+        handlers: set[asyncio.Task[None]] = set()
+        time_sync_task: asyncio.Task[None] | None = None
+
+        async with self._session.ws_connect(
+            url,
+            protocols=("secure_transfer",),
+            headers=headers,
+            heartbeat=20,
+            autoclose=True,
+            autoping=True,
+        ) as ws:
+            self._ws = ws
+            self.connected = True
+            self.authenticated = False
+            self.last_error = None
+            self.connections += 1
+            LOG.info(
+                "Connected AI Port avclient WSS to %s (MAC=%s, adopted=%s, protocol=%s)",
+                url.split("?")[0],
+                self.mac,
+                self.adopted,
+                ws.protocol,
+            )
+
+            # 1. Send ubnt_avclient_hello immediately
+            uptime = max(1, int(time.monotonic() - self._started_at))
+            await self._send_msg(
+                "ubnt_avclient_hello",
+                {
+                    "adoptionCode": None,
+                    "connectionHost": self.config.controller.host,
+                    "connectionSecurePort": self.config.controller.control_port,
+                    "fwVersion": self.config.aiport.firmware_version,
+                    "hwrev": 1,
+                    "idleTime": 0,
+                    "ip": self.config.device.advertise_ip,
+                    "mac": self.mac,
+                    "model": self.config.aiport.model,
+                    "name": self.config.aiport.hostname,
+                    "protocolVersion": 67,
+                    "rebootTimeoutSec": 30,
+                    "semver": self.config.aiport.firmware_version,
+                    "totalLoad": 0.1,
+                    "upgradeTimeoutSec": 150,
+                    "uptime": uptime,
+                    "upSince": int(time.time() * 1000) - uptime * 1000,
+                    "features": self._features_payload(),
+                },
+                response_expected=True,
+            )
+
+            time_sync_task = asyncio.create_task(self._time_sync_loop(), name="keystone-aiport-ts")
+
+            try:
+                async for msg in ws:
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        task = asyncio.create_task(self._handle_text(msg.data))
+                        handlers.add(task)
+                        task.add_done_callback(handlers.discard)
+                    elif msg.type == aiohttp.WSMsgType.BINARY:
+                        raw_bytes = msg.data
+                        if raw_bytes[:1] == b"\x78":
+                            with contextlib.suppress(zlib.error):
+                                raw_bytes = zlib.decompress(raw_bytes)
+                        raw_text = raw_bytes.decode("utf-8", errors="replace")
+                        task = asyncio.create_task(self._handle_text(raw_text))
+                        handlers.add(task)
+                        task.add_done_callback(handlers.discard)
+                    elif msg.type == aiohttp.WSMsgType.ERROR:
+                        raise ConnectionError(f"AI Port WSS error (close_code={ws.close_code})")
+            finally:
+                if time_sync_task is not None:
+                    time_sync_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await time_sync_task
+                for task in handlers:
+                    task.cancel()
+                if handlers:
+                    await asyncio.gather(*handlers, return_exceptions=True)
+                self._ws = None
+                self.connected = False
+                self.authenticated = False
+
+    async def _time_sync_loop(self) -> None:
+        while True:
+            await asyncio.sleep(30.0)
+            if self._ws is None or self._ws.closed:
+                return
+            t0 = int(time.time() * 1000)
+            mid = await self._send_msg("ubnt_avclient_timeSync", {}, response_expected=True)
+            if mid:
+                self._pending_time_sync[mid] = t0
+
+    async def _handle_text(self, raw: str) -> None:
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            LOG.warning("Invalid JSON from Protect avclient: %r", raw[:120])
+            return
+        if not isinstance(msg, dict):
+            return
+
+        fn = str(msg.get("functionName") or "")
+        msg_id = int(msg.get("messageId") or 0)
+        in_resp = int(msg.get("inResponseTo") or 0)
+        resp_expected = bool(msg.get("responseExpected", False))
+        payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+
+        if in_resp:
+            if fn == "ubnt_avclient_timeSync" and in_resp in self._pending_time_sync:
+                t0 = self._pending_time_sync.pop(in_resp)
+                t3 = int(time.time() * 1000)
+                t1 = int(payload.get("t1") or 0)
+                t2 = int(payload.get("t2") or 0)
+                if t1 and t2:
+                    self._clock_offset_ms = ((t1 - t0) + (t2 - t3)) // 2
+            elif fn == "ubnt_avclient_hello":
+                LOG.info(
+                    "AI Port hello acknowledged by Protect (%s %s)",
+                    payload.get("controllerName", "?"),
+                    payload.get("controllerVersion", "?"),
+                )
+            return
+
+        self.command_counts[fn] = self.command_counts.get(fn, 0) + 1
+        LOG.debug("AI Port RPC: %s (id=%d, resp=%s)", fn, msg_id, resp_expected)
+
+        try:
+            reply = await self._dispatch_rpc(fn, payload)
+        except Exception as exc:
+            LOG.exception("AI Port RPC %s failed: %s", fn, exc)
+            reply = {"status": "error", "description": str(exc)}
+
+        if resp_expected:
+            await self._send_msg(fn, reply, response_expected=False, in_response_to=msg_id)
+
+    async def _dispatch_rpc(self, fn: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if fn == "ubnt_avclient_paramAgreement":
+            async with self._lock:
+                if not self.store.adopted:
+                    self.store.state["adopted"] = True
+                    mgmt = self.store.state.get("management")
+                    if isinstance(mgmt, dict):
+                        mgmt.pop("token", None)
+                    self.store.save()
+                    LOG.info("AI Port adoption confirmed by Protect paramAgreement!")
+            self.authenticated = True
+            return {
+                "authToken": secrets.token_hex(16),
+                "features": self._features_payload(),
+            }
+
+        if fn == "GetStreamList":
+            return {
+                "list": [
+                    {
+                        "deviceID": cam.device_id,
+                        "points": 3,
+                        "streamUrl": cam.stream_url,
+                        "type": "onvif",
+                    }
+                    for cam in self._cameras.values()
+                ]
+            }
+
+        if fn == "ResetAIPortStreams":
+            for cam in list(self._cameras.values()):
+                await self._stop_camera_pipelines(cam)
+            self._cameras.clear()
+            LOG.info("ResetAIPortStreams cleared all active AI Port camera pipelines")
+            return {"status": "ok"}
+
+        if fn == "OnvifStreamControl":
+            return await self._handle_onvif_stream_control(payload)
+
+        if fn == "ChangeVideoSettings":
+            return await self._handle_change_video_settings(payload)
+
+        if fn == "GetRequest":
+            return await self._handle_get_request(payload)
+
+        if fn in {"UpdateSmartDetectSettings", "ChangeSmartDetectSettings"}:
+            return self._handle_smart_detect_settings(payload)
+
+        if fn == "UpdateUsernamePassword":
+            user = payload.get("username")
+            pw = payload.get("password")
+            if isinstance(user, str) and isinstance(pw, str) and user and pw:
+                async with self._lock:
+                    self._set_password(user, pw)
+            return {}
+
+        if fn == "GetSystemStats":
+            uptime = max(1, int(time.monotonic() - self._started_at))
+            return {
+                "cpu": {"averageLoad": 0.15},
+                "memory": {"used": 256 * 1024 * 1024, "total": 4 * 1024 * 1024 * 1024},
+                "uptime": uptime,
+            }
+
+        if fn == "ChangeIspSettings":
+            return {
+                "aeMode": "auto",
+                "brightness": 50,
+                "contrast": 50,
+                "denoise": 50,
+                "hue": 50,
+                "irLedLevel": 255,
+                "irLedMode": "auto",
+                "saturation": 50,
+                "sharpness": 50,
+                "wdr": 1,
+                "flip": 0,
+                "mirror": 0,
+                "mountPosition": "wall",
+                **payload,
+            }
+
+        if fn in {
+            "ChangeOsdSettings",
+            "ChangeSoundLedSettings",
+            "ChangeAnalyticsSettings",
+            "ChangeEnhancedMotionSettings",
+            "ChangeTalkbackSettings",
+            "AudioAgentChangeTuning",
+            "AnalyticsTest",
+            "SmartMotionTest",
+            "ManageRecording",
+            "NetworkStatus",
+            "EnableLogging",
+            "StopLogging",
+            "SetTimezone",
+            "ResetIspSettings",
+        }:
+            return payload
+
+        LOG.debug("AI Port acknowledging unhandled RPC %s", fn)
+        return payload
+
+    async def _handle_onvif_stream_control(self, payload: dict[str, Any]) -> dict[str, Any]:
+        dev_id = str(payload.get("deviceID") or "").strip().upper()
+        streaming = bool(payload.get("streaming", False))
+        if not dev_id:
+            return {"status": "error", "description": "missing deviceID"}
+
+        if not streaming:
+            cam = self._cameras.pop(dev_id, None)
+            if cam is not None:
+                await self._stop_camera_pipelines(cam)
+            used_points = len(self._cameras) * 3
+            LOG.info("AI Port unpaired/stopped ONVIF camera %s (usedPoints=%d)", dev_id, used_points)
+            return {"status": "stopped", "usedPoints": used_points}
+
+        stream_url = str(payload.get("streamUrl") or "")
+        if not stream_url:
+            return {"status": "error", "description": "missing streamUrl"}
+
+        cam = self._cameras.get(dev_id)
+        url_changed = False
+        if cam is None:
+            cam = PairedCameraState(device_id=dev_id, stream_url=stream_url)
+            self._cameras[dev_id] = cam
+        elif cam.stream_url != stream_url:
+            cam.stream_url = stream_url
+            url_changed = True
+
+        cam.width = int(payload.get("width") or cam.width or 1920)
+        cam.height = int(payload.get("height") or cam.height or 1080)
+        cam.fps = int(payload.get("fps") or cam.fps or 25)
+        cam.audio = bool(payload.get("audio", True))
+
+        if url_changed:
+            if cam.relay is not None and cam.destination:
+                await cam.relay.stop()
+                cam.relay = FlvStreamRelay(
+                    ffmpeg_path=self.config.ffmpeg_path,
+                    device_id=dev_id,
+                    rtsp_url=cam.stream_url,
+                    destination=cam.destination,
+                    stream_name=cam.stream_name or f"{dev_id}_0",
+                    include_audio=cam.audio,
+                    client_ssl_context=self._client_ssl,
+                    expected_fingerprint=self.expected_fingerprint,
+                    clock_offset_ms=lambda: self._clock_offset_ms,
+                )
+                cam.relay.start()
+            if cam.analyzer_task is not None and not cam.analyzer_task.done():
+                cam.analyzer_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await cam.analyzer_task
+                cam.analyzer_task = None
+
+        self._ensure_analyzer(cam)
+        used_points = len(self._cameras) * 3
+        LOG.info(
+            "AI Port paired ONVIF camera %s (%dx%d@%dfps, audio=%s, usedPoints=%d)",
+            dev_id,
+            cam.width,
+            cam.height,
+            cam.fps,
+            cam.audio,
+            used_points,
+        )
+
+        # Schedule EventFeatureFlagsUpdated + EventAIPortStatus after OnvifStreamControl reply
+        asyncio.create_task(self._emit_camera_ready(dev_id))
+        return {"status": "started", "usedPoints": used_points}
+
+    async def _emit_camera_ready(self, dev_id: str) -> None:
+        await asyncio.sleep(0.25)
+        cam = self._cameras.get(dev_id)
+        if cam is None:
+            return
+        await self._send_msg(
+            "EventFeatureFlagsUpdated",
+            {
+                "deviceID": dev_id,
+                **self._features_payload(has_audio=cam.audio),
+            },
+        )
+        await asyncio.sleep(0.25)
+        if dev_id not in self._cameras:
+            return
+        await self._send_msg(
+            "EventAIPortStatus",
+            {
+                "deviceID": dev_id,
+                "isStreaming": True,
+                "isSmartDetectReady": True,
+                "isAudioEventReady": False,
+            },
+        )
+        LOG.info("Emitted EventFeatureFlagsUpdated + EventAIPortStatus ready for %s", dev_id)
+        # Re-emit feature flags once after pairing settles in case isPairedWithAiPort toggled after start
+        await asyncio.sleep(2.5)
+        cam = self._cameras.get(dev_id)
+        if cam is not None and self.connected:
+            await self._send_msg(
+                "EventFeatureFlagsUpdated",
+                {
+                    "deviceID": dev_id,
+                    **self._features_payload(has_audio=cam.audio),
+                },
+            )
+
+    async def _handle_change_video_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        dev_id = str(payload.get("deviceID") or "").strip().upper()
+        video = payload.get("video") if isinstance(payload.get("video"), dict) else {}
+        cam = self._cameras.get(dev_id) if dev_id else None
+
+        if cam is not None:
+            # Prefer video1 (primary stream); never let a disabled secondary channel stop an active primary relay.
+            channel_order = [cam.relay_channel] + [
+                k for k in ("video1", "video2", "video3") if k != cam.relay_channel
+            ]
+            selected_key: str | None = None
+            selected_dest: str = ""
+            selected_stream: str = cam.stream_name or f"{dev_id}_0"
+            for ch_key in channel_order:
+                ch_cfg = video.get(ch_key)
+                if not isinstance(ch_cfg, dict):
+                    continue
+                avs = ch_cfg.get("avSerializer") if isinstance(ch_cfg.get("avSerializer"), dict) else {}
+                dests = avs.get("destinations") if isinstance(avs.get("destinations"), list) else []
+                params = avs.get("parameters") if isinstance(avs.get("parameters"), dict) else {}
+                if not dests:
+                    continue
+                dest = str(dests[0])
+                stream_name = str(params.get("streamName") or cam.stream_name or f"{dev_id}_0")
+                if not dest.startswith("file:///dev/null"):
+                    selected_key = ch_key
+                    selected_dest = dest
+                    selected_stream = stream_name
+                    break
+                if ch_key == cam.relay_channel and selected_key is None:
+                    selected_key = ch_key
+                    selected_dest = dest
+                    selected_stream = stream_name
+
+            if selected_key is not None:
+                if selected_dest.startswith("file:///dev/null"):
+                    if cam.relay is not None:
+                        await cam.relay.stop()
+                        cam.relay = None
+                    cam.destination = ""
+                elif (
+                    selected_dest != cam.destination
+                    or selected_stream != cam.stream_name
+                    or cam.relay is None
+                    or cam.relay.rtsp_url != cam.stream_url
+                ):
+                    if cam.relay is not None:
+                        await cam.relay.stop()
+                    cam.relay_channel = selected_key
+                    cam.destination = selected_dest
+                    cam.stream_name = selected_stream
+                    cam.relay = FlvStreamRelay(
+                        ffmpeg_path=self.config.ffmpeg_path,
+                        device_id=dev_id,
+                        rtsp_url=cam.stream_url,
+                        destination=selected_dest,
+                        stream_name=selected_stream,
+                        include_audio=cam.audio,
+                        client_ssl_context=self._client_ssl,
+                        expected_fingerprint=self.expected_fingerprint,
+                        clock_offset_ms=lambda: self._clock_offset_ms,
+                    )
+                    cam.relay.start()
+
+            return {
+                "audio": self._audio_settings_payload(enabled=cam.audio),
+                "video": {
+                    "video1": self._video_channel_payload(
+                        name="video1",
+                        width=cam.width,
+                        height=cam.height,
+                        fps=cam.fps,
+                        max_bitrate=6000000,
+                        stream_id=1,
+                        stream_ordinal=0,
+                        destination=cam.destination,
+                        stream_name=cam.stream_name,
+                    ),
+                },
+                "deviceID": dev_id,
+            }
+
+        # Provisioning response when Protect queries default video settings on the AI Port itself
+        return {
+            "audio": self._audio_settings_payload(enabled=True),
+            "video": {
+                "video1": self._video_channel_payload(
+                    name="video1",
+                    width=1920,
+                    height=1080,
+                    fps=25,
+                    max_bitrate=6000000,
+                    stream_id=1,
+                    stream_ordinal=0,
+                ),
+                "video2": self._video_channel_payload(
+                    name="video2",
+                    width=1280,
+                    height=720,
+                    fps=25,
+                    max_bitrate=2500000,
+                    stream_id=2,
+                    stream_ordinal=1,
+                ),
+                "video3": self._video_channel_payload(
+                    name="video3",
+                    width=640,
+                    height=360,
+                    fps=25,
+                    max_bitrate=1000000,
+                    stream_id=3,
+                    stream_ordinal=2,
+                ),
+            },
+        }
+
+    def _handle_smart_detect_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        dev_id = str(payload.get("deviceID") or "").strip().upper()
+        cam = self._cameras.get(dev_id)
+        if cam is not None:
+            obj_types = payload.get("objectTypes")
+            if obj_types is None:
+                obj_types = payload.get("enableSmartDetect")
+            if isinstance(obj_types, list):
+                allowed = {str(t) for t in obj_types if str(t) in {"person", "vehicle", "animal"}}
+                cam.enabled_types = allowed
+                if cam.tracker is not None:
+                    cam.tracker.allowed_types = set(allowed)
+            if "zones" in payload and isinstance(payload.get("zones"), dict):
+                cam.zones = parse_protect_zones(payload["zones"])
+                if cam.tracker is not None:
+                    cam.tracker.zones = list(cam.zones)
+            if "excludeZones" in payload and isinstance(payload.get("excludeZones"), dict):
+                cam.exclude_zones = parse_protect_zones(payload["excludeZones"])
+                if cam.tracker is not None:
+                    cam.tracker.exclude_zones = list(cam.exclude_zones)
+        return payload
+
+    async def _handle_get_request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        what = str(payload.get("what") or "")
+        uri = str(payload.get("uri") or "")
+        filename = str(payload.get("filename") or "")
+        dev_id = str(payload.get("deviceID") or "").strip().upper()
+
+        if not uri:
+            return {"status": "error", "statusCode": 400}
+
+        jpeg_bytes: bytes | None = None
+        if filename:
+            jpeg_bytes = self.snapshots.get(filename)
+        elif dev_id:
+            cam = self._cameras.get(dev_id)
+            if cam is not None and cam.latest_frame:
+                jpeg_bytes = cam.latest_frame
+        elif what == "snapshot":
+            # Generic AI Port device thumbnail poll (no filename and no specific camera deviceID)
+            for cam in self._cameras.values():
+                if cam.latest_frame:
+                    jpeg_bytes = cam.latest_frame
+                    break
+
+        if not jpeg_bytes:
+            LOG.warning("GetRequest miss (what=%s filename=%s deviceID=%s)", what, filename, dev_id)
+            return {"status": "error", "statusCode": 404}
+
+        await self._upload_snapshot(uri, jpeg_bytes, filename or "snapshot.jpg")
+        return {"status": "ok", "statusCode": 200}
+
+    async def _upload_snapshot(self, uri: str, jpeg_bytes: bytes, filename: str) -> None:
+        assert self._upload_session is not None
+        parsed = urlsplit(uri)
+        if parsed.hostname and parsed.hostname.lower() != self.config.controller.host.lower():
+            raise ValueError(f"Refusing non-controller upload host: {parsed.hostname}")
+        form = aiohttp.FormData()
+        form.add_field("payload", jpeg_bytes, filename=filename, content_type="image/jpeg")
+        async with self._upload_session.post(uri, data=form, allow_redirects=False) as resp:
+            if not 200 <= resp.status < 300:
+                text = (await resp.text())[:200]
+                raise RuntimeError(f"Snapshot upload HTTP {resp.status}: {text}")
+        LOG.debug("Uploaded snapshot %s (%d bytes) -> %s", filename, len(jpeg_bytes), parsed.path)
+
+    def _ensure_analyzer(self, cam: PairedCameraState) -> None:
+        if cam.tracker is None:
+            cam.tracker = SmartDetectTracker(
+                device_id=cam.device_id,
+                snapshots=self.snapshots,
+                allowed_types=set(cam.enabled_types),
+                zones=list(cam.zones) if cam.zones is not None else None,
+                exclude_zones=list(cam.exclude_zones),
+                leave_grace_ms=int(self.config.aiport.leave_grace_seconds * 1000),
+            )
+        if cam.analyzer_task is None or cam.analyzer_task.done():
+            cam.analyzer_task = asyncio.create_task(
+                self._analyze_camera_loop(cam),
+                name=f"keystone-detect-{cam.device_id}",
+            )
+
+    async def _stop_camera_pipelines(self, cam: PairedCameraState) -> None:
+        if cam.relay is not None:
+            await cam.relay.stop()
+            cam.relay = None
+        if cam.analyzer_task is not None:
+            cam.analyzer_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await cam.analyzer_task
+            cam.analyzer_task = None
+
+    async def _analyze_camera_loop(self, cam: PairedCameraState) -> None:
+        """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
+        backoff = 1.0
+        motion_gate = MotionGate(threshold=self.config.aiport.motion_threshold)
+        assert cam.tracker is not None
+
+        while cam.device_id in self._cameras:
+            proc: asyncio.subprocess.Process | None = None
+            try:
+                args = [
+                    self.config.ffmpeg_path,
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-rtsp_transport",
+                    "tcp",
+                    "-i",
+                    cam.stream_url,
+                    "-an",
+                    "-vf",
+                    f"fps={self.config.aiport.detect_fps},scale=960:-2",
+                    "-q:v",
+                    "4",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "pipe:1",
+                ]
+                proc = await asyncio.create_subprocess_exec(
+                    *args,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                assert proc.stdout is not None
+                backoff = 1.0
+                buf = bytearray()
+                last_forced_infer = 0.0
+
+                while cam.device_id in self._cameras:
+                    chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=30.0)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    while True:
+                        soi = buf.find(b"\xff\xd8")
+                        if soi == -1:
+                            if len(buf) > 2:
+                                del buf[:-2]
+                            break
+                        eoi = buf.find(b"\xff\xd9", soi + 2)
+                        if eoi == -1:
+                            if soi > 0:
+                                del buf[:soi]
+                            break
+                        frame = bytes(buf[soi : eoi + 2])
+                        del buf[: eoi + 2]
+
+                        cam.latest_frame = frame
+                        cam.frames_analyzed += 1
+
+                        now_mono = time.monotonic()
+                        should_infer = (
+                            cam.tracker.active
+                            or motion_gate.has_motion(frame)
+                            or (now_mono - last_forced_infer >= 60.0)
+                        )
+                        if not should_infer:
+                            continue
+                        last_forced_infer = now_mono
+
+                        dets = await self.detector.detect(frame)
+                        if cam.relay is not None:
+                            wall_ms, stream_ms = cam.relay.current_clocks()
+                        else:
+                            wall_ms = int(time.time() * 1000) + self._clock_offset_ms
+                            stream_ms = int((now_mono - self._started_at) * 1000)
+
+                        events = cam.tracker.update(
+                            dets, frame, wall_ms=wall_ms, stream_ms=stream_ms
+                        )
+                        for ev_payload in events:
+                            await self._send_msg("EventSmartDetect", ev_payload)
+                            cam.events_emitted += 1
+                            self.total_smart_events += 1
+                            if ev_payload.get("edgeType") in {"enter", "leave"}:
+                                types = sorted(
+                                    {d["objectType"] for d in ev_payload.get("descriptors") or []}
+                                )
+                                LOG.info(
+                                    "AI Port EventSmartDetect %s cam=%s objects=%s snaps=%d",
+                                    ev_payload.get("edgeType"),
+                                    cam.device_id,
+                                    types,
+                                    len(ev_payload.get("smartDetectSnapshots") or []),
+                                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.warning(
+                    "AI Port analyzer for %s interrupted (%s); retrying in %.0fs",
+                    cam.device_id,
+                    redact_credentials(str(exc)),
+                    backoff,
+                )
+                backoff = min(15.0, backoff * 2)
+            finally:
+                if proc is not None and proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.terminate()
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(proc.wait(), timeout=3.0)
+                    if proc.returncode is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+            if cam.device_id in self._cameras:
+                await asyncio.sleep(backoff)

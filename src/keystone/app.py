@@ -1,0 +1,284 @@
+"""Main runtime orchestrator wiring discovery, HTTPS mgmt, WSS control, worker, search, and UI."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+
+from aiohttp import web
+
+from .aiport import AiPortService
+from .brand import APP_NAME, APP_VERSION
+from .config import Config
+from .control import ControlService, DeviceStateStore
+from .discovery import DiscoveryService, DiscoveryTarget
+from .embedder import Embedder, create_embedder
+from .notifier import EventNotifier
+from .ram_tags import RamTagVocabulary
+from .search import SearchService
+from .tls import (
+    build_client_ssl_context,
+    build_server_ssl_context,
+    ensure_device_certificate,
+    load_or_pin_fingerprint,
+)
+from .vlm import VisionClient
+from .web_ui import create_status_app
+from .worker import WorkerService
+
+LOG = logging.getLogger(__name__)
+
+
+class KeystoneRuntime:
+    """Top-level lifecycle manager for all Keystone services."""
+
+    def __init__(
+        self,
+        config: Config,
+        *,
+        embedder: Embedder | None = None,
+        vision: VisionClient | None = None,
+    ) -> None:
+        self.config = config.resolve_defaults()
+        self.store = DeviceStateStore(self.config.state_dir, self.config.device.mac)
+        self.vocab = RamTagVocabulary()
+        self.vision = vision or VisionClient(self.config.vision)
+        self.embedder = embedder or create_embedder(self.config.embeddings)
+        self.notifier = EventNotifier(self.config.notifier)
+
+        self.control: ControlService | None = None
+        self.worker: WorkerService | None = None
+        self.search: SearchService | None = None
+        self.aiport: AiPortService | None = None
+        self.discovery: DiscoveryService | None = None
+        self._mgmt_runner: web.AppRunner | None = None
+        self._web_runner: web.AppRunner | None = None
+
+    def get_status(self) -> dict[str, Any]:
+        console_info = self.store.state.get("console_info") or {}
+        return {
+            "app": APP_NAME,
+            "version": APP_VERSION,
+            "mac": self.store.mac,
+            "advertiseIp": self.config.device.advertise_ip,
+            "controllerHost": self.config.controller.host,
+            "control": {
+                "adopted": self.store.adopted,
+                "connected": self.control.connected if self.control else False,
+                "connections": self.control.connections if self.control else 0,
+                "lastError": self.control.last_error if self.control else None,
+                "consoleName": console_info.get("consoleName"),
+                "protectVersion": console_info.get("protectVersion"),
+                "commands": dict(self.control.command_counts) if self.control else {},
+            },
+            "search": {
+                "connected": self.search.connected if self.search else False,
+                "lastError": self.search.last_error if self.search else None,
+                "queriesServed": self.search.queries_served if self.search else 0,
+                "imageQueriesServed": self.search.image_queries_served if self.search else 0,
+            },
+            "aiport": self.aiport.status() if self.aiport else {"enabled": False},
+            "worker": self.worker.status() if self.worker else {},
+            "vision": {
+                "provider": self.config.vision.provider,
+                "model": self.config.vision.model,
+                "baseUrl": self.config.vision.base_url,
+            },
+            "embeddings": {
+                "enabled": self.config.embeddings.enabled,
+                "backend": self.config.embeddings.backend,
+                "provider": getattr(self.embedder, "active_provider", "ready"),
+            },
+        }
+
+    async def start(self) -> None:
+        cert_path, key_path = ensure_device_certificate(
+            self.config.state_dir, self.store.mac, self.config.device.advertise_ip
+        )
+        client_ssl = build_client_ssl_context(cert_path, key_path)
+        server_ssl = (
+            build_server_ssl_context(cert_path, key_path)
+            if self.config.device.mgmt_use_tls
+            else None
+        )
+
+        # Pin controller TLS fingerprints (control/media share :7442/:7444; search :7443 may differ)
+        control_fp, _ = await asyncio.to_thread(
+            load_or_pin_fingerprint,
+            self.config.state_dir,
+            "control",
+            self.config.controller.host,
+            self.config.controller.control_port,
+            configured_fingerprint=self.config.controller.control_fingerprint,
+            auto_pin=self.config.controller.auto_pin_tls,
+        )
+        search_fp: str | None = None
+        if self.config.embeddings.enabled:
+            try:
+                search_fp, _ = await asyncio.to_thread(
+                    load_or_pin_fingerprint,
+                    self.config.state_dir,
+                    "search",
+                    self.config.controller.host,
+                    self.config.controller.search_port,
+                    configured_fingerprint=self.config.controller.search_fingerprint,
+                    auto_pin=self.config.controller.auto_pin_tls,
+                )
+            except Exception as exc:
+                LOG.warning(
+                    "Could not fetch search port :%d cert at startup (%s); will retry pinning when connecting",
+                    self.config.controller.search_port,
+                    exc,
+                )
+
+        # Warm up CLIP embedder in background or upfront so Find Anything answers immediately
+        if self.config.embeddings.enabled:
+            await self.embedder.prepare()
+
+        self.worker = WorkerService(
+            self.config,
+            self.store,
+            self.vision,
+            self.embedder,
+            self.vocab,
+            self.notifier,
+            client_ssl_context=client_ssl,
+            media_fingerprint=control_fp,
+        )
+        self.search = SearchService(
+            self.config,
+            self.store,
+            self.embedder,
+            self.vocab,
+            client_ssl_context=client_ssl,
+            search_fingerprint=search_fp,
+            media_fingerprint=control_fp,
+        )
+
+        async def _on_adopted() -> None:
+            if self.search is not None:
+                await self.search.start()
+
+        self.control = ControlService(
+            self.config,
+            self.store,
+            client_ssl_context=client_ssl,
+            expected_fingerprint=control_fp,
+            job_handler=self.worker.submit,
+            queue_status=self.worker.status,
+            on_adopted=_on_adopted,
+        )
+
+        # 1. Start HTTPS management API (/api/info, /api/adopt)
+        mgmt_app = self.control.create_mgmt_app()
+        self._mgmt_runner = web.AppRunner(mgmt_app, access_log=None)
+        await self._mgmt_runner.setup()
+        mgmt_site = web.TCPSite(
+            self._mgmt_runner,
+            host=self.config.device.bind_host,
+            port=self.config.device.mgmt_port,
+            ssl_context=server_ssl,
+        )
+        await mgmt_site.start()
+        LOG.info(
+            "Management %s listening on %s:%d",
+            "HTTPS" if server_ssl else "HTTP",
+            self.config.device.bind_host,
+            self.config.device.mgmt_port,
+        )
+
+        # 2. Start optional status web UI
+        if self.config.web.enabled:
+            ui_app = create_status_app(
+                self.get_status,
+                lambda: list(self.worker.recent_events) if self.worker else [],
+            )
+            self._web_runner = web.AppRunner(ui_app, access_log=None)
+            await self._web_runner.setup()
+            ui_site = web.TCPSite(
+                self._web_runner,
+                host=self.config.web.bind_host,
+                port=self.config.web.port,
+            )
+            await ui_site.start()
+            LOG.info(
+                "Status UI listening on http://%s:%d",
+                self.config.web.bind_host,
+                self.config.web.port,
+            )
+
+        # 3. Start worker, optional AI Port X, UDP discovery, control WSS, and search WSS
+        await self.worker.start()
+
+        if self.config.aiport.enabled:
+            self.aiport = AiPortService(
+                self.config,
+                expected_fingerprint=control_fp,
+            )
+            await self.aiport.start()
+
+        if self.config.device.discovery_enabled:
+            targets = [
+                DiscoveryTarget(
+                    mac=self.store.mac,
+                    advertise_ip=self.config.device.advertise_ip,
+                    hostname=self.config.device.hostname,
+                    info_provider=self.control.get_info,
+                    adopted_provider=lambda: self.store.adopted,
+                )
+            ]
+            if self.aiport is not None:
+                aiport = self.aiport
+                targets.append(
+                    DiscoveryTarget(
+                        mac=aiport.mac,
+                        advertise_ip=self.config.device.advertise_ip,
+                        hostname=self.config.aiport.hostname,
+                        info_provider=aiport.get_discovery_info,
+                        adopted_provider=lambda: aiport.adopted,
+                    )
+                )
+            self.discovery = DiscoveryService(
+                port=self.config.device.discovery_port,
+                targets=targets,
+            )
+            await self.discovery.start()
+
+        await self.control.start()
+        if self.config.embeddings.enabled:
+            await self.search.start()
+
+        LOG.info(
+            "%s v%s ready (MAC=%s, IP=%s, controller=%s, adopted=%s, aiport=%s)",
+            APP_NAME,
+            APP_VERSION,
+            self.store.mac,
+            self.config.device.advertise_ip,
+            self.config.controller.host,
+            self.store.adopted,
+            self.aiport.mac if self.aiport else "disabled",
+        )
+
+    async def stop(self) -> None:
+        if self.discovery is not None:
+            await self.discovery.stop()
+            self.discovery = None
+        if self.aiport is not None:
+            await self.aiport.stop()
+            self.aiport = None
+        if self.search is not None:
+            await self.search.stop()
+        if self.control is not None:
+            await self.control.stop()
+        if self.worker is not None:
+            await self.worker.stop()
+        if self._mgmt_runner is not None:
+            await self._mgmt_runner.cleanup()
+            self._mgmt_runner = None
+        if self._web_runner is not None:
+            await self._web_runner.cleanup()
+            self._web_runner = None
+        await self.vision.close()
+        await self.embedder.close()
+        await self.notifier.close()

@@ -1,0 +1,265 @@
+"""Configuration schema and YAML/environment loader."""
+
+from __future__ import annotations
+
+import os
+import secrets
+import shutil
+import socket
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .brand import DEFAULT_HOSTNAME, env_var
+
+
+def detect_local_ip(target_host: str = "192.168.1.1") -> str:
+    """Best-effort detection of the LAN IPv4 address used to reach the controller."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect((target_host, 7442))
+            return sock.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
+def generate_unicast_mac() -> str:
+    """Generate a locally administered unicast MAC (12 uppercase hex chars, no separators)."""
+    raw = bytearray(secrets.token_bytes(6))
+    raw[0] = (raw[0] | 0x02) & 0xFE  # locally administered, unicast
+    return raw.hex().upper()
+
+
+def normalize_mac(mac: str) -> str:
+    cleaned = mac.replace(":", "").replace("-", "").strip().upper()
+    if len(cleaned) != 12 or any(c not in "0123456789ABCDEF" for c in cleaned):
+        raise ValueError(f"Invalid MAC address: {mac!r}")
+    if int(cleaned[:2], 16) & 1:
+        raise ValueError(f"MAC address must be unicast: {mac!r}")
+    return cleaned
+
+
+@dataclass
+class ControllerConfig:
+    host: str = "192.168.1.1"
+    control_port: int = 7442
+    search_port: int = 7443
+    media_port: int = 7444
+    control_profile: str = "device-service"  # "device-service" (Protect 7.3+) or "ucp4"
+    control_fingerprint: str = ""
+    search_fingerprint: str = ""
+    auto_pin_tls: bool = True  # Trust-on-first-use if fingerprint not pinned yet
+
+
+@dataclass
+class DeviceConfig:
+    hostname: str = DEFAULT_HOSTNAME
+    model: str = "UP-AI-KEY"
+    sysid: str = "0xa5f0"
+    firmware_version: str = "2.2.8"
+    mac: str = ""  # Auto-generated and persisted in state_dir if blank
+    advertise_ip: str = ""  # Auto-detected toward controller.host if blank
+    bind_host: str = "0.0.0.0"
+    mgmt_port: int = 8080
+    mgmt_use_tls: bool = True
+    discovery_enabled: bool = True
+    discovery_port: int = 10001
+    username: str = "ubnt"
+    password: str = "ubnt"  # Factory enrollment password; Protect rotates on adoption
+    sync_postgres_password: bool = False  # Sync rotated password to local PG 'unifi-protect' role
+    postgres_admin_url: str = ""  # Optional libpq DSN for psql sync (e.g. Docker Compose pgvector)
+
+
+@dataclass
+class VisionConfig:
+    provider: str = "ollama"  # "ollama", "openai", "anthropic", "disabled"
+    base_url: str = "http://127.0.0.1:11434"
+    model: str = "qwen3.5:9b"
+    api_key: str = ""
+    keep_alive: str = "30m"
+    timeout_seconds: float = 75.0
+    max_tokens: int = 220
+    num_ctx: int = 4096
+    max_image_side: int = 960
+    max_frames: int = 3
+    max_concurrency: int = 1
+    custom_prompt: str = ""
+
+
+@dataclass
+class EmbeddingsConfig:
+    enabled: bool = True
+    backend: str = "clip"  # "clip" (CLIP ViT-L/14 ONNX, 768-dim) or "ollama" (nomic-embed-text)
+    model_dir: str = ""  # Defaults to <state_dir>/models/clip-vit-l-14
+    auto_download: bool = True
+    hf_repo: str = "Xenova/clip-vit-large-patch14"
+    threads: int = 4
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "nomic-embed-text"
+    retroactive_processing: bool = False
+    reverification: bool = True
+    max_objects_per_event: int = 8
+
+
+@dataclass
+class NotifierConfig:
+    webhook_url: str = ""
+    webhook_headers: dict[str, str] = field(default_factory=dict)
+    mqtt_host: str = ""
+    mqtt_port: int = 1883
+    mqtt_username: str = ""
+    mqtt_password: str = ""
+    mqtt_topic_prefix: str = "keystone"
+
+
+@dataclass
+class WebConfig:
+    enabled: bool = True
+    bind_host: str = "127.0.0.1"
+    port: int = 8088
+
+
+@dataclass
+class AiPortConfig:
+    enabled: bool = False
+    hostname: str = f"{DEFAULT_HOSTNAME}-aiport"
+    model: str = "UP AI PORT X"  # Supports up to 10x 1080p ONVIF cameras (3.0 capacity pts)
+    sysid: str = "0xa5f5"
+    firmware_version: str = "5.0.0"
+    mac: str = ""  # Auto-generated and persisted under <state_dir>/aiport if blank
+    mgmt_port: int = 443
+    mgmt_use_tls: bool = True
+    username: str = "ubnt"
+    password: str = "ubnt"
+    detector_variant: str = "yolox_m"  # "yolox_tiny" (416px) | "yolox_s"/"yolox_m"/"yolox_l" (640px)
+    detector_model_dir: str = ""  # Defaults to <state_dir>/models/yolox
+    detector_auto_download: bool = True
+    detector_threads: int = 2
+    detect_fps: float = 1.0
+    motion_threshold: float = 1.8
+    confidence_threshold: float = 0.45
+    leave_grace_seconds: float = 3.5
+
+
+@dataclass
+class Config:
+    state_dir: Path = Path("./state")
+    ffmpeg_path: str = ""
+    log_level: str = "INFO"
+    controller: ControllerConfig = field(default_factory=ControllerConfig)
+    device: DeviceConfig = field(default_factory=DeviceConfig)
+    aiport: AiPortConfig = field(default_factory=AiPortConfig)
+    vision: VisionConfig = field(default_factory=VisionConfig)
+    embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
+    notifier: NotifierConfig = field(default_factory=NotifierConfig)
+    web: WebConfig = field(default_factory=WebConfig)
+    max_video_duration_ms: int = 120_000
+    caption_window_ms: int = 15_000
+    max_queue_size: int = 64
+
+    def resolve_defaults(self) -> Config:
+        self.state_dir = Path(self.state_dir).expanduser().resolve()
+        if not self.ffmpeg_path:
+            self.ffmpeg_path = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+        if not self.device.advertise_ip:
+            self.device.advertise_ip = detect_local_ip(self.controller.host)
+        if self.device.mac:
+            self.device.mac = normalize_mac(self.device.mac)
+        if self.aiport.mac:
+            self.aiport.mac = normalize_mac(self.aiport.mac)
+        if not self.aiport.detector_model_dir:
+            self.aiport.detector_model_dir = str(self.state_dir / "models" / "yolox")
+        if not self.embeddings.model_dir:
+            self.embeddings.model_dir = str(self.state_dir / "models" / "clip-vit-l-14")
+        return self
+
+
+def _as_bool(val: str) -> bool:
+    return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
+    for key, value in data.items():
+        if hasattr(obj, key) and value is not None:
+            current = getattr(obj, key)
+            if isinstance(current, Path):
+                setattr(obj, key, Path(value))
+            elif hasattr(current, "__dataclass_fields__") and isinstance(value, dict):
+                _merge_dict(current, value)
+            else:
+                setattr(obj, key, value)
+
+
+def load_config(config_path: str | Path | None = None) -> Config:
+    """Load config from YAML file (if present) and overlay environment variables."""
+    cfg = Config()
+    path_str = str(config_path) if config_path else os.environ.get(env_var("CONFIG"), "")
+    if path_str:
+        path = Path(path_str).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"Config file not found: {path}")
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if not isinstance(raw, dict):
+            raise ValueError(f"Config file must be a YAML mapping: {path}")
+        _merge_dict(cfg, raw)
+
+    # Environment variable overrides (all keyed through brand.env_var)
+    env_map: list[tuple[str, Any, str, Any]] = [
+        ("STATE_DIR", cfg, "state_dir", Path),
+        ("FFMPEG_PATH", cfg, "ffmpeg_path", str),
+        ("LOG_LEVEL", cfg, "log_level", str),
+        ("CONTROLLER_HOST", cfg.controller, "host", str),
+        ("CONTROLLER_CONTROL_PORT", cfg.controller, "control_port", int),
+        ("CONTROLLER_SEARCH_PORT", cfg.controller, "search_port", int),
+        ("CONTROLLER_MEDIA_PORT", cfg.controller, "media_port", int),
+        ("CONTROLLER_PROFILE", cfg.controller, "control_profile", str),
+        ("CONTROLLER_FINGERPRINT", cfg.controller, "control_fingerprint", str),
+        ("CONTROLLER_SEARCH_FINGERPRINT", cfg.controller, "search_fingerprint", str),
+        ("CONTROLLER_AUTO_PIN_TLS", cfg.controller, "auto_pin_tls", _as_bool),
+        ("DEVICE_HOSTNAME", cfg.device, "hostname", str),
+        ("DEVICE_MAC", cfg.device, "mac", str),
+        ("DEVICE_ADVERTISE_IP", cfg.device, "advertise_ip", str),
+        ("DEVICE_BIND_HOST", cfg.device, "bind_host", str),
+        ("DEVICE_MGMT_PORT", cfg.device, "mgmt_port", int),
+        ("DEVICE_DISCOVERY_ENABLED", cfg.device, "discovery_enabled", _as_bool),
+        ("DEVICE_USERNAME", cfg.device, "username", str),
+        ("DEVICE_PASSWORD", cfg.device, "password", str),
+        ("DEVICE_SYNC_POSTGRES_PASSWORD", cfg.device, "sync_postgres_password", _as_bool),
+        ("DEVICE_POSTGRES_ADMIN_URL", cfg.device, "postgres_admin_url", str),
+        ("AIPORT_ENABLED", cfg.aiport, "enabled", _as_bool),
+        ("AIPORT_HOSTNAME", cfg.aiport, "hostname", str),
+        ("AIPORT_MAC", cfg.aiport, "mac", str),
+        ("AIPORT_MGMT_PORT", cfg.aiport, "mgmt_port", int),
+        ("AIPORT_DETECTOR_VARIANT", cfg.aiport, "detector_variant", str),
+        ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
+        ("VISION_PROVIDER", cfg.vision, "provider", str),
+        ("VISION_BASE_URL", cfg.vision, "base_url", str),
+        ("VISION_MODEL", cfg.vision, "model", str),
+        ("VISION_API_KEY", cfg.vision, "api_key", str),
+        ("VISION_KEEP_ALIVE", cfg.vision, "keep_alive", str),
+        ("VISION_TIMEOUT", cfg.vision, "timeout_seconds", float),
+        ("VISION_MAX_FRAMES", cfg.vision, "max_frames", int),
+        ("EMBEDDINGS_ENABLED", cfg.embeddings, "enabled", _as_bool),
+        ("EMBEDDINGS_BACKEND", cfg.embeddings, "backend", str),
+        ("EMBEDDINGS_MODEL_DIR", cfg.embeddings, "model_dir", str),
+        ("EMBEDDINGS_AUTO_DOWNLOAD", cfg.embeddings, "auto_download", _as_bool),
+        ("EMBEDDINGS_THREADS", cfg.embeddings, "threads", int),
+        ("EMBEDDINGS_RETROACTIVE", cfg.embeddings, "retroactive_processing", _as_bool),
+        ("WEBHOOK_URL", cfg.notifier, "webhook_url", str),
+        ("MQTT_HOST", cfg.notifier, "mqtt_host", str),
+        ("MQTT_PORT", cfg.notifier, "mqtt_port", int),
+        ("MQTT_USERNAME", cfg.notifier, "mqtt_username", str),
+        ("MQTT_PASSWORD", cfg.notifier, "mqtt_password", str),
+        ("MQTT_TOPIC_PREFIX", cfg.notifier, "mqtt_topic_prefix", str),
+        ("WEB_ENABLED", cfg.web, "enabled", _as_bool),
+        ("WEB_BIND_HOST", cfg.web, "bind_host", str),
+        ("WEB_PORT", cfg.web, "port", int),
+    ]
+    for suffix, target, attr, cast in env_map:
+        raw_val = os.environ.get(env_var(suffix))
+        if raw_val is not None and raw_val != "":
+            setattr(target, attr, cast(raw_val))
+
+    return cfg.resolve_defaults()

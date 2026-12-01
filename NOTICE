@@ -1,0 +1,25 @@
+Keystone — Local AI Key & AI Port for UniFi Protect
+Copyright 2026 Keystone Contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+
+This project is unofficial and is not affiliated with, endorsed by, or
+sponsored by Ubiquiti Inc. No vendor firmware, proprietary binaries, or
+vendor model weights are included.
+
+Protocol compatibility & third-party model acknowledgments:
+- Interoperability observations for the UniFi Protect UCP4 AI Key control,
+  discovery, Recognize Anything callback, and Find Anything NL_PARSE /
+  IMAGE_SEARCH wire interfaces reference public Apache-2.0 documentation and
+  protocol notes from Olli0103/unifi-protect-local-ai
+  (https://github.com/Olli0103/unifi-protect-local-ai).
+- Find Anything semantic and image search uses CLIP ViT-L/14 ONNX weights
+  exported from OpenAI CLIP (MIT License) via Xenova/clip-vit-large-patch14
+  (https://huggingface.co/Xenova/clip-vit-large-patch14), downloaded at runtime.
+- Optional on-device ONVIF object detection uses official Apache-2.0 YOLOX
+  ONNX models from Megvii-BaseDetection/YOLOX
+  (https://github.com/Megvii-BaseDetection/YOLOX), downloaded at runtime.
+- src/keystone/data/ram_tags.txt contains the 5,375-entry factual English
+  tag vocabulary (common objects, colors, and vehicle makes) used to map VLM
+  outputs onto UniFi Protect's Recognize Anything tag filter names.

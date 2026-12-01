@@ -1,0 +1,62 @@
+# Keystone — Open-Source Local AI Key for UniFi Protect
+# Copy to config.yaml and edit controller.host + vision.base_url.
+
+state_dir: /state
+log_level: INFO
+
+controller:
+  host: 192.168.1.1
+  control_port: 7442
+  search_port: 7443
+  media_port: 7444
+  control_profile: device-service   # "device-service" for Protect 7.3+, "ucp4" for strict subprotocol
+  auto_pin_tls: true                # Pins Protect's TLS SHA-256 certs on first connect
+
+device:
+  hostname: keystone
+  mgmt_port: 8080
+  discovery_enabled: true
+  username: ubnt
+  password: ubnt                    # Initial adoption password (Protect rotates it on adoption)
+  sync_postgres_password: false     # Sync rotated password to PostgreSQL 'unifi-protect' role (for Find Anything)
+  # postgres_admin_url: postgresql://postgres:keystone@127.0.0.1:5432/postgres  # Used with docker-compose pgvector service
+
+aiport:
+  enabled: false                    # Enable built-in virtual UP AI PORT X (0xa5f5) for ONVIF cameras
+  hostname: keystone-aiport
+  mgmt_port: 443
+  detector_variant: yolox_m         # yolox_tiny (416px) | yolox_s / yolox_m / yolox_l (640px)
+  detector_threads: 2
+  detect_fps: 1.0
+  confidence_threshold: 0.45
+
+vision:
+  provider: ollama                  # ollama | openai | openai-compatible | anthropic | disabled
+  base_url: http://192.0.2.20:11434 # Address of your Ollama server (or http://127.0.0.1:11434 if local)
+  model: qwen3.5:9b                 # Any vision-capable model (e.g. qwen3.5:9b, qwen3.5:4b, gpt-4o)
+  keep_alive: 30m
+  timeout_seconds: 75
+  max_tokens: 220
+  num_ctx: 4096
+  max_image_side: 960
+  max_frames: 3
+  max_concurrency: 1
+
+embeddings:
+  enabled: true
+  backend: clip                     # clip (768-dim CLIP ViT-L/14 ONNX) | ollama (nomic-embed-text)
+  auto_download: true               # Downloads Xenova/clip-vit-large-patch14 ONNX weights once
+  threads: 4
+  retroactive_processing: false
+  max_objects_per_event: 8
+
+notifier:
+  webhook_url: ""                   # Optional HTTP webhook receiving rich JSON captions + tags
+  mqtt_host: ""                     # Optional MQTT broker (requires `pip install keystone[mqtt]`)
+  mqtt_port: 1883
+  mqtt_topic_prefix: keystone
+
+web:
+  enabled: true
+  bind_host: 127.0.0.1              # Localhost by default; set to 0.0.0.0 or put behind a reverse proxy for LAN access
+  port: 8088

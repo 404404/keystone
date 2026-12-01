@@ -1,0 +1,973 @@
+"""Async AI job worker: FFmpeg frame extraction, CLIP indexing, VLM captions, Protect callbacks."""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import json
+import logging
+import math
+import ssl
+import tempfile
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+
+import aiohttp
+from PIL import Image
+
+from .config import Config
+from .control import DeviceStateStore
+from .embedder import Embedder
+from .notifier import EventNotifier
+from .ram_tags import RamTagVocabulary
+from .tls import PinnedTCPConnector
+from .vlm import VisionClient, VisionResult
+
+LOG = logging.getLogger(__name__)
+
+_SNAPSHOT_TYPES = frozenset({"person", "vehicle", "animal", "package"})
+_CLASS_ATTR_KEYS: dict[str, frozenset[str]] = {
+    "vehicle": frozenset({"vehicle_color", "vehicle_make", "vehicle_type", "carrier"}),
+    "person": frozenset({"clothing", "accessories", "carrier"}),
+    "animal": frozenset(),
+    "package": frozenset({"carrier"}),
+}
+
+
+def _filter_attributes_for_object(
+    attributes: dict[str, Any] | None, object_class: str | None
+) -> dict[str, Any]:
+    """Keep only VLM attributes that belong to the given tracked object class."""
+    if not attributes:
+        return {}
+    if not object_class:
+        return dict(attributes)
+    allowed = _CLASS_ATTR_KEYS.get(object_class.lower())
+    if allowed is None:
+        return dict(attributes)
+    return {k: v for k, v in attributes.items() if k in allowed}
+_VERIFY_PROMPTS = {
+    "person": "a photo of a person",
+    "vehicle": "a photo of a car, truck or other vehicle",
+    "animal": "a photo of an animal such as a cat, dog or bird",
+    "package": "a photo of a parcel or cardboard package",
+    "background": "a photo of an empty scene with no person, vehicle or animal",
+}
+_PRIORITY_ORDER = {
+    "on_demand": 0,
+    "reverify": 1,
+    "describeImage": 2,
+    "recognizeKeyFrames": 2,
+    "indexImages": 3,
+}
+
+
+@dataclass(order=True)
+class _QueuedJob:
+    priority: int
+    seq: int
+    operation: str = field(compare=False)
+    payload: dict[str, Any] = field(compare=False)
+    res_url: str = field(compare=False)
+    admitted_at: float = field(compare=False)
+    deadline: float = field(compare=False)
+
+
+def _pad_xywh_1000(coord: list[float], margin: float = 0.1) -> tuple[float, float, float, float]:
+    """Convert Protect 0-1000 [x, y, w, h] box to padded normalized [x1, y1, x2, y2]."""
+    x, y, w, h = coord
+    x1 = x / 1000.0
+    y1 = y / 1000.0
+    x2 = min(1.0, (x + w) / 1000.0)
+    y2 = min(1.0, (y + h) / 1000.0)
+    dx = (x2 - x1) * margin
+    dy = (y2 - y1) * margin
+    return (
+        max(0.0, x1 - dx),
+        max(0.0, y1 - dy),
+        min(1.0, x2 + dx),
+        min(1.0, y2 + dy),
+    )
+
+
+def extract_meta_regions(meta: Any) -> list[tuple[int, int, list[float], str | None, float]]:
+    """Flatten Protect thumbnailMeta/roiMeta/personMeta/vehicleMeta into (tracker, ts, xywh, kind, conf)."""
+    if not isinstance(meta, list):
+        return []
+    regions: list[tuple[int, int, list[float], str | None, float]] = []
+    for item in meta[:256]:
+        if not isinstance(item, dict):
+            continue
+        ts = item.get("ts")
+        if type(ts) is not int:
+            continue
+        rois = item.get("roi")
+        roi_list = rois if isinstance(rois, list) else [rois]
+        for roi in roi_list[:64]:
+            if not isinstance(roi, dict):
+                continue
+            coord = roi.get("coord")
+            tracker = roi.get("trackerId", roi.get("trackerID"))
+            if (
+                type(tracker) is not int
+                or not isinstance(coord, list)
+                or len(coord) != 4
+                or any(type(v) not in (int, float) or not math.isfinite(v) for v in coord)
+                or not (0 <= coord[0] < 1000 and 0 <= coord[1] < 1000 and 0 < coord[2] <= 1000 and 0 < coord[3] <= 1000)
+            ):
+                continue
+            attrs = roi.get("attributes") if isinstance(roi.get("attributes"), dict) else {}
+            kind = next(
+                (
+                    v
+                    for v in (roi.get("objectType"), attrs.get("objectType"), roi.get("name"))
+                    if isinstance(v, str) and v
+                ),
+                None,
+            )
+            conf = roi.get("confidence", 0.0)
+            conf_f = float(conf) if type(conf) in (int, float) and math.isfinite(conf) else 0.0
+            regions.append((tracker, ts, [float(v) for v in coord], kind, conf_f))
+    return regions
+
+
+def select_vlm_timestamps(
+    moments: list[int],
+    clip_start: int,
+    clip_end: int,
+    max_frames: int,
+    *,
+    bracket_ms: int = 1000,
+    min_gap_ms: int = 250,
+) -> list[int]:
+    """Choose up to max_frames chronological timestamps (ms) for VLM motion analysis.
+
+    When Protect provides fewer keyMoments than max_frames (commonly just 1),
+    bracket tightly around the anchor moment (e.g. -1.0s, 0s, +1.0s) so the VLM
+    can distinguish moving vs. stationary subjects without drifting into empty
+    pre/post-roll.
+    """
+    if not moments:
+        moments = [(clip_start + clip_end) // 2]
+    max_frames = max(1, max_frames)
+    if max_frames == 1:
+        return [moments[len(moments) // 2]]
+    if len(moments) >= max_frames:
+        return [
+            moments[i * (len(moments) - 1) // (max_frames - 1)]
+            for i in range(max_frames)
+        ]
+
+    duration = clip_end - clip_start
+    if duration < min_gap_ms * 2:
+        return list(moments)
+
+    margin = min(200, duration // 10)
+    safe_start = clip_start + margin
+    safe_end = clip_end - margin
+    if safe_end <= safe_start:
+        return list(moments)
+
+    if len(moments) == 1:
+        anchor = min(max(moments[0], safe_start), safe_end)
+        half = (max_frames - 1) // 2
+        step = min(bracket_ms, max(min_gap_ms, (safe_end - safe_start) // max(1, max_frames - 1)))
+        raw = [anchor + (i - half) * step for i in range(max_frames)]
+        if raw[0] < safe_start:
+            shift = safe_start - raw[0]
+            raw = [min(safe_end, t + shift) for t in raw]
+        elif raw[-1] > safe_end:
+            shift = raw[-1] - safe_end
+            raw = [max(safe_start, t - shift) for t in raw]
+        closest_idx = min(range(len(raw)), key=lambda idx: abs(raw[idx] - anchor))
+        raw[closest_idx] = anchor
+        candidates = sorted(raw)
+    else:
+        candidates = sorted(min(max(t, safe_start), safe_end) for t in moments)
+        while len(candidates) < max_frames:
+            gaps = [
+                (candidates[i + 1] - candidates[i], (candidates[i] + candidates[i + 1]) // 2)
+                for i in range(len(candidates) - 1)
+            ]
+            best_gap, best_mid = max(gaps, key=lambda g: g[0])
+            if best_gap >= bracket_ms * 2:
+                candidates.append(best_mid)
+                candidates.sort()
+                continue
+            before = candidates[0] - bracket_ms
+            after = candidates[-1] + bracket_ms
+            before_room = candidates[0] - safe_start
+            after_room = safe_end - candidates[-1]
+            if before_room >= after_room and before_room >= min_gap_ms:
+                candidates.append(max(safe_start, before))
+            elif after_room >= min_gap_ms:
+                candidates.append(min(safe_end, after))
+            elif best_gap >= min_gap_ms * 2:
+                candidates.append(best_mid)
+            else:
+                break
+            candidates.sort()
+
+    moment_set = set(moments)
+    deduped: list[int] = []
+    for ts in candidates:
+        if not deduped or ts - deduped[-1] >= min_gap_ms:
+            deduped.append(ts)
+        elif ts in moment_set and deduped[-1] not in moment_set:
+            deduped[-1] = ts
+    return deduped
+
+
+def rewrite_export_to_mp4(url: str, window: tuple[int, int] | None = None) -> str:
+    """Rewrite Protect /internal/aiprocessors/video/export format=ubv -> format=mp4 (+ optional window)."""
+    parsed = urlsplit(url)
+    if parsed.path != "/internal/aiprocessors/video/export":
+        return url
+    pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    updated: list[tuple[str, str]] = []
+    for k, v in pairs:
+        if k == "format" and v == "ubv":
+            updated.append((k, "mp4"))
+        elif window is not None and k == "start":
+            updated.append((k, str(window[0])))
+        elif window is not None and k == "end":
+            updated.append((k, str(window[1])))
+        else:
+            updated.append((k, v))
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(updated), parsed.fragment))
+
+
+class WorkerService:
+    """Executes Protect AI Key jobs (recognizeKeyFrames, on-demand summaries, reverification)."""
+
+    def __init__(
+        self,
+        config: Config,
+        store: DeviceStateStore,
+        vision: VisionClient,
+        embedder: Embedder,
+        vocab: RamTagVocabulary,
+        notifier: EventNotifier,
+        *,
+        client_ssl_context: ssl.SSLContext,
+        media_fingerprint: str,
+    ) -> None:
+        self.config = config
+        self.store = store
+        self.vision = vision
+        self.embedder = embedder
+        self.vocab = vocab
+        self.notifier = notifier
+        self.client_ssl_context = client_ssl_context
+        self.media_fingerprint = media_fingerprint
+
+        self._queue: asyncio.PriorityQueue[_QueuedJob] = asyncio.PriorityQueue(
+            maxsize=config.max_queue_size
+        )
+        self._seq = itertools.count()
+        self._tasks: list[asyncio.Task[None]] = []
+        self._session: aiohttp.ClientSession | None = None
+        self._vlm_sem = asyncio.Semaphore(max(1, config.vision.max_concurrency))
+        self._verify_vectors: dict[str, list[float]] | None = None
+
+        self.active = 0
+        self.completed = 0
+        self.failed = 0
+        self.recent_events: deque[dict[str, Any]] = deque(maxlen=100)
+
+    @property
+    def media_origin(self) -> str:
+        host = self.config.controller.host
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return f"https://{host}:{self.config.controller.media_port}"
+
+    def _controller_headers(self) -> dict[str, str]:
+        return {
+            "x-ident": self.store.mac,
+            "x-type": self.config.device.model,
+            "x-sysid": self.config.device.sysid,
+        }
+
+    def _resolve_controller_url(self, raw: str) -> str:
+        if raw.startswith("https://") or raw.startswith("http://"):
+            parsed = urlsplit(raw)
+            if parsed.hostname and parsed.hostname.lower() != self.config.controller.host.lower():
+                raise ValueError(f"Refusing non-controller URL host: {parsed.hostname}")
+            return raw
+        return urljoin(self.media_origin + "/", raw.lstrip("/"))
+
+    def status(self) -> dict[str, int]:
+        return {
+            "queued": self._queue.qsize(),
+            "active": self.active,
+            "completed": self.completed,
+            "failed": self.failed,
+        }
+
+    async def start(self) -> None:
+        if self._tasks:
+            return
+        self._session = aiohttp.ClientSession(
+            connector=PinnedTCPConnector(
+                ssl_context=self.client_ssl_context,
+                expected_fingerprint=self.media_fingerprint,
+            ),
+            timeout=aiohttp.ClientTimeout(total=90, sock_connect=15),
+        )
+        worker_count = max(2, self.config.vision.max_concurrency + 1)
+        for idx in range(worker_count):
+            self._tasks.append(
+                asyncio.create_task(self._worker_loop(), name=f"keystone-worker-{idx}")
+            )
+
+    async def stop(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+    async def submit(self, envelope: dict[str, Any]) -> dict[str, Any]:
+        """Admit a Protect control command into the bounded priority queue."""
+        cmd = envelope.get("command")
+        body = envelope.get("payload") or {}
+        now = time.monotonic()
+
+        if cmd == "recognizeKeyFrames":
+            ram_type = body.get("ramType")
+            if ram_type in ("video", "videoWithRecognition"):
+                op = "recognizeKeyFrames"
+                budget = 90.0
+            elif ram_type == "image":
+                op = "describeImage"
+                budget = 60.0
+            elif ram_type == "multipleImages":
+                op = "indexImages"
+                budget = 300.0
+            else:
+                raise ValueError(f"Unsupported recognizeKeyFrames ramType={ram_type!r}")
+            res_url = self._resolve_controller_url(
+                str(body.get("resUrl") or "/internal/aiprocessors/recognize-anything")
+            )
+            job = _QueuedJob(
+                priority=_PRIORITY_ORDER[op],
+                seq=next(self._seq),
+                operation=op,
+                payload=body,
+                res_url=res_url,
+                admitted_at=now,
+                deadline=now + budget,
+            )
+        elif cmd == "RequestAI":
+            target = str(body.get("targetUri") or "")
+            timeout_ms = int(body.get("timeoutMs") or 60_000)
+            res_url = self._resolve_controller_url(str(body.get("resUrl") or ""))
+            inner = body.get("payload") or {}
+            if target == ":7968/on_demand_inference":
+                op = "on_demand"
+            elif target == ":7788/v1/models/second_verifier_mlabel/inference":
+                if (
+                    not self.config.embeddings.enabled
+                    or not self.config.embeddings.reverification
+                    or self.config.embeddings.backend.lower() != "clip"
+                ):
+                    raise ValueError("Reverification is disabled or requires CLIP embeddings")
+                op = "reverify"
+            else:
+                raise ValueError(f"Unsupported RequestAI targetUri={target!r}")
+            job = _QueuedJob(
+                priority=_PRIORITY_ORDER[op],
+                seq=next(self._seq),
+                operation=op,
+                payload=inner,
+                res_url=res_url,
+                admitted_at=now,
+                deadline=now + min(timeout_ms / 1000.0, 120.0),
+            )
+        else:
+            raise ValueError(f"Unsupported worker command={cmd!r}")
+
+        if self._queue.full():
+            raise RuntimeError("Worker queue is full")
+        self._queue.put_nowait(job)
+        LOG.info(
+            "Admitted %s (camera=%s event=%s queue=%d)",
+            job.operation,
+            job.payload.get("camera") or job.payload.get("cameraId") or "?",
+            job.payload.get("event") or job.payload.get("eventId") or "?",
+            self._queue.qsize(),
+        )
+        return {"status": "queued", "operation": job.operation}
+
+    async def _worker_loop(self) -> None:
+        while True:
+            job = await self._queue.get()
+            self.active += 1
+            try:
+                remaining = job.deadline - time.monotonic()
+                if remaining <= 1.0:
+                    LOG.warning(
+                        "Dropping expired %s job (event=%s)",
+                        job.operation,
+                        job.payload.get("event") or job.payload.get("eventId"),
+                    )
+                    self.failed += 1
+                    continue
+                async with asyncio.timeout(remaining):
+                    await self._execute(job)
+                self.completed += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.failed += 1
+                LOG.warning(
+                    "Job %s failed (camera=%s event=%s): %s",
+                    job.operation,
+                    job.payload.get("camera") or job.payload.get("cameraId") or "?",
+                    job.payload.get("event") or job.payload.get("eventId") or "?",
+                    exc,
+                )
+            finally:
+                self.active -= 1
+                self._queue.task_done()
+
+    async def _fetch_bytes(self, url: str) -> bytes:
+        assert self._session is not None
+        async with self._session.get(
+            url, headers=self._controller_headers(), allow_redirects=False
+        ) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Protect media GET {urlsplit(url).path} returned HTTP {resp.status}")
+            return await resp.read()
+
+    async def _extract_frame(self, mp4_bytes: bytes, offset_s: float) -> bytes:
+        with tempfile.TemporaryDirectory(prefix="keystone-vid-") as tmpdir:
+            src = Path(tmpdir) / "clip.mp4"
+            dst = Path(tmpdir) / "frame.jpg"
+            src.write_bytes(mp4_bytes)
+            for attempt in range(2):
+                seek = ["-ss", f"{max(0.0, offset_s):.3f}"] if attempt == 0 else ["-sseof", "-0.5"]
+                args = [
+                    self.config.ffmpeg_path,
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "mp4",
+                    *seek,
+                    "-i",
+                    str(src),
+                    "-an",
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=1280:1280:force_original_aspect_ratio=decrease",
+                    "-c:v",
+                    "mjpeg",
+                    "-pix_fmt",
+                    "yuvj420p",
+                    str(dst),
+                ]
+                proc = await asyncio.create_subprocess_exec(
+                    *args,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, stderr = await proc.communicate()
+                if proc.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
+                    return dst.read_bytes()
+                if attempt == 1:
+                    raise RuntimeError(f"ffmpeg frame extract failed: {stderr.decode('utf-8', 'ignore')[:200]}")
+        raise RuntimeError("ffmpeg produced no frame")
+
+    def _select_index_targets(
+        self, body: dict[str, Any], start_ms: int, end_ms: int
+    ) -> list[tuple[int, int, tuple[float, float, float, float], str | None, str, float]]:
+        """Choose up to max_objects_per_event regions to embed for Find Anything."""
+        limit = self.config.embeddings.max_objects_per_event
+        existing: dict[tuple[int, int], tuple[float, tuple[float, float, float, float], str | None]] = {}
+        for tracker, ts, coord, kind, conf in extract_meta_regions(body.get("thumbnailMeta")):
+            if start_ms <= ts <= end_ms and ((tracker, ts) not in existing or conf > existing[(tracker, ts)][0]):
+                existing[(tracker, ts)] = (conf, _pad_xywh_1000(coord, 0.1), kind)
+        if existing:
+            ranked = sorted(existing.items(), key=lambda item: (-item[1][0], item[0]))
+            return [
+                (tracker, ts, region, kind, "existing", conf)
+                for (tracker, ts), (conf, region, kind) in ranked[:limit]
+            ]
+
+        snapshots: dict[int, tuple[float, int, tuple[float, float, float, float], str]] = {}
+        for source in ("roiMeta", "personMeta", "vehicleMeta"):
+            for tracker, ts, coord, kind, conf in extract_meta_regions(body.get(source)):
+                if start_ms <= ts <= end_ms and kind in _SNAPSHOT_TYPES:
+                    if tracker not in snapshots or conf > snapshots[tracker][0]:
+                        snapshots[tracker] = (conf, ts, _pad_xywh_1000(coord, 0.1), kind)
+        ranked_s = sorted(snapshots.items(), key=lambda item: (-item[1][0], item[0]))
+        return [
+            (tracker, ts, region, kind, "snapshot", conf)
+            for tracker, (conf, ts, region, kind) in ranked_s[:limit]
+        ]
+
+    async def _post_ram_callback(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        images: list[tuple[str, bytes]] | None = None,
+    ) -> None:
+        assert self._session is not None
+        ram_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        retry_delays = (0.0, 1.0, 3.0)
+        last_err: Exception | None = None
+        for attempt, delay in enumerate(retry_delays, start=1):
+            if delay > 0:
+                await asyncio.sleep(delay)
+            form = aiohttp.FormData()
+            form.add_field(
+                "ram",
+                ram_bytes,
+                filename="description.json",
+                content_type="application/json",
+            )
+            for name, img_bytes in images or []:
+                form.add_field(name, img_bytes, filename=f"{name}.jpg", content_type="image/jpeg")
+            try:
+                async with self._session.post(
+                    url, headers=self._controller_headers(), data=form, allow_redirects=False
+                ) as resp:
+                    if 200 <= resp.status < 300:
+                        return
+                    text = (await resp.text())[:200]
+                    err = RuntimeError(f"RAM callback HTTP {resp.status}: {text}")
+                    if resp.status < 500 and resp.status != 429:
+                        raise err
+                    last_err = err
+            except (aiohttp.ClientError, TimeoutError) as exc:
+                last_err = exc
+            if attempt < len(retry_delays):
+                LOG.warning("Transient RAM callback failure (attempt %d/%d): %s", attempt, len(retry_delays), last_err)
+        assert last_err is not None
+        raise last_err
+
+    async def _post_json_callback(self, url: str, payload: dict[str, Any]) -> None:
+        assert self._session is not None
+        headers = {
+            **self._controller_headers(),
+            "Content-Type": "application/json",
+        }
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        retry_delays = (0.0, 1.0, 3.0)
+        last_err: Exception | None = None
+        for attempt, delay in enumerate(retry_delays, start=1):
+            if delay > 0:
+                await asyncio.sleep(delay)
+            try:
+                async with self._session.post(
+                    url, headers=headers, data=body, allow_redirects=False
+                ) as resp:
+                    if 200 <= resp.status < 300:
+                        return
+                    text = (await resp.text())[:200]
+                    err = RuntimeError(f"JSON callback HTTP {resp.status}: {text}")
+                    if resp.status < 500 and resp.status != 429:
+                        raise err
+                    last_err = err
+            except (aiohttp.ClientError, TimeoutError) as exc:
+                last_err = exc
+            if attempt < len(retry_delays):
+                LOG.warning("Transient JSON callback failure (attempt %d/%d): %s", attempt, len(retry_delays), last_err)
+        assert last_err is not None
+        raise last_err
+
+    async def _execute(self, job: _QueuedJob) -> None:
+        if job.operation == "recognizeKeyFrames":
+            await self._run_recognize_keyframes(job)
+        elif job.operation == "describeImage":
+            await self._run_describe_image(job)
+        elif job.operation == "indexImages":
+            await self._run_index_images(job)
+        elif job.operation == "on_demand":
+            await self._run_on_demand(job)
+        elif job.operation == "reverify":
+            await self._run_reverify(job)
+
+    async def _run_recognize_keyframes(self, job: _QueuedJob) -> None:
+        started = time.monotonic()
+        body = job.payload
+        camera_id = str(body["camera"])
+        event_id = str(body["event"])
+        start_ms = int(body["start"])
+        end_ms = int(body["end"])
+        moments = sorted({int(m) for m in (body.get("keyMoments") or []) if start_ms <= int(m) <= end_ms})
+        if not moments:
+            moments = [(start_ms + end_ms) // 2]
+
+        # Bound long video downloads to a focused window around the first key moment
+        window: tuple[int, int] | None = None
+        if end_ms - start_ms > self.config.caption_window_ms:
+            anchor = moments[0]
+            w_end = min(end_ms, anchor + self.config.caption_window_ms // 2)
+            w_start = max(start_ms, w_end - self.config.caption_window_ms)
+            window = (w_start, w_end)
+            clip_start, clip_end = w_start, w_end
+            moments = [m for m in moments if clip_start <= m <= clip_end] or [anchor]
+        else:
+            clip_start, clip_end = start_ms, end_ms
+
+        media_url = rewrite_export_to_mp4(
+            self._resolve_controller_url(str(body["reqUrl"])), window=window
+        )
+        mp4_bytes = await self._fetch_bytes(media_url)
+
+        # Decode chronological keyframes for VLM description (bracket single keyMoment for motion)
+        max_frames = max(1, self.config.vision.max_frames)
+        chosen = select_vlm_timestamps(moments, clip_start, clip_end, max_frames)
+
+        frame_cache: dict[int, bytes] = {}
+        for ts in chosen:
+            frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000.0)
+        vlm_frames = [frame_cache[ts] for ts in chosen]
+        vlm_offsets = [(ts - clip_start) / 1000.0 for ts in chosen]
+
+        # Run VLM for rich description + tags + attributes
+        vlm_result = VisionResult(description="", tags=[], attributes={})
+        t_vlm_start = time.monotonic()
+        if self.vision.enabled:
+            async with self._vlm_sem:
+                vlm_result = await self.vision.describe(vlm_frames, frame_offsets_s=vlm_offsets)
+        infer_txt_ms = round((time.monotonic() - t_vlm_start) * 1000)
+
+        # Map VLM output onto Protect's 5,375-tag ramTags vocabulary
+        scene_ram_tags = self.vocab.map_event_tags(
+            candidate_tags=vlm_result.tags,
+            attributes=vlm_result.attributes,
+            description=vlm_result.description,
+        )
+
+        # Embed detected object crops via CLIP ViT-L/14 for Find Anything
+        t_tag_start = time.monotonic()
+        thumbnail_tags: list[dict[str, Any]] = []
+        key_moment_tags: list[dict[str, Any]] = []
+        snapshot_images: list[tuple[str, bytes]] = []
+
+        if scene_ram_tags:
+            key_moment_tags.append({"keyMomentMs": moments[0], "tags": scene_ram_tags})
+
+        if self.config.embeddings.enabled:
+            targets = self._select_index_targets(body, clip_start, clip_end)
+            distinct_kinds = {t[3].lower() for t in targets if t[3]}
+            single_class_scene = len(distinct_kinds) <= 1
+            by_ts: dict[int, list[tuple[int, tuple[float, float, float, float], str | None, str, float]]] = {}
+            for tracker, ts, region, kind, mode, conf in targets:
+                by_ts.setdefault(ts, []).append((tracker, region, kind, mode, conf))
+
+            for ts, objs in sorted(by_ts.items()):
+                if ts not in frame_cache:
+                    frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000.0)
+                frame = frame_cache[ts]
+
+                if self.config.embeddings.backend == "clip":
+                    vectors = await self.embedder.embed_image_crops(frame, [o[1] for o in objs])
+                else:
+                    text_vec = await self.embedder.embed_text(
+                        vlm_result.description or " ".join(vlm_result.tags) or "motion"
+                    )
+                    vectors = [text_vec for _ in objs]
+
+                pil_frame: Image.Image | None = None
+                for (tracker, region, kind, mode, _conf), vec in zip(objs, vectors, strict=True):
+                    emb = [round(v, 6) for v in vec]
+                    obj_attrs = _filter_attributes_for_object(vlm_result.attributes, kind)
+                    obj_tags = self.vocab.map_event_tags(
+                        candidate_tags=vlm_result.tags if single_class_scene else None,
+                        attributes=obj_attrs,
+                        description=vlm_result.description if single_class_scene else "",
+                        object_class=kind,
+                    )
+                    if mode == "existing":
+                        thumbnail_tags.append(
+                            {
+                                "keyMomentMs": ts,
+                                "tags": obj_tags,
+                                "trackerID": tracker,
+                                "imgEmbed": emb,
+                            }
+                        )
+                    else:
+                        if pil_frame is None:
+                            pil_frame = Image.open(BytesIO(frame)).convert("RGB")
+                        w, h = pil_frame.size
+                        crop = pil_frame.crop(
+                            (
+                                int(region[0] * w),
+                                int(region[1] * h),
+                                max(int(region[0] * w) + 1, round(region[2] * w)),
+                                max(int(region[1] * h) + 1, round(region[3] * h)),
+                            )
+                        )
+                        crop.thumbnail((512, 512))
+                        buf = BytesIO()
+                        crop.save(buf, format="JPEG", quality=85)
+                        snap_name = f"{tracker}.jpg"
+                        key_moment_tags.append(
+                            {
+                                "keyMomentMs": ts,
+                                "tags": obj_tags,
+                                "imgEmbed": emb,
+                                "searchSnapshots": [
+                                    {
+                                        "clockBestMonotonic": ts,
+                                        "clockBestWall": ts,
+                                        "smartDetectHeatmap": "",
+                                        "smartDetectSnapshot": snap_name,
+                                        "smartDetectSnapshotName": snap_name,
+                                        "smartDetectSnapshotType": kind or "person",
+                                        "trackerID": tracker,
+                                    }
+                                ],
+                            }
+                        )
+                        snapshot_images.append((str(tracker), buf.getvalue()))
+
+        infer_tag_ms = round((time.monotonic() - t_tag_start) * 1000)
+        total_ms = round((time.monotonic() - started) * 1000)
+
+        ram_payload: dict[str, Any] = {
+            "cameraId": camera_id,
+            "eventId": event_id,
+            "description": vlm_result.description,
+            "status": "success",
+            "keyMomentsTags": key_moment_tags,
+            "inferBoxMs": 0,
+            "inferTagMs": infer_tag_ms,
+            "inferTxtMs": infer_txt_ms,
+            "preProcessMs": max(0, total_ms - infer_txt_ms - infer_tag_ms),
+            "timeElapsedMs": total_ms,
+        }
+        if thumbnail_tags:
+            ram_payload["thumbnailTags"] = thumbnail_tags
+
+        await self._post_ram_callback(job.res_url, ram_payload, images=snapshot_images)
+
+        tag_names = [t["tag"] for t in scene_ram_tags]
+        LOG.info(
+            "Captioned event=%s cam=%s in %.1fs (%d frames): %r tags=%s (indexed=%d)",
+            event_id,
+            camera_id,
+            total_ms / 1000.0,
+            len(vlm_frames),
+            vlm_result.description,
+            tag_names[:8],
+            len(thumbnail_tags) + len(snapshot_images),
+        )
+        self.recent_events.appendleft(
+            {
+                "timestamp": int(time.time() * 1000),
+                "cameraId": camera_id,
+                "eventId": event_id,
+                "description": vlm_result.description,
+                "tags": tag_names,
+                "attributes": vlm_result.attributes,
+                "indexedObjects": len(thumbnail_tags) + len(snapshot_images),
+                "elapsedMs": total_ms,
+            }
+        )
+        await self.notifier.notify(
+            camera_id=camera_id,
+            event_id=event_id,
+            description=vlm_result.description,
+            tags=tag_names,
+            attributes=vlm_result.attributes,
+        )
+
+    async def _run_describe_image(self, job: _QueuedJob) -> None:
+        started = time.monotonic()
+        body = job.payload
+        img_bytes = await self._fetch_bytes(self._resolve_controller_url(str(body["reqUrl"])))
+        vlm_result = VisionResult(description="", tags=[], attributes={})
+        if self.vision.enabled:
+            async with self._vlm_sem:
+                vlm_result = await self.vision.describe([img_bytes])
+        ram_tags = self.vocab.map_event_tags(
+            candidate_tags=vlm_result.tags,
+            attributes=vlm_result.attributes,
+            description=vlm_result.description,
+        )
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        payload = {
+            "cameraId": str(body["camera"]),
+            "eventId": str(body["event"]),
+            "description": vlm_result.description,
+            "status": "success",
+            "keyMomentsTags": (
+                [{"keyMomentMs": int(body.get("keyMoment", body.get("start", 0))), "tags": ram_tags}]
+                if ram_tags
+                else []
+            ),
+            "inferBoxMs": 0,
+            "inferTagMs": 0,
+            "inferTxtMs": elapsed_ms,
+            "preProcessMs": 0,
+            "timeElapsedMs": elapsed_ms,
+        }
+        await self._post_ram_callback(job.res_url, payload)
+
+    async def _run_index_images(self, job: _QueuedJob) -> None:
+        started = time.monotonic()
+        body = job.payload
+        entries = body.get("images") or []
+        thumb_tags: list[dict[str, Any]] = []
+        for entry in entries[: self.config.embeddings.max_objects_per_event]:
+            if not isinstance(entry, dict) or not entry.get("imageId"):
+                continue
+            img_url = self._resolve_controller_url(f"/internal/aiprocessors/image/{entry['imageId']}")
+            img_bytes = await self._fetch_bytes(img_url)
+            [vec] = await self.embedder.embed_image_crops(img_bytes, [(0.0, 0.0, 1.0, 1.0)])
+            obj_class = entry.get("objectType")
+            tags = self.vocab.map_event_tags(object_class=str(obj_class) if obj_class else None)
+            thumb_tags.append(
+                {
+                    "keyMomentMs": int(entry.get("keyMoment", body.get("start", 0))),
+                    "tags": tags,
+                    "trackerID": int(entry["trackerId"]),
+                    "imgEmbed": [round(v, 6) for v in vec],
+                }
+            )
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        payload = {
+            "cameraId": str(body["camera"]),
+            "eventId": str(body["event"]),
+            "description": "",
+            "status": "success",
+            "keyMomentsTags": [],
+            "thumbnailTags": thumb_tags,
+            "inferBoxMs": 0,
+            "inferTagMs": elapsed_ms,
+            "inferTxtMs": 0,
+            "preProcessMs": 0,
+            "timeElapsedMs": elapsed_ms,
+        }
+        await self._post_ram_callback(job.res_url, payload)
+
+    async def _run_on_demand(self, job: _QueuedJob) -> None:
+        started = time.monotonic()
+        body = job.payload
+        raw_urls: list[str] = []
+        if isinstance(body.get("videoUrl"), str) and body["videoUrl"]:
+            raw_urls.append(body["videoUrl"])
+        elif isinstance(body.get("reqUrls"), list):
+            raw_urls.extend(str(u) for u in body["reqUrls"] if u)
+        elif isinstance(body.get("reqUrl"), str) and body["reqUrl"]:
+            raw_urls.append(body["reqUrl"])
+
+        target_ts = body.get("timestamp")
+        images: list[bytes] = []
+        for raw_url in raw_urls[:1]:
+            resolved = self._resolve_controller_url(raw_url)
+            orig_query = dict(parse_qsl(urlsplit(resolved).query))
+            window: tuple[int, int] | None = None
+            offset_s = 1.0
+            try:
+                start_ms = int(orig_query["start"]) if "start" in orig_query else None
+                end_ms = int(orig_query["end"]) if "end" in orig_query else None
+                if start_ms is not None and end_ms is not None and end_ms > start_ms:
+                    if isinstance(target_ts, (int, float)):
+                        anchor = min(max(int(target_ts), start_ms), end_ms)
+                    else:
+                        anchor = (start_ms + end_ms) // 2
+                    if end_ms - start_ms > 6000:
+                        w_start = max(start_ms, anchor - 2000)
+                        w_end = min(end_ms, w_start + 4000)
+                        w_start = max(start_ms, w_end - 4000)
+                        window = (w_start, w_end)
+                        eff_start, eff_end = w_start, w_end
+                    else:
+                        eff_start, eff_end = start_ms, end_ms
+                    offset_s = max(0.0, (anchor - eff_start) / 1000.0)
+                    offset_s = min(offset_s, max(0.0, (eff_end - eff_start) / 1000.0 - 0.25))
+            except (ValueError, TypeError):
+                window = None
+                offset_s = 1.0
+            url = rewrite_export_to_mp4(resolved, window=window)
+            data = await self._fetch_bytes(url)
+            if data.startswith((b"\xff\xd8\xff", b"\x89PNG")):
+                images.append(data)
+            else:
+                images.append(await self._extract_frame(data, offset_s))
+        if not images:
+            raise ValueError("on_demand job provided no usable media")
+        async with self._vlm_sem:
+            vlm_result = await self.vision.describe(images, summary_only=True)
+        await self._post_json_callback(job.res_url, {"description": vlm_result.description})
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        cam_id = str(body.get("cameraId") or body.get("camera") or "?")
+        evt_id = str(body.get("eventId") or body.get("event") or "?")
+        LOG.info(
+            "On-demand AI Summary event=%s cam=%s in %.1fs: %r",
+            evt_id,
+            cam_id,
+            elapsed_ms / 1000.0,
+            vlm_result.description,
+        )
+
+    async def _run_reverify(self, job: _QueuedJob) -> None:
+        if (
+            not self.config.embeddings.enabled
+            or not self.config.embeddings.reverification
+            or self.config.embeddings.backend.lower() != "clip"
+        ):
+            raise RuntimeError("Reverification is disabled or requires CLIP embeddings")
+        params = job.payload.get("params") or {}
+        if self._verify_vectors is None:
+            self._verify_vectors = {
+                kind: await self.embedder.embed_text(prompt)
+                for kind, prompt in _VERIFY_PROMPTS.items()
+            }
+        media_url = rewrite_export_to_mp4(self._resolve_controller_url(str(params["reqUrl"])))
+        query = dict(parse_qsl(urlsplit(media_url).query))
+        start_ms = int(query.get("start", 0))
+        mp4_bytes = await self._fetch_bytes(media_url)
+
+        results = []
+        frame_cache: dict[int, bytes] = {}
+        for tracker, ts, coord, kind, _conf in extract_meta_regions(params.get("thumbnailMeta")):
+            if ts not in frame_cache:
+                frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - start_ms) / 1000.0)
+            [img_vec] = await self.embedder.embed_image_crops(frame_cache[ts], [_pad_xywh_1000(coord, 0.1)])
+            logits = {
+                k: 100.0 * sum(a * b for a, b in zip(img_vec, pvec, strict=True))
+                for k, pvec in self._verify_vectors.items()
+            }
+            peak = max(logits.values())
+            weights = {k: math.exp(v - peak) for k, v in logits.items()}
+            total = sum(weights.values())
+            probs = {k: w / total for k, w in weights.items()}
+            best = max(probs, key=lambda k: probs[k])
+            if best == kind:
+                verdict, confirmed = kind, True
+            elif best != "background" and probs[best] >= 0.9:
+                verdict, confirmed = best, False
+            else:
+                verdict, confirmed = "none", best != "background"
+            results.append(
+                {
+                    "trackerId": tracker,
+                    "detectedAs": verdict,
+                    "isConfirmed": confirmed,
+                    "score": round(probs[best], 4),
+                }
+            )
+        await self._post_json_callback(
+            job.res_url,
+            {"camera": params.get("camera"), "event": params.get("event"), "results": results},
+        )

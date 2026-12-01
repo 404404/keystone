@@ -1,0 +1,69 @@
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "keystone"
+version = "0.1.0"
+description = "Open-source local AI Key and AI Port for UniFi Protect: motion-aware VLM descriptions, native tag mapping, CLIP Find Anything search, and ONVIF YOLOX object detection."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "seeARMS" }]
+requires-python = ">=3.12"
+keywords = ["unifi-protect", "ai-key", "ai-port", "ollama", "clip", "yolox", "onvif", "local-ai"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Home Automation",
+    "Topic :: Multimedia :: Video",
+]
+dependencies = [
+    "aiohttp>=3.10,<4",
+    "cryptography>=43,<51",
+    "pillow>=10,<14",
+    "pyyaml>=6.0,<7",
+    "numpy>=2,<3",
+    "onnxruntime>=1.19,<2",
+    "tokenizers>=0.20,<1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+]
+mqtt = [
+    "aiomqtt>=2.3,<3",
+]
+
+[project.scripts]
+keystone = "keystone.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/seeARMS/keystone"
+Repository = "https://github.com/seeARMS/keystone"
+Issues = "https://github.com/seeARMS/keystone/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+keystone = ["data/*.txt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

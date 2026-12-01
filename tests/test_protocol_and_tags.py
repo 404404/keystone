@@ -1,0 +1,262 @@
+"""Unit tests for UCP4 framing, UDP discovery, VLM parsing, ramTags, and time filters."""
+
+from __future__ import annotations
+
+import struct
+import time
+import zlib
+
+import pytest
+
+from keystone.discovery import build_discovery_response, parse_discovery_query
+from keystone.ram_tags import RamTagVocabulary
+from keystone.search import parse_time_window
+from keystone.ucp4 import UCP4Error, decode_message, encode_message, make_request, make_response
+from keystone.vlm import VisionClient, parse_vision_output
+from keystone.worker import extract_meta_regions, rewrite_export_to_mp4, select_vlm_timestamps
+
+
+def test_ucp4_roundtrip():
+    req_id, wire = make_request("timeSync", {"t0": 1700000000000})
+    msg = decode_message(wire)
+    assert msg.header["id"] == req_id
+    assert msg.header["type"] == "request"
+    assert msg.header["action"] == "timeSync"
+    assert msg.body == {"t0": 1700000000000}
+
+    resp_wire = make_response(req_id, {"t0": 1, "t1": 2, "t2": 3})
+    resp = decode_message(resp_wire)
+    assert resp.header["type"] == "response"
+    assert resp.header["errorCode"] == 0
+    assert resp.header["error"] is None
+    assert resp.body == {"t0": 1, "t1": 2, "t2": 3}
+
+
+def test_ucp4_rejects_bad_framing_and_nan():
+    with pytest.raises(UCP4Error):
+        encode_message({"id": "1"}, {"score": float("nan")})
+    with pytest.raises(UCP4Error):
+        decode_message(b"\x01\x01\x00\x00")
+
+
+def test_ucp4_decodes_string_and_compressed_records():
+    hdr = b'{"id":"1","type":"error","errorCode":1001,"error":"boom"}'
+    body_str = b""
+    frame_str = (
+        struct.pack(">BBBBI", 1, 1, 0, 0, len(hdr))
+        + hdr
+        + struct.pack(">BBBBI", 2, 2, 0, 0, len(body_str))
+        + body_str
+    )
+    msg = decode_message(frame_str)
+    assert msg.header["type"] == "error"
+    assert msg.body == {}
+
+    body_z = zlib.compress(b'{"ok":true}')
+    frame_z = (
+        struct.pack(">BBBBI", 1, 1, 0, 0, len(hdr))
+        + hdr
+        + struct.pack(">BBBBI", 2, 1, 1, 0, len(body_z))
+        + body_z
+    )
+    msg_z = decode_message(frame_z)
+    assert msg_z.body == {"ok": True}
+
+
+def test_discovery_query_and_response():
+    mac = "02AABBCCDDEE"
+    assert parse_discovery_query(struct.pack(">BBH", 1, 0, 0), mac) == 0
+    assert parse_discovery_query(struct.pack(">BBH", 1, 4, 6) + bytes.fromhex(mac), mac) == 4
+    assert parse_discovery_query(struct.pack(">BBH", 1, 4, 6) + b"\x00" * 6, mac) is None
+    assert parse_discovery_query(struct.pack(">BBH", 2, 0, 0), mac) is None
+
+    pkt = build_discovery_response(
+        {"mac": mac, "uptime": 42, "sysid": "0xa5f0", "type": "UP-AI-KEY", "version": "2.2.8"},
+        ip="192.0.2.10",
+        hostname="keystone",
+        adopted=False,
+    )
+    ver, cmd, plen = struct.unpack_from(">BBH", pkt)
+    assert (ver, cmd) == (1, 0)
+    assert len(pkt) == 4 + plen
+    # Verify sysid TLV (0x10) is little-endian 0xa5f0
+    assert b"\x10\x00\x02\xf0\xa5" in pkt
+
+
+def test_ram_tags_red_tesla_mapping():
+    vocab = RamTagVocabulary()
+    assert len(vocab.tags) > 5000
+    assert "tesla" in vocab.tags
+    assert "red" in vocab.tags
+
+    mapped = vocab.map_event_tags(
+        candidate_tags=["red", "tesla", "suv", "driveway", "nonexistent_foobar_xyz"],
+        attributes={"vehicle_color": "red", "vehicle_make": "Tesla", "vehicle_type": "SUV"},
+        description="Red Tesla Model Y pulling into the driveway.",
+        object_class="vehicle",
+    )
+    tag_names = {entry["tag"] for entry in mapped}
+    assert {"vehicle", "red", "tesla", "suv"} <= tag_names
+    assert "nonexistent_foobar_xyz" not in tag_names
+
+    qtags = vocab.match_query_tags("red tesla today")
+    matched_flat = {t for item in qtags for t in item["tags"]}
+    assert "red" in matched_flat
+    assert "tesla" in matched_flat
+    assert RamTagVocabulary.infer_object_types("red tesla today") == ["vehicle"]
+
+
+def test_parse_vision_output_variants():
+    res = parse_vision_output(
+        '```json\n{"description": "Red Tesla Model Y entering driveway.", '
+        '"tags": ["Red", "Tesla", "SUV"], '
+        '"attributes": {"vehicle_color": "red", "vehicle_make": "Tesla"}}\n```'
+    )
+    assert res.description == "Red Tesla Model Y entering driveway."
+    assert res.tags == ["red", "tesla", "suv"]
+    assert res.attributes["vehicle_make"] == "Tesla"
+
+    plain = parse_vision_output("A brown dog walking across the lawn.")
+    assert plain.description == "A brown dog walking across the lawn."
+
+
+def test_meta_regions_and_mp4_rewrite():
+    regions = extract_meta_regions([
+        {
+            "ts": 1700000005000,
+            "roi": [
+                {"trackerId": 7, "coord": [100, 200, 300, 400], "objectType": "vehicle", "confidence": 0.92}
+            ],
+        }
+    ])
+    assert len(regions) == 1
+    assert regions[0][:2] == (7, 1700000005000)
+    assert regions[0][3] == "vehicle"
+
+    url = "https://192.168.1.1:7444/internal/aiprocessors/video/export?camera=abc&start=1000&end=9000&format=ubv&mute=true"
+    rewritten = rewrite_export_to_mp4(url, window=(2000, 6000))
+    assert "format=mp4" in rewritten
+    assert "start=2000" in rewritten
+    assert "end=6000" in rewritten
+
+
+def test_time_window_parsing():
+    now = int(time.time() * 1000)
+    win = parse_time_window("red tesla last 2 hours", now, "America/Los_Angeles")
+    assert win["timeTag"] == "last_2_hours"
+    assert 7_190_000 <= (win["endTime"] - win["startTime"]) <= 7_210_000
+
+
+def test_select_vlm_timestamps_motion_brackets():
+    # Single keyMoment in a 12.5s clip brackets +/- 1.0s around the anchor
+    assert select_vlm_timestamps([4760], 0, 12527, 3) == [3760, 4760, 5760]
+
+    # Single keyMoment near clip start shifts forward and preserves the anchor
+    near_start = select_vlm_timestamps([300], 0, 8000, 3)
+    assert len(near_start) == 3
+    assert 300 in near_start
+    assert near_start == sorted(near_start)
+    assert near_start[0] >= 200 and near_start[-1] <= 7800
+
+    # Single keyMoment near clip end shifts backward and preserves the anchor
+    near_end = select_vlm_timestamps([7700], 0, 8000, 3)
+    assert len(near_end) == 3
+    assert 7700 in near_end
+    assert near_end == sorted(near_end)
+    assert near_end[0] >= 200 and near_end[-1] <= 7800
+
+    # Two widely-spaced moments get a midpoint
+    assert select_vlm_timestamps([3000, 7000], 0, 10000, 3) == [3000, 5000, 7000]
+
+    # Already >= max_frames: evenly sampled without expanding
+    assert select_vlm_timestamps([1000, 2000, 3000, 4000, 5000], 0, 6000, 3) == [1000, 3000, 5000]
+
+    # Very short clip does not fabricate near-duplicate frames
+    assert select_vlm_timestamps([200], 0, 400, 3) == [200]
+
+    # Single-frame mode stays 1 frame
+    assert select_vlm_timestamps([4760], 0, 12527, 1) == [4760]
+
+
+async def test_vision_describe_multiframe_prompt(monkeypatch):
+    from io import BytesIO
+
+    from PIL import Image
+
+    from keystone.config import VisionConfig
+
+    buf = BytesIO()
+    Image.new("RGB", (64, 36), (255, 255, 255)).save(buf, format="JPEG")
+    jpeg = buf.getvalue()
+
+    captured: dict[str, object] = {}
+
+    async def fake_ollama(self, system_prompt, user_prompt, b64_images, *, schema=None, max_tokens=None):
+        captured["system_prompt"] = system_prompt
+        captured["user_prompt"] = user_prompt
+        captured["num_images"] = len(b64_images)
+        return '{"description": "White sedan driving past the driveway.", "tags": ["vehicle", "driving"]}'
+
+    monkeypatch.setattr(VisionClient, "_call_ollama", fake_ollama)
+    client = VisionClient(VisionConfig(max_frames=3, max_image_side=960))
+    res = await client.describe([jpeg, jpeg, jpeg], frame_offsets_s=[3.76, 4.76, 5.76])
+    assert captured["num_images"] == 3
+    assert "Frame 1 at t=0.0s, Frame 2 at t=+1.0s, Frame 3 at t=+2.0s" in str(captured["user_prompt"])
+    assert "chronological frames" in str(captured["system_prompt"])
+    assert res.description == "White sedan driving past the driveway."
+
+
+def test_review_hardening_ucp4_config_cli_control(tmp_path):
+    import yaml
+
+    from keystone.cli import main as cli_main
+    from keystone.config import Config, load_config
+    from keystone.control import ControlService, DeviceStateStore
+    from keystone.worker import _filter_attributes_for_object
+
+    # #21: Bounded zlib decompression rejects oversized compressed record
+    hdr = b'{"id":"1","type":"request","action":"ping"}'
+    bomb = zlib.compress(b"A" * 5000)
+    frame = (
+        struct.pack(">BBBBI", 1, 1, 0, 0, len(hdr))
+        + hdr
+        + struct.pack(">BBBBI", 2, 2, 1, 0, len(bomb))
+        + bomb
+    )
+    with pytest.raises(UCP4Error, match="exceeds size limit"):
+        decode_message(frame, max_record_bytes=1024)
+
+    # #22: Explicit missing config file raises FileNotFoundError instead of falling back to defaults
+    with pytest.raises(FileNotFoundError):
+        load_config(tmp_path / "does-not-exist.yaml")
+
+    # #24: keystone init writes max_frames: 3
+    out_cfg = tmp_path / "init.yaml"
+    assert cli_main(["init", "-o", str(out_cfg)]) == 0
+    written = yaml.safe_load(out_cfg.read_text(encoding="utf-8"))
+    assert written["vision"]["max_frames"] == 3
+
+    # #4 & #16: Custom password disables ubnt/ubnt; Ollama backend disables supportImageSearch
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.device.password = "CustomEnroll99!"
+    cfg.embeddings.backend = "ollama"
+    cfg.resolve_defaults()
+    store = DeviceStateStore(cfg.state_dir)
+    ctrl = ControlService(
+        cfg,
+        store,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+    )
+    assert ctrl._password_matches("ubnt", "CustomEnroll99!") is True
+    assert ctrl._password_matches("ubnt", "ubnt") is False
+    info = ctrl.get_info()
+    assert info["featureFlags"]["supportImageSearch"]["enabled"] is False
+    assert info["featureFlags"]["supportRetroactiveProcessing"]["enabled"] is False
+
+    # #7: Per-object attribute filtering prevents cross-class tag contamination
+    attrs = {"vehicle_color": "red", "vehicle_make": "Tesla", "clothing": "blue jacket", "accessories": "backpack"}
+    assert _filter_attributes_for_object(attrs, "person") == {"clothing": "blue jacket", "accessories": "backpack"}
+    assert _filter_attributes_for_object(attrs, "vehicle") == {"vehicle_color": "red", "vehicle_make": "Tesla"}

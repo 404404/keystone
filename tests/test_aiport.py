@@ -1,0 +1,554 @@
+"""Unit and synthetic loopback tests for Keystone virtual AI Port X (0xa5f5)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+import ssl
+from io import BytesIO
+from pathlib import Path
+
+import aiohttp
+from aiohttp import web
+from PIL import Image
+
+from keystone.aiport import AiPortService
+from keystone.aiport_detector import (
+    Detection,
+    MotionGate,
+    SmartDetectTracker,
+    SnapshotRingBuffer,
+)
+from keystone.aiport_flv import (
+    build_clock_sync_tag,
+    normalize_avc_sequence_header,
+    parse_flv_destination,
+    redact_credentials,
+)
+from keystone.config import Config
+from keystone.discovery import build_discovery_response, parse_discovery_query
+from keystone.tls import (
+    build_server_ssl_context,
+    cert_fingerprint_sha256,
+    ensure_device_certificate,
+)
+
+
+def _make_jpeg(color: tuple[int, int, int] = (200, 40, 40)) -> bytes:
+    img = Image.new("RGB", (320, 180), color)
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class _FakeDetector:
+    async def prepare(self) -> None:
+        return None
+
+    async def detect(self, image_bytes: bytes) -> list[Detection]:
+        return []
+
+
+def test_flv_clock_sync_and_destination_parser():
+    import struct
+
+    tag = build_clock_sync_tag(12500, 1796144558972)
+    assert tag[0] == 0x12
+    assert b"onClockSync" in tag
+    assert b"streamClock" in tag
+    assert b"streamClockBase" in tag
+    assert b"wallClock" in tag
+    # Verify 16-byte Protect extendedFlv trailer: (clockrate=1000, cts=0, dts=12500)
+    data_size = (tag[1] << 16) | (tag[2] << 8) | tag[3]
+    assert len(tag) == 11 + data_size + 4 + 16
+    assert struct.unpack(">IIq", tag[-16:]) == (1000, 0, 12500)
+
+    host, port, enc = parse_flv_destination("tcp://192.168.1.1:7550?retryInterval=1&connectTimeout=5")
+    assert (host, port, enc) == ("192.168.1.1", 7550, False)
+
+    host2, port2, enc2 = parse_flv_destination("tcp://192.168.1.1:7551?encrypted=true")
+    assert (host2, port2, enc2) == ("192.168.1.1", 7551, True)
+
+    assert (
+        redact_credentials("Error opening rtsp://camera:examplepass@192.0.2.50:554/stream")
+        == "Error opening rtsp://camera:***@192.0.2.50:554/stream"
+    )
+
+    # Multi-SPS / multi-PPS AVC sequence header (as emitted by Scrypted Nest ONVIF)
+    dup_avc = bytes.fromhex(
+        "170000000001640028ffe2"
+        "001067640028acd201e0089f9601b4284d40"
+        "001067640028acd201e0089f9601b4284d40"
+        "02000568ee06e0c0000668ee06e0c000fdf8f800"
+    )
+    canon = normalize_avc_sequence_header(dup_avc)
+    assert len(canon) == 37
+    assert canon[10] == 0xE1  # single SPS
+    assert canon[29] == 0x01  # single PPS
+    assert normalize_avc_sequence_header(canon) == canon
+
+
+def test_motion_gate_and_smart_detect_tracker_lifecycle():
+    gate = MotionGate(threshold=3.0)
+    dark = _make_jpeg((10, 10, 10))
+    bright = _make_jpeg((180, 180, 180))
+    assert gate.has_motion(dark) is True  # first frame initializes baseline
+    assert gate.has_motion(dark) is False  # static scene
+    assert gate.has_motion(bright) is True  # motion
+
+    snaps = SnapshotRingBuffer(max_items=16)
+    tracker = SmartDetectTracker(
+        device_id="AABBCCDDEEFF",
+        snapshots=snaps,
+        confirm_hits=2,
+        leave_grace_ms=2000,
+        moving_interval_ms=400,
+    )
+    det = Detection(
+        object_type="vehicle",
+        confidence=0.62,
+        box_1000=(200, 200, 300, 250),
+        box_norm=(0.2, 0.2, 0.5, 0.45),
+        vehicle_type="car",
+    )
+
+    # First hit (below instant_confirm) does not emit enter yet
+    assert tracker.update([det], bright, wall_ms=1000, stream_ms=100) == []
+
+    # Second hit confirms track and emits enter
+    ev_enter = tracker.update([det], bright, wall_ms=1500, stream_ms=600)
+    assert len(ev_enter) == 1
+    assert ev_enter[0]["edgeType"] == "enter"
+    assert ev_enter[0]["deviceID"] == "AABBCCDDEEFF"
+    assert ev_enter[0]["zonesStatus"] == {"1": {"level": 62, "status": "enter"}}
+    assert all(type(v) is int for v in ev_enter[0]["descriptors"][0]["coord"])
+    assert all(type(v) is int for v in ev_enter[0]["descriptors"][0]["coord3d"])
+
+    # Moving update after interval
+    ev_move = tracker.update([det], bright, wall_ms=2100, stream_ms=1200)
+    assert len(ev_move) == 1
+    assert ev_move[0]["edgeType"] == "moving"
+
+    # Object disappears past leave_grace_ms -> emits leave with cached crop + full-FoV JPEGs
+    ev_leave = tracker.update([], bright, wall_ms=4500, stream_ms=3600)
+    assert len(ev_leave) == 1
+    leave = ev_leave[0]
+    assert leave["edgeType"] == "leave"
+    assert leave["zonesStatus"] == {"1": {"level": 62, "status": "leave"}}
+    assert len(leave["smartDetectSnapshots"]) == 1
+    snap_entry = leave["smartDetectSnapshots"][0]
+    assert snap_entry["trackerId"] == 1000
+    assert snap_entry["smartDetectSnapshotType"] == "vehicle"
+    assert snap_entry["boundingBox"] == [200, 200, 300, 250]
+    assert "smartDetectSnapshotName" not in snap_entry
+    assert leave["smartDetectSnapshotFullFoVWidth"] == 320
+    assert leave["smartDetectSnapshotFullFoVHeight"] == 180
+    crop_jpg = snaps.get(snap_entry["smartDetectSnapshot"])
+    assert crop_jpg is not None and crop_jpg.startswith(b"\xff\xd8\xff")
+    full_jpg = snaps.get(leave["smartDetectSnapshotFullFoV"])
+    assert full_jpg is not None and full_jpg.startswith(b"\xff\xd8\xff")
+
+
+def test_aiport_discovery_tlv():
+    mac = "02AABBCCDDEE"
+    assert parse_discovery_query(b"\x01\x00\x00\x00", mac) == 0
+    pkt = build_discovery_response(
+        {"mac": mac, "type": "UP AI PORT X", "sysid": "0xa5f5", "version": "5.0.0", "uptime": 12},
+        ip="192.0.2.10",
+        hostname="keystone-aiport",
+        adopted=False,
+    )
+    assert b"UP AI PORT X" in pkt
+    assert b"\xf5\xa5" in pkt  # 0xa5f5 little-endian
+
+
+async def test_aiport_adopt_pair_and_snapshot_upload(tmp_path: Path):
+    ctrl_dir = tmp_path / "ctrl"
+    ctrl_cert, ctrl_key = ensure_device_certificate(ctrl_dir, "021122334455", "127.0.0.1")
+    ctrl_ssl = build_server_ssl_context(ctrl_cert, ctrl_key)
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    ctrl_der = x509.load_pem_x509_certificate(ctrl_cert.read_bytes()).public_bytes(
+        serialization.Encoding.DER
+    )
+    ctrl_fp = cert_fingerprint_sha256(ctrl_der)
+
+    ctrl_port = _free_port()
+    upload_port = _free_port()
+    mgmt_port = _free_port()
+
+    hello_seen = asyncio.Event()
+    ready_seen = asyncio.Event()
+    flags_seen = asyncio.Event()
+    flags_payloads: list[dict] = []
+    upload_seen = asyncio.Event()
+    uploaded_bytes: list[bytes] = []
+    ws_holder: dict[str, web.WebSocketResponse] = {}
+    responses: dict[int, dict] = {}
+
+    async def ws_avclient(request: web.Request) -> web.WebSocketResponse:
+        assert request.headers.get("camera-model") == "0xa5f5"
+        assert request.query.get("token") == "aiport-adopt-token"
+        ws = web.WebSocketResponse(protocols=("secure_transfer",))
+        await ws.prepare(request)
+        ws_holder["ws"] = ws
+        async for msg in ws:
+            if msg.type != aiohttp.WSMsgType.TEXT:
+                continue
+            data = json.loads(msg.data)
+            fn = data.get("functionName")
+            in_resp = int(data.get("inResponseTo") or 0)
+            if in_resp:
+                responses[in_resp] = data
+                continue
+            if fn == "ubnt_avclient_hello":
+                await ws.send_bytes(
+                    json.dumps(
+                        {
+                            "from": "UniFiVideo",
+                            "to": "ubnt_avclient",
+                            "responseExpected": False,
+                            "functionName": "ubnt_avclient_hello",
+                            "inResponseTo": data["messageId"],
+                            "messageId": 100,
+                            "payload": {"controllerName": "MockHome", "controllerVersion": "7.3.74"},
+                        }
+                    ).encode("utf-8")
+                )
+                await ws.send_bytes(
+                    json.dumps(
+                        {
+                            "from": "UniFiVideo",
+                            "to": "ubnt_avclient",
+                            "responseExpected": True,
+                            "functionName": "ubnt_avclient_paramAgreement",
+                            "inResponseTo": 0,
+                            "messageId": 101,
+                            "payload": {"enableStatusCodes": True},
+                        }
+                    ).encode("utf-8")
+                )
+                hello_seen.set()
+            elif fn == "EventFeatureFlagsUpdated":
+                flags_payloads.append(data["payload"])
+                flags_seen.set()
+            elif fn == "EventAIPortStatus":
+                if data["payload"].get("isStreaming") and data["payload"].get("isSmartDetectReady"):
+                    ready_seen.set()
+        return ws
+
+    async def snapshot_upload(request: web.Request) -> web.Response:
+        reader = await request.multipart()
+        part = await reader.next()
+        assert part is not None and part.name == "payload"
+        uploaded_bytes.append(await part.read())
+        upload_seen.set()
+        return web.json_response({"success": True})
+
+    ctrl_app = web.Application()
+    ctrl_app.router.add_get("/camera/1.0/ws", ws_avclient)
+    up_app = web.Application()
+    up_app.router.add_post("/upload/snap1", snapshot_upload)
+
+    runners = []
+    for app, port in ((ctrl_app, ctrl_port), (up_app, upload_port)):
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", port, ssl_context=ctrl_ssl).start()
+        runners.append(runner)
+
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.controller.host = "127.0.0.1"
+    cfg.controller.control_port = ctrl_port
+    cfg.device.bind_host = "127.0.0.1"
+    cfg.device.advertise_ip = "127.0.0.1"
+    cfg.aiport.enabled = True
+    cfg.aiport.mgmt_port = mgmt_port
+    cfg.resolve_defaults()
+
+    svc = AiPortService(cfg, expected_fingerprint=ctrl_fp, detector=_FakeDetector())  # type: ignore[arg-type]
+    await svc.start()
+
+    try:
+        insecure_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        insecure_ctx.check_hostname = False
+        insecure_ctx.verify_mode = ssl.CERT_NONE
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=insecure_ctx)) as sess:
+            # Unauthenticated /api/1.2/manage without cookie or credentials must be rejected
+            async with sess.post(
+                f"https://127.0.0.1:{mgmt_port}/api/1.2/manage",
+                json={
+                    "mgmt": {
+                        "token": "unauth-token",
+                        "hosts": [f"127.0.0.1:{ctrl_port}"],
+                        "protocol": "wss",
+                    }
+                },
+            ) as r_unauth:
+                assert r_unauth.status == 401
+
+            async with sess.post(
+                f"https://127.0.0.1:{mgmt_port}/api/1.2/manage",
+                json={
+                    "username": "ubnt",
+                    "password": "ubnt",
+                    "mgmt": {
+                        "token": "aiport-adopt-token",
+                        "hosts": [f"127.0.0.1:{ctrl_port}"],
+                        "protocol": "wss",
+                    },
+                },
+            ) as r:
+                assert r.status == 200
+
+        await asyncio.wait_for(hello_seen.wait(), timeout=10)
+        for _ in range(40):
+            if 101 in responses:
+                break
+            await asyncio.sleep(0.05)
+        assert 101 in responses
+        assert svc.adopted is True
+        assert svc.authenticated is True
+
+        # Verify GetStreamList & ChangeVideoSettings provisioning responses
+        ws = ws_holder["ws"]
+        for mid, fn in ((199, "GetStreamList"), (200, "ChangeVideoSettings")):
+            await ws.send_bytes(
+                json.dumps(
+                    {
+                        "from": "UniFiVideo",
+                        "to": "ubnt_avclient",
+                        "responseExpected": True,
+                        "functionName": fn,
+                        "inResponseTo": 0,
+                        "messageId": mid,
+                        "payload": {},
+                    }
+                ).encode("utf-8")
+            )
+        for _ in range(40):
+            if 199 in responses and 200 in responses:
+                break
+            await asyncio.sleep(0.05)
+        assert responses[199]["payload"] == {"list": []}
+        assert "audio" in responses[200]["payload"]
+        assert set(responses[200]["payload"]["video"].keys()) == {"video1", "video2", "video3"}
+
+        # Pair a mock ONVIF camera
+        await ws.send_bytes(
+            json.dumps(
+                {
+                    "from": "UniFiVideo",
+                    "to": "ubnt_avclient",
+                    "responseExpected": True,
+                    "functionName": "OnvifStreamControl",
+                    "inResponseTo": 0,
+                    "messageId": 201,
+                    "payload": {
+                        "streamUrl": "rtsp://127.0.0.1:1/unused",
+                        "width": 1920,
+                        "height": 1080,
+                        "fps": 25,
+                        "audio": False,
+                        "streaming": True,
+                        "deviceID": "AABBCCDDEEFF",
+                    },
+                }
+            ).encode("utf-8")
+        )
+        await asyncio.wait_for(flags_seen.wait(), timeout=10)
+        await asyncio.wait_for(ready_seen.wait(), timeout=10)
+        assert responses[201]["payload"]["status"] == "started"
+        assert responses[201]["payload"]["usedPoints"] == 3
+        assert flags_payloads[0]["deviceID"] == "AABBCCDDEEFF"
+        assert flags_payloads[0]["smartDetect"] == ["person", "vehicle", "animal"]
+        assert flags_payloads[0]["audio"] == []
+
+        # GetStreamList now lists the paired camera, and ResetAIPortStreams clears it
+        await ws.send_bytes(
+            json.dumps(
+                {
+                    "from": "UniFiVideo",
+                    "to": "ubnt_avclient",
+                    "responseExpected": True,
+                    "functionName": "GetStreamList",
+                    "inResponseTo": 0,
+                    "messageId": 203,
+                    "payload": {},
+                }
+            ).encode("utf-8")
+        )
+        for _ in range(40):
+            if 203 in responses:
+                break
+            await asyncio.sleep(0.05)
+        assert responses[203]["payload"]["list"][0]["deviceID"] == "AABBCCDDEEFF"
+
+        # Trigger GetRequest snapshot upload
+        sample_jpg = _make_jpeg((40, 120, 220))
+        svc.snapshots.put("smartdetectsnap_zone_1000_1234.jpg", sample_jpg)
+        await ws.send_bytes(
+            json.dumps(
+                {
+                    "from": "UniFiVideo",
+                    "to": "ubnt_avclient",
+                    "responseExpected": True,
+                    "functionName": "GetRequest",
+                    "inResponseTo": 0,
+                    "messageId": 202,
+                    "payload": {
+                        "what": "smartDetectZoneSnapshot",
+                        "filename": "smartdetectsnap_zone_1000_1234.jpg",
+                        "uri": f"https://127.0.0.1:{upload_port}/upload/snap1",
+                        "deviceID": "AABBCCDDEEFF",
+                    },
+                }
+            ).encode("utf-8")
+        )
+        await asyncio.wait_for(upload_seen.wait(), timeout=10)
+        assert uploaded_bytes[0] == sample_jpg
+        for _ in range(40):
+            if 202 in responses:
+                break
+            await asyncio.sleep(0.05)
+        assert responses[202]["payload"]["statusCode"] == 200
+
+        await ws.send_bytes(
+            json.dumps(
+                {
+                    "from": "UniFiVideo",
+                    "to": "ubnt_avclient",
+                    "responseExpected": True,
+                    "functionName": "ResetAIPortStreams",
+                    "inResponseTo": 0,
+                    "messageId": 204,
+                    "payload": {},
+                }
+            ).encode("utf-8")
+        )
+        for _ in range(40):
+            if 204 in responses:
+                break
+            await asyncio.sleep(0.05)
+        assert responses[204]["payload"]["status"] == "ok"
+        assert svc._cameras == {}
+    finally:
+        await svc.stop()
+        for runner in runners:
+            await runner.cleanup()
+
+
+async def test_aiport_review_hardening_edge_cases(tmp_path: Path):
+    """Regression coverage for auth, token redaction, video channels, zones, snapshots, rollover."""
+    from keystone.aiport import PairedCameraState
+    from keystone.aiport_detector import parse_protect_zones
+
+    # Token redaction (#6)
+    assert (
+        redact_credentials("WSServerHandshakeError: wss://192.0.2.1:7442/camera/1.0/ws?token=secret123")
+        == "WSServerHandshakeError: wss://192.0.2.1:7442/camera/1.0/ws?token=***"
+    )
+
+    # Zone polygon filtering & 60s rollover snapshot reset (#11, #18)
+    snaps = SnapshotRingBuffer()
+    zones = parse_protect_zones(
+        {
+            "2": {
+                "coord": [500, 0, 1000, 0, 1000, 1000, 500, 1000],
+                "objectTypes": ["person"],
+            }
+        }
+    )
+    tracker = SmartDetectTracker(
+        device_id="AABBCCDDEEFF",
+        snapshots=snaps,
+        zones=zones,
+        confirm_hits=1,
+        max_event_ms=5_000,
+    )
+    frame_a = _make_jpeg((10, 20, 30))
+    frame_b = _make_jpeg((200, 210, 220))
+    # Person on left half (outside zone 2) -> ignored
+    det_outside = Detection("person", 0.9, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
+    assert tracker.update([det_outside], frame_a, wall_ms=1_000, stream_ms=100) == []
+
+    # Person on right half (inside zone 2) -> enters zone 2 with high conf
+    det_in_hi = Detection("person", 0.95, (600, 200, 200, 600), (0.6, 0.2, 0.8, 0.8))
+    ev1 = tracker.update([det_in_hi], frame_a, wall_ms=2_000, stream_ms=1_100)
+    assert len(ev1) == 1 and ev1[0]["edgeType"] == "enter"
+    assert ev1[0]["descriptors"][0]["zones"] == [2]
+    assert "2" in ev1[0]["zonesStatus"]
+
+    # Rollover at +6s with lower confidence -> leave uses t=2000, new event resets best to t=8000
+    det_in_lo = Detection("person", 0.72, (600, 200, 200, 600), (0.6, 0.2, 0.8, 0.8))
+    ev2 = tracker.update([det_in_lo], frame_b, wall_ms=8_000, stream_ms=7_100)
+    assert [e["edgeType"] for e in ev2] == ["leave", "enter"]
+    assert ev2[0]["smartDetectSnapshots"][0]["clockBestWall"] == 2_000
+
+    # End second event -> must use t=8000, NOT t=2000 from first event
+    ev3 = tracker.update([], frame_b, wall_ms=13_000, stream_ms=12_100)
+    assert len(ev3) == 1 and ev3[0]["edgeType"] == "leave"
+    assert ev3[0]["smartDetectSnapshots"][0]["clockBestWall"] == 8_000
+
+    # Custom enrollment password disables factory ubnt/ubnt fallback (#4)
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.aiport.password = "CustomSecret99!"
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    assert svc._password_matches("ubnt", "CustomSecret99!") is True
+    assert svc._password_matches("ubnt", "ubnt") is False
+    assert svc._password_matches("ui", "ui") is False
+
+    # Empty objectTypes genuinely disables detections (#12)
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://127.0.0.1/s1")
+    cam.tracker = tracker
+    svc._cameras["CAM1"] = cam
+    svc._handle_smart_detect_settings({"deviceID": "CAM1", "objectTypes": []})
+    assert cam.enabled_types == set()
+    assert tracker.allowed_types == set()
+
+    # Missing named snapshot or empty requested camera returns 404, not another camera's frame (#8)
+    cam.latest_frame = frame_a
+    cam2 = PairedCameraState(device_id="CAM2", stream_url="rtsp://127.0.0.1/s2")
+    svc._cameras["CAM2"] = cam2
+    miss_named = await svc._handle_get_request(
+        {"what": "smartDetectZoneSnapshot", "filename": "missing.jpg", "uri": "https://127.0.0.1/u", "deviceID": "CAM1"}
+    )
+    assert miss_named["statusCode"] == 404
+    miss_cam2 = await svc._handle_get_request(
+        {"what": "snapshot", "filename": "", "uri": "https://127.0.0.1/u", "deviceID": "CAM2"}
+    )
+    assert miss_cam2["statusCode"] == 404
+
+    # Secondary video2 disable must not stop active video1 destination (#9)
+    res = await svc._handle_change_video_settings(
+        {
+            "deviceID": "CAM1",
+            "video": {
+                "video1": {
+                    "avSerializer": {
+                        "destinations": ["tcp://127.0.0.1:7550"],
+                        "parameters": {"streamName": "CAM1_high"},
+                    }
+                },
+                "video2": {
+                    "avSerializer": {
+                        "destinations": ["file:///dev/null"],
+                        "parameters": {"streamName": "CAM1_med"},
+                    }
+                },
+            },
+        }
+    )
+    assert cam.destination == "tcp://127.0.0.1:7550"
+    assert res["video"]["video1"]["avSerializer"]["destinations"] == ["tcp://127.0.0.1:7550"]
+    await svc._stop_camera_pipelines(cam)
