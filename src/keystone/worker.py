@@ -11,7 +11,7 @@ import re
 import ssl
 import tempfile
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -24,6 +24,7 @@ from PIL import Image
 from .config import Config
 from .control import DeviceStateStore
 from .embedder import Embedder
+from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
 from .notifier import EventNotifier
 from .ram_tags import RamTagVocabulary
 from .tls import PinnedTCPConnector
@@ -155,6 +156,7 @@ class _RecentSighting:
     object_class: str | None
     description: str
     embedding: list[float]
+    identities: tuple[str, ...] = ()  # Directly recognized names (face / Protect), never propagated
 
 
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
@@ -228,6 +230,78 @@ def extract_meta_regions(meta: Any) -> list[tuple[int, int, list[float], str | N
             conf_f = float(conf) if type(conf) in (int, float) and math.isfinite(conf) else 0.0
             regions.append((tracker, ts, [float(v) for v in coord], kind, conf_f))
     return regions
+
+
+_PERSON_META_SOURCES = ("thumbnailMeta", "roiMeta", "personMeta", "faceMeta")
+_FACE_REGION_MAX_DT_MS = 1500
+
+
+def collect_person_boxes(
+    body: dict[str, Any], start_ms: int, end_ms: int
+) -> list[tuple[int, int, list[float], str]]:
+    """(ts, tracker, xywh_1000, kind) for every person/face box Protect sent within the window."""
+    boxes: list[tuple[int, int, list[float], str]] = []
+    seen: set[tuple[int, int, str]] = set()
+    for source in _PERSON_META_SOURCES:
+        for tracker, ts, coord, kind, _conf in extract_meta_regions(body.get(source)):
+            k = (kind or "").lower()
+            if source == "faceMeta":
+                k = "face"
+            if k not in ("person", "face") or not (start_ms <= ts <= end_ms):
+                continue
+            key = (tracker, ts, k)
+            if key in seen:
+                continue
+            seen.add(key)
+            boxes.append((ts, tracker, coord, k))
+    return boxes
+
+
+def count_person_trackers(body: dict[str, Any], start_ms: int, end_ms: int) -> int:
+    return len(
+        {tracker for _ts, tracker, _c, kind in collect_person_boxes(body, start_ms, end_ms) if kind == "person"}
+    )
+
+
+def event_may_contain_people(body: dict[str, Any]) -> bool:
+    """False only when Protect metadata is present and lists exclusively non-person objects."""
+    kinds: set[str] = set()
+    for source in (*_PERSON_META_SOURCES, "vehicleMeta"):
+        for _tr, _ts, _coord, kind, _conf in extract_meta_regions(body.get(source)):
+            if kind:
+                kinds.add("face" if source == "faceMeta" else kind.lower())
+    return not kinds or bool(kinds & {"person", "face"})
+
+
+def face_search_regions(
+    boxes: list[tuple[int, int, list[float], str]], frame_ts: int | None
+) -> list[tuple[float, float, float, float]]:
+    """Normalized head-and-shoulders regions around person boxes close in time to ``frame_ts``."""
+    if frame_ts is None or not boxes:
+        return []
+    nearest: dict[tuple[int, str], tuple[int, list[float]]] = {}
+    for ts, tracker, coord, kind in boxes:
+        dt = abs(ts - frame_ts)
+        if dt > _FACE_REGION_MAX_DT_MS:
+            continue
+        key = (tracker, kind)
+        if key not in nearest or dt < nearest[key][0]:
+            nearest[key] = (dt, coord)
+    regions: list[tuple[float, float, float, float]] = []
+    for (_tracker, kind), (dt, coord) in sorted(nearest.items()):
+        x, y, w, h = (v / 1000.0 for v in coord)
+        slack = 0.15 if dt > 500 else 0.0  # subject may have moved between box and frame
+        if kind == "face":
+            pad = 0.6 + slack
+            region = (x - pad * w, y - pad * h, x + (1 + pad) * w, y + (1 + pad) * h)
+        else:
+            padx = 0.35 + slack
+            region = (x - padx * w, y - (0.1 + slack) * h, x + (1 + padx) * w, y + (0.6 + slack) * h)
+        x1, y1 = max(0.0, region[0]), max(0.0, region[1])
+        x2, y2 = min(1.0, region[2]), min(1.0, region[3])
+        if x2 - x1 > 0.01 and y2 - y1 > 0.01:
+            regions.append((x1, y1, x2, y2))
+    return regions[:6]
 
 
 def select_vlm_timestamps(
@@ -350,6 +424,7 @@ class WorkerService:
         *,
         client_ssl_context: ssl.SSLContext,
         media_fingerprint: str,
+        faces: FaceRecognizer | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -359,6 +434,7 @@ class WorkerService:
         self.notifier = notifier
         self.client_ssl_context = client_ssl_context
         self.media_fingerprint = media_fingerprint
+        self.faces = faces
 
         self._queue: asyncio.PriorityQueue[_QueuedJob] = asyncio.PriorityQueue(
             maxsize=config.max_queue_size
@@ -374,6 +450,7 @@ class WorkerService:
         self.failed = 0
         self.recent_events: deque[dict[str, Any]] = deque(maxlen=100)
         self._recent_sightings: deque[_RecentSighting] = deque(maxlen=64)
+        self._event_identities: OrderedDict[str, list[Identity]] = OrderedDict()
 
     def _camera_label(self, camera_id: str) -> str:
         cam = self.config.cameras.get(camera_id)
@@ -492,8 +569,11 @@ class WorkerService:
         queries: list[tuple[str | None, list[float]]],
         tags: list[str] | None = None,
         attributes: dict[str, Any] | None = None,
+        identities: tuple[str, ...] = (),
     ) -> None:
-        desc = description.strip()
+        # Names never leak into shared cross-camera context text; identity travels only via
+        # the structured ``identities`` field under the stricter propagation guard.
+        desc = self._redact_names(description.strip())
         if (
             not desc
             or _is_empty_description(desc)
@@ -533,11 +613,199 @@ class WorkerService:
                     object_class=norm_class,
                     description=desc,
                     embedding=list(vec),
+                    identities=identities if norm_class == "person" else (),
                 )
             )
             added += 1
             if added >= 2:
                 break
+
+    # ------------------------------------------------------------------ faces / identities
+
+    @property
+    def faces_active(self) -> bool:
+        return self.faces is not None and self.faces.ready
+
+    def _redact_names(self, text: str) -> str:
+        if not self.faces_active or not text:
+            return text
+        assert self.faces is not None
+        return self.faces.gallery.redact_names(text)
+
+    def _sanitize_vlm_names(self, result: VisionResult, allowed: set[str]) -> VisionResult:
+        """Strip any gallery name the VLM used that was not explicitly provided for this event."""
+        if not self.faces_active:
+            return result
+        assert self.faces is not None
+        gallery = self.faces.gallery
+        # A provided identity like "<Name>'s Car" legitimately contains a gallery name.
+        allowed = set(allowed).union(*(gallery.mentioned_names(a) for a in allowed))
+        stray = gallery.mentioned_names(result.description) - allowed
+        if stray:
+            LOG.warning("VLM used unverified name(s) %s; redacting", sorted(stray))
+            pattern = re.compile(
+                r"\b(?:" + "|".join(re.escape(n) for n in sorted(stray, key=len, reverse=True)) + r")(?:'s)?\b",
+                re.IGNORECASE,
+            )
+            result.description = pattern.sub("a person", result.description)
+        known_lower = {n.lower() for n in gallery.names} | {n.lower() for n in allowed}
+        result.tags = [t for t in result.tags if t.lower() not in known_lower]
+        return result
+
+    async def _scan_faces(
+        self,
+        body: dict[str, Any],
+        frame_cache: dict[int, bytes],
+        *,
+        clip_start: int,
+        clip_end: int,
+        priority_ts: list[int],
+    ) -> FaceEventResult | None:
+        """Run local face recognition over the highest-value full-resolution frames."""
+        if not self.faces_active or not frame_cache or not event_may_contain_people(body):
+            return None
+        assert self.faces is not None
+        boxes = collect_person_boxes(body, clip_start, clip_end)
+        ordered: list[int] = []
+        for ts in [*priority_ts, *sorted(frame_cache)]:
+            if ts in frame_cache and ts not in ordered:
+                ordered.append(ts)
+        frames = [
+            (ts, frame_cache[ts], face_search_regions(boxes, ts))
+            for ts in ordered[: max(1, self.config.faces.max_frames)]
+        ]
+        try:
+            return await self.faces.analyze_frames(frames)
+        except Exception as exc:
+            self.faces.last_error = str(exc)
+            LOG.warning("Face recognition failed (event=%s): %s", body.get("event"), exc)
+            return None
+
+    async def _scan_faces_images(self, images: list[bytes]) -> FaceEventResult | None:
+        if not self.faces_active or not images:
+            return None
+        assert self.faces is not None
+        try:
+            return await self.faces.analyze_frames([(None, img, []) for img in images[:2]])
+        except Exception as exc:
+            self.faces.last_error = str(exc)
+            LOG.warning("Face recognition failed: %s", exc)
+            return None
+
+    def _find_identity_propagation(
+        self,
+        *,
+        camera_id: str,
+        start_ms: int,
+        end_ms: int,
+        queries: list[tuple[str | None, list[float]]],
+        person_trackers: int,
+        face_result: FaceEventResult | None,
+    ) -> Identity | None:
+        """Inherit a name recognized on another camera, under strict guards.
+
+        Requirements: this event has exactly one tracked person and no confident local face
+        (match or clear unknown face); the best CLIP person-crop match is a person sighting
+        with exactly one directly-recognized name, within the time window, above
+        ``propagation_min_similarity``, and beats every differently-labelled person sighting
+        by ``propagation_min_margin``.
+        """
+        cfg = self.config.faces
+        if not self.faces_active or not cfg.propagate or cfg.propagation_seconds <= 0:
+            return None
+        if person_trackers != 1:
+            return None
+        if face_result is not None and (face_result.matches or face_result.unknown_quality_faces):
+            return None
+        person_vecs = [vec for cls, vec in queries if cls and cls.lower() == "person"]
+        if not person_vecs:
+            return None
+
+        now = time.monotonic()
+        window_ms = cfg.propagation_seconds * 1000
+        scored: list[tuple[float, _RecentSighting]] = []
+        for sighting in self._recent_sightings:
+            if sighting.camera_id == camera_id or sighting.object_class != "person":
+                continue
+            if start_ms > 0 and sighting.start_ms > 0:
+                gap_ms = max(0, max(start_ms, sighting.start_ms) - min(end_ms, sighting.end_ms))
+                if gap_ms > window_ms:
+                    continue
+            elif (now - sighting.recorded_at) > cfg.propagation_seconds:
+                continue
+            sim = max(_cosine_similarity(v, sighting.embedding) for v in person_vecs)
+            scored.append((sim, sighting))
+        if not scored:
+            return None
+        scored.sort(key=lambda item: -item[0])
+        best_sim, best = scored[0]
+        if len(best.identities) != 1 or best_sim < cfg.propagation_min_similarity:
+            return None
+        runner_sim = max(
+            (sim for sim, s in scored[1:] if s.identities != best.identities), default=-1.0
+        )
+        if best_sim - runner_sim < cfg.propagation_min_margin:
+            LOG.info(
+                "Identity propagation to cam=%s rejected: %s sim=%.3f vs runner-up %.3f",
+                camera_id,
+                best.identities[0],
+                best_sim,
+                runner_sim,
+            )
+            return None
+        if start_ms > 0 and best.start_ms > 0:
+            seconds_ago = round(((start_ms + end_ms) // 2 - (best.start_ms + best.end_ms) // 2) / 1000.0)
+        else:
+            seconds_ago = round(now - best.recorded_at)
+        LOG.info(
+            "Propagated identity %s to cam=%s from cam=%s (CLIP sim=%.3f, %ss)",
+            best.identities[0],
+            camera_id,
+            best.camera_id,
+            best_sim,
+            seconds_ago,
+        )
+        return Identity(
+            name=best.identities[0],
+            source="propagated",
+            similarity=best_sim,
+            from_camera=best.camera_label,
+            seconds_ago=abs(seconds_ago),
+        )
+
+    def _remember_event_identities(self, event_id: str, identities: list[Identity]) -> None:
+        if not event_id or not identities:
+            return
+        self._event_identities[event_id] = identities
+        self._event_identities.move_to_end(event_id)
+        while len(self._event_identities) > 256:
+            self._event_identities.popitem(last=False)
+
+    @staticmethod
+    def _merge_identities(*groups: list[Identity]) -> list[Identity]:
+        merged: dict[str, Identity] = {}
+        rank = {"protect": 0, "face": 1, "propagated": 2}
+        for group in groups:
+            for ident in group:
+                cur = merged.get(ident.name.lower())
+                if cur is None or rank.get(ident.source, 9) < rank.get(cur.source, 9):
+                    merged[ident.name.lower()] = ident
+        return list(merged.values())
+
+    def _log_face_result(self, event_id: str, camera_id: str, result: FaceEventResult | None) -> None:
+        if result is None:
+            return
+        LOG.info(
+            "Faces event=%s cam=%s: frames=%d detections=%d quality=%d matched=%s unknown=%d (%d ms)",
+            event_id,
+            camera_id,
+            result.frames_scanned,
+            result.detections,
+            result.quality_faces,
+            [f"{m.name}:{m.similarity:.3f}/{m.margin:.3f}" for m in result.matches],
+            result.unknown_quality_faces,
+            result.elapsed_ms,
+        )
 
     @property
     def media_origin(self) -> str:
@@ -708,6 +976,16 @@ class WorkerService:
                 raise RuntimeError(f"Protect media GET {urlsplit(url).path} returned HTTP {resp.status}")
             return await resp.read()
 
+    def _frame_scale_filter(self) -> str:
+        if self.faces_active:
+            # Keep native resolution (no upscaling) up to frame_max_side so small faces survive;
+            # the VLM path still downsizes to vision.max_image_side before upload.
+            side = max(640, int(self.config.faces.frame_max_side))
+            return (
+                f"scale=w=min(iw\\,{side}):h=min(ih\\,{side}):force_original_aspect_ratio=decrease"
+            )
+        return "scale=1280:1280:force_original_aspect_ratio=decrease"
+
     async def _extract_frame(self, mp4_bytes: bytes, offset_s: float) -> bytes:
         with tempfile.TemporaryDirectory(prefix="keystone-vid-") as tmpdir:
             src = Path(tmpdir) / "clip.mp4"
@@ -731,11 +1009,12 @@ class WorkerService:
                     "-frames:v",
                     "1",
                     "-vf",
-                    "scale=1280:1280:force_original_aspect_ratio=decrease",
+                    self._frame_scale_filter(),
                     "-c:v",
                     "mjpeg",
                     "-pix_fmt",
                     "yuvj420p",
+                    *(["-q:v", "3"] if self.faces_active else []),
                     str(dst),
                 ]
                 proc = await asyncio.create_subprocess_exec(
@@ -949,6 +1228,31 @@ class WorkerService:
                     query_embeddings.append((None, full_vec))
                 clip_embed_ms = round((time.monotonic() - t_clip_start) * 1000)
 
+        # Local face recognition on full-resolution frames: Protect's best person thumbnails
+        # first (usually the clearest face), then the VLM motion frames.
+        person_target_ts = [ts for _tr, ts, _r, kind, _m, _c in targets if (kind or "").lower() == "person"]
+        face_result = await self._scan_faces(
+            body,
+            frame_cache,
+            clip_start=clip_start,
+            clip_end=clip_end,
+            priority_ts=[*person_target_ts, *chosen],
+        )
+        self._log_face_result(event_id, camera_id, face_result)
+        native_identities = extract_native_identities(body)
+        direct_identities = self._merge_identities(
+            native_identities, face_result.identities if face_result else []
+        )
+        person_trackers = count_person_trackers(body, clip_start, clip_end)
+        # Only single-person events may seed cross-camera identity propagation.
+        person_identities = [i for i in direct_identities if i.kind == "person"]
+        seed_identities: tuple[str, ...] = (
+            (person_identities[0].name,)
+            if len(person_identities) == 1 and person_trackers <= 1
+            else ()
+        )
+        identities: list[Identity] = list(direct_identities)
+
         # Run VLM for rich description + tags + attributes.
         # Build context hint and record sightings inside _vlm_sem so back-to-back queued
         # events across cameras immediately see each other's completed descriptions.
@@ -962,9 +1266,24 @@ class WorkerService:
                     end_ms=end_ms,
                     queries=query_embeddings,
                 )
+                if not any(i.kind == "person" for i in identities):
+                    propagated = self._find_identity_propagation(
+                        camera_id=camera_id,
+                        start_ms=start_ms,
+                        end_ms=end_ms,
+                        queries=query_embeddings,
+                        person_trackers=person_trackers,
+                        face_result=face_result,
+                    )
+                    if propagated is not None:
+                        identities = [*identities, propagated]
                 vlm_result = await self.vision.describe(
-                    vlm_frames, frame_offsets_s=vlm_offsets, hint=hint
+                    vlm_frames,
+                    frame_offsets_s=vlm_offsets,
+                    hint=hint,
+                    people=[i.prompt_label() for i in identities],
                 )
+                vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
                 self._record_sightings(
                     camera_id=camera_id,
                     start_ms=start_ms,
@@ -973,7 +1292,9 @@ class WorkerService:
                     queries=query_embeddings,
                     tags=vlm_result.tags,
                     attributes=vlm_result.attributes,
+                    identities=seed_identities,
                 )
+        self._remember_event_identities(event_id, identities)
         infer_txt_ms = round((time.monotonic() - t_vlm_start) * 1000)
 
         # Map VLM output onto Protect's 5,375-tag ramTags vocabulary
@@ -1085,8 +1406,9 @@ class WorkerService:
         await self._post_ram_callback(job.res_url, ram_payload, images=snapshot_images)
 
         tag_names = [t["tag"] for t in scene_ram_tags]
+        identity_dicts = [i.to_dict() for i in identities]
         LOG.info(
-            "Captioned event=%s cam=%s in %.1fs (%d frames): %r tags=%s (indexed=%d)",
+            "Captioned event=%s cam=%s in %.1fs (%d frames): %r tags=%s (indexed=%d)%s",
             event_id,
             camera_id,
             total_ms / 1000.0,
@@ -1094,6 +1416,7 @@ class WorkerService:
             vlm_result.description,
             tag_names[:8],
             len(thumbnail_tags) + len(snapshot_images),
+            f" people={[f'{i.name}({i.source})' for i in identities]}" if identities else "",
         )
         self.recent_events.appendleft(
             {
@@ -1103,6 +1426,8 @@ class WorkerService:
                 "description": vlm_result.description,
                 "tags": tag_names,
                 "attributes": vlm_result.attributes,
+                "identities": identity_dicts,
+                "faces": face_result.to_dict() if face_result else None,
                 "indexedObjects": len(thumbnail_tags) + len(snapshot_images),
                 "elapsedMs": total_ms,
             }
@@ -1113,6 +1438,7 @@ class WorkerService:
             description=vlm_result.description,
             tags=tag_names,
             attributes=vlm_result.attributes,
+            identities=identity_dicts,
         )
 
     async def _run_describe_image(self, job: _QueuedJob) -> None:
@@ -1130,6 +1456,15 @@ class WorkerService:
         ):
             [full_vec] = await self.embedder.embed_image_crops(img_bytes, [(0.0, 0.0, 1.0, 1.0)])
             query_embeddings.append((None, full_vec))
+        event_id = str(body["event"])
+        face_result = (
+            await self._scan_faces_images([img_bytes]) if event_may_contain_people(body) else None
+        )
+        self._log_face_result(event_id, camera_id, face_result)
+        identities = self._merge_identities(
+            extract_native_identities(body), face_result.identities if face_result else []
+        )
+        self._remember_event_identities(event_id, identities)
         vlm_result = VisionResult(description="", tags=[], attributes={})
         if self.vision.enabled:
             async with self._vlm_sem:
@@ -1139,7 +1474,10 @@ class WorkerService:
                     end_ms=end_ms,
                     queries=query_embeddings,
                 )
-                vlm_result = await self.vision.describe([img_bytes], hint=hint)
+                vlm_result = await self.vision.describe(
+                    [img_bytes], hint=hint, people=[i.prompt_label() for i in identities]
+                )
+                vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
                 self._record_sightings(
                     camera_id=camera_id,
                     start_ms=start_ms,
@@ -1274,6 +1612,15 @@ class WorkerService:
         ):
             [full_vec] = await self.embedder.embed_image_crops(images[0], [(0.0, 0.0, 1.0, 1.0)])
             query_embeddings.append((None, full_vec))
+        evt_id = str(body.get("eventId") or body.get("event") or "?")
+        # Reuse identities already established for this event by recognizeKeyFrames, plus a
+        # fresh face scan of the summary frame.
+        face_result = await self._scan_faces_images(images)
+        self._log_face_result(evt_id, cam_id or "?", face_result)
+        identities = self._merge_identities(
+            list(self._event_identities.get(evt_id, [])),
+            face_result.identities if face_result else [],
+        )
         async with self._vlm_sem:
             hint = self._build_context_hint(
                 camera_id=cam_id,
@@ -1281,16 +1628,22 @@ class WorkerService:
                 end_ms=ev_end_ms,
                 queries=query_embeddings,
             )
-            vlm_result = await self.vision.describe(images, summary_only=True, hint=hint)
+            vlm_result = await self.vision.describe(
+                images,
+                summary_only=True,
+                hint=hint,
+                people=[i.prompt_label() for i in identities],
+            )
+            vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
         await self._post_json_callback(job.res_url, {"description": vlm_result.description})
         elapsed_ms = round((time.monotonic() - started) * 1000)
-        evt_id = str(body.get("eventId") or body.get("event") or "?")
         LOG.info(
-            "On-demand AI Summary event=%s cam=%s in %.1fs: %r",
+            "On-demand AI Summary event=%s cam=%s in %.1fs: %r%s",
             evt_id,
             cam_id or "?",
             elapsed_ms / 1000.0,
             vlm_result.description,
+            f" people={[i.name for i in identities]}" if identities else "",
         )
 
     async def _run_reverify(self, job: _QueuedJob) -> None:

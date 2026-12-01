@@ -21,6 +21,9 @@ It adopts directly inside **UniFi Protect → Devices** just like real Ubiquiti 
 - **Native smart detections on third-party ONVIF cameras (built-in AI Port)**
   Already bringing Nest, Reolink, Amcrest, or other ONVIF/RTSP cameras into Protect? Pair up to **10 HD cameras** to Keystone's built-in virtual AI Port to unlock native person, vehicle, and animal detections, custom detection and exclude zones, and AI captions — without buying a separate AI Port for every camera or two.
 
+- **Captions that know who's home (optional local face recognition)**
+  Drop a few reference photos per person into a local gallery and captions read *"Alex walks up to the front door"* instead of *"A man in a black jacket…"*. Identities are matched on-device (SCRFD + 512-dim ArcFace), carried to other cameras that only see someone from behind, and included in webhook/MQTT payloads. Strangers stay strangers: conservative thresholds, and the vision model is never allowed to guess a name.
+
 - **Works with Protect's native filters and alarms**
   Every description automatically maps onto Protect's built-in tag vocabulary (`tesla`, `ups`, `dog`, `backpack`, `red`, …), so Protect's UI filters and Alarm Manager triggers work out of the box.
 
@@ -74,9 +77,46 @@ aiport:
 
 Restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi Devices**, pair your ONVIF cameras to it, and enable **Basic Object Recognition** + **AI Summary** under **Protect → Settings → Intelligence**.
 
+## Recognizing household members (local face recognition)
+
+Face recognition is **off by default**. Enable it in `config.yaml`:
+
+```yaml
+faces:
+  enabled: true
+  gallery_dir: /var/lib/keystone/faces   # <gallery_dir>/<Person Name>/*.jpg|png|webp
+  detector: scrfd_2.5g                   # scrfd_2.5g | scrfd_500m
+  recognizer: w600k_r50                  # w600k_r50 (accurate, ~170 MB) | w600k_mbf (13 MB)
+  threads: 2
+  min_similarity: 0.45                   # combined (top-3 mean + centroid)/2 cosine
+  min_margin: 0.10                       # required gap over the runner-up identity
+  min_face_px: 40                        # smaller faces are never matched
+  propagate: true                        # carry names to other cameras via CLIP person crops
+  propagation_min_similarity: 0.85
+```
+
+Put 5–10 clear, varied photos of each person in their own folder (one dominant face per photo; group shots are rejected automatically) and lock the directory down (`chmod 700`). The gallery re-syncs automatically when files change, with embeddings cached on disk. Useful commands:
+
+```bash
+keystone faces list -c config.yaml           # people, reference counts, look-alike diagnostics
+keystone faces sync -c config.yaml --force   # re-embed everything
+keystone faces test -c config.yaml frame.jpg clip.mp4   # per-face scores and decisions
+```
+
+How it works:
+
+- For each person event Keystone scans up to 6 full-resolution frames (Protect's best person thumbnails first, then the caption frames), on the full frame **and** on upscaled head-and-shoulders crops around each tracked person, so small faces on doorbells and wide cameras are not lost. Faces below `min_face_px`, blurry, low-confidence or near-profile are never matched.
+- A face is named only if its score clears `min_similarity` **and** beats the next person by `min_margin`; otherwise it is "unknown". Confirmed names are passed to the vision model as a *Known people* line; with no names the model is instructed to describe people generically, and any gallery name it produces anyway is redacted.
+- **Cross-camera propagation**: a name recognized on one camera is attached to a later single-person event on another camera (e.g. a back-facing kitchen camera) only when the CLIP person-crop similarity is ≥ `propagation_min_similarity`, it beats every differently-labelled sighting by `propagation_min_margin`, it is within `propagation_seconds`, and no clear unknown face is visible. Names are never copied through the free-text cross-camera context. Note that whole-body CLIP crops are a weak identity signal (in testing, the same person on two different cameras scored 0.62–0.69 while different people on the same camera scored up to 0.77), so the default `0.85` threshold is deliberately fail-safe and propagation fires rarely; a dedicated person re-ID embedding is the planned upgrade.
+- Webhook/MQTT payloads gain `identities` (`name`, `source`: `face` | `propagated` | `protect`, `similarity`, …) and `people`; the dashboard shows a *People* column.
+- Protect's own G6 face/LPR names are not included in `recognizeKeyFrames` payloads today (Protect 7.3 strips unknown metadata fields); Keystone forwards them automatically if a future release does.
+
+Model weights are fetched at runtime from the official InsightFace v0.7 release and verified by SHA-256. **InsightFace publishes these pretrained weights for non-commercial research use only** — review their license before enabling this feature for anything other than personal use. Keystone does not bundle or redistribute them.
+
 ## Hardware & sizing
 
 - **Keystone host (CPU-only)**: ~3.5–4.5 GiB RAM for CLIP ViT-L/14 + `yolox_m` across 7x 1080p ONVIF cameras (~6% steady-state CPU on an Intel Core Ultra 5 with motion gating at `1.0 fps`, `detector_threads: 2`).
+- **Face recognition (optional)**: `scrfd_2.5g` + `w600k_r50` add ~0.3–0.5 GiB RAM and ~0.1–0.3s CPU per scanned frame; budget ~8 GiB for the container with CLIP + YOLOX + faces.
 - **Vision model (Ollama or API)**: Can run on the same machine or on a separate GPU/iGPU box (`vision.base_url`). With `qwen3.5:9b` at 3 frames (`960px`), warm captions take ~24s on an iGPU/NPU host or ~2–5s on a discrete GPU. Set `vision.max_image_side: 640` for ~35–40% faster prompt evaluation.
 
 ---
@@ -122,6 +162,7 @@ Licensed under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](N
 
 - Interoperability observations for Protect's UCP4 AI Key wire protocol reference public Apache-2.0 documentation from [Olli0103/unifi-protect-local-ai](https://github.com/Olli0103/unifi-protect-local-ai).
 - Find Anything embeddings use MIT-licensed OpenAI CLIP ViT-L/14 ONNX weights via [Xenova/clip-vit-large-patch14](https://huggingface.co/Xenova/clip-vit-large-patch14) (downloaded at runtime).
+- Optional face recognition uses [InsightFace](https://github.com/deepinsight/insightface) SCRFD and ArcFace (WebFace600K) ONNX weights, downloaded at runtime and SHA-256 verified; the weights are licensed by InsightFace for non-commercial research purposes only.
 - Optional ONVIF object detection uses Apache-2.0 [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) ONNX weights (downloaded at runtime).
 
 ---

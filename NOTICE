@@ -20,6 +20,13 @@ Protocol compatibility & third-party model acknowledgments:
 - Optional on-device ONVIF object detection uses official Apache-2.0 YOLOX
   ONNX models from Megvii-BaseDetection/YOLOX
   (https://github.com/Megvii-BaseDetection/YOLOX), downloaded at runtime.
+- Optional local face recognition uses InsightFace SCRFD (det_2.5g / det_500m)
+  and ArcFace (w600k_r50 / w600k_mbf) ONNX weights from the official
+  deepinsight/insightface v0.7 release
+  (https://github.com/deepinsight/insightface), downloaded at runtime and
+  verified by SHA-256. These weights are NOT included in this repository and
+  are provided by InsightFace for non-commercial research purposes only;
+  users enabling `faces:` are responsible for complying with that license.
 - src/keystone/data/ram_tags.txt contains the 5,375-entry factual English
   tag vocabulary (common objects, colors, and vehicle makes) used to map VLM
   outputs onto UniFi Protect's Recognize Anything tag filter names.

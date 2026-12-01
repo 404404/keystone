@@ -18,6 +18,12 @@ from .config import VisionConfig
 
 LOG = logging.getLogger(__name__)
 
+NAME_RULES = (
+    "Never guess, infer, or invent a person's name. Only if a 'Known people' line is provided may you "
+    "refer to those listed people by name (e.g. 'Alex walks up to the front door'), and only for the "
+    "person in the frames that the line refers to; describe everyone else generically.\n"
+)
+
 DEFAULT_SYSTEM_PROMPT = (
     "You analyze security camera event frames and return ONLY valid JSON with no markdown.\n"
     "When multiple images are provided, they are chronological frames (earliest to latest) from the same short video clip.\n"
@@ -35,6 +41,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "and body type (sedan, SUV, pickup truck, van, motorcycle) when visually clear; "
     "do not guess a specific model name unless clearly distinguishable.\n"
     "For people: identify clothing color/type, accessories (backpack, hat, package), and action.\n"
+    f"{NAME_RULES}"
     "For animals: identify species and color.\n"
     "Return JSON matching this exact schema:\n"
     '{"description": "One concise sentence (<= 22 words) naming the main subject, clearly visible specifics, and motion/action.", '
@@ -69,6 +76,7 @@ _SUMMARY_SYSTEM_PROMPT = (
     "vehicle color/make/type, person clothing/accessories/action, or animal species/color.\n"
     "Do not guess whether a vehicle is parked or moving from a single still frame unless visually unmistakable.\n"
     "If camera layout or related sighting context is provided, use it only when visually consistent with the frame.\n"
+    f"{NAME_RULES}"
     'Return JSON matching this exact schema: {"description": "..."}'
 )
 
@@ -86,6 +94,17 @@ class VisionResult:
     description: str
     tags: list[str] = field(default_factory=list)
     attributes: dict[str, Any] = field(default_factory=dict)
+
+
+def build_people_line(people: list[str] | None) -> str:
+    """Render the verified-identity line injected into the user prompt ('' when none)."""
+    cleaned = [" ".join(str(p).split()) for p in (people or []) if str(p).strip()]
+    if not cleaned:
+        return ""
+    return (
+        "Known people: " + "; ".join(cleaned) + ". Use the name naturally as the subject "
+        "(e.g. 'NAME walks to the door') for that person; do not name anyone else."
+    )
 
 
 def prepare_image_jpeg(image_bytes: bytes, max_side: int = 960, quality: int = 85) -> bytes:
@@ -175,8 +194,13 @@ class VisionClient:
         frame_offsets_s: list[float] | None = None,
         hint: str = "",
         summary_only: bool = False,
+        people: list[str] | None = None,
     ) -> VisionResult:
-        """Send 1..N JPEG frames to the configured VLM and return structured VisionResult."""
+        """Send 1..N JPEG frames to the configured VLM and return structured VisionResult.
+
+        ``people`` lists verified identities (e.g. "Alex (identified by face recognition)");
+        when empty the model is told nothing about names and must describe people generically.
+        """
         if not self.enabled:
             raise RuntimeError("Vision provider is disabled")
         if not images:
@@ -215,6 +239,9 @@ class VisionClient:
             else:
                 user_prompt = "Analyze this security camera event and return the JSON object."
             schema = _JSON_SCHEMA
+        people_line = build_people_line(people)
+        if people_line:
+            user_prompt += f"\n{people_line}"
         if hint.strip():
             user_prompt += f"\nContext: {hint.strip()}"
 

@@ -63,6 +63,25 @@ embeddings:
   retroactive_processing: false
   max_objects_per_event: 8
 
+# Optional local face recognition (SCRFD + 512-dim ArcFace). Disabled by default.
+# Gallery layout: <gallery_dir>/<Person Name>/*.jpg|png|webp (5-10 clear photos each; chmod 700).
+# NOTE: InsightFace model weights are downloaded at runtime and licensed for non-commercial use.
+faces:
+  enabled: false
+  # gallery_dir: /state/faces       # Defaults to <state_dir>/faces
+  # model_dir: /state/models/face   # Defaults to <state_dir>/models/face
+  auto_download: true
+  detector: scrfd_2.5g              # scrfd_2.5g | scrfd_500m
+  recognizer: w600k_r50             # w600k_r50 (accurate) | w600k_mbf (lightweight)
+  threads: 2
+  min_det_score: 0.6
+  min_face_px: 40                   # Faces smaller than this (short side, px) are never matched
+  min_similarity: 0.45              # Conservative: strangers should score well below this
+  min_margin: 0.10                  # Required gap over the second-best person
+  propagate: true                   # Carry recognized names to other cameras (strict CLIP guard)
+  propagation_seconds: 90
+  propagation_min_similarity: 0.85
+
 notifier:
   webhook_url: ""                   # Optional HTTP webhook receiving rich JSON captions + tags
   mqtt_host: ""                     # Optional MQTT broker (requires `pip install keystone[mqtt]`)

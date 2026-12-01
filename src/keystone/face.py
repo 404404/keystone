@@ -1,0 +1,1253 @@
+"""Local face detection (SCRFD) + 512-dim ArcFace recognition with a known-faces gallery.
+
+This module is deliberately self-contained (onnxruntime + numpy + Pillow only) so the same
+detector/embedder can back:
+
+* Phase 1 — local identity captions, cross-camera propagation, webhooks (worker.py)
+* Phase 2 — AI Key ``supportFaceRecognition`` (512-dim embeddings for Protect face groups)
+* Phase 3 — AI Port ``face`` smart detections
+
+Model weights are NOT bundled. They are downloaded at runtime from the official InsightFace
+v0.7 GitHub release and verified against pinned SHA-256 digests. Note that InsightFace
+publishes its pretrained packs for non-commercial research use only; operators are
+responsible for complying with that license (see NOTICE).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import threading
+import time
+import urllib.request
+import zipfile
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image, ImageOps
+
+from .brand import USER_AGENT
+from .config import FacesConfig
+
+LOG = logging.getLogger(__name__)
+
+FACE_EMBED_DIM = 512
+ALIGNED_FACE_SIZE = 112
+IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+CACHE_VERSION = 1
+
+# Canonical ArcFace 5-point template for 112x112 crops (left eye, right eye, nose, mouth L/R).
+ARCFACE_TEMPLATE = np.array(
+    [
+        [38.2946, 51.6963],
+        [73.5318, 51.5014],
+        [56.0252, 71.7366],
+        [41.5493, 92.3655],
+        [70.7299, 92.2041],
+    ],
+    dtype=np.float64,
+)
+
+_INSIGHTFACE_RELEASE = "https://github.com/deepinsight/insightface/releases/download/v0.7"
+
+
+@dataclass(frozen=True)
+class FaceModelSpec:
+    """A single ONNX file inside an official InsightFace model-pack zip."""
+
+    pack: str
+    member: str
+    sha256: str
+
+    @property
+    def url(self) -> str:
+        return f"{_INSIGHTFACE_RELEASE}/{self.pack}.zip"
+
+    @property
+    def filename(self) -> str:
+        return Path(self.member).name
+
+
+DETECTOR_MODELS: dict[str, FaceModelSpec] = {
+    "scrfd_2.5g": FaceModelSpec(
+        "buffalo_m",
+        "buffalo_m/det_2.5g.onnx",
+        "041f73f47371333d1d17a6fee6c8ab4e6aecabefe398ff32cca4e2d5eaee0af9",
+    ),
+    "scrfd_500m": FaceModelSpec(
+        "buffalo_sc",
+        "det_500m.onnx",
+        "5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a",
+    ),
+}
+
+RECOGNIZER_MODELS: dict[str, FaceModelSpec] = {
+    "w600k_r50": FaceModelSpec(
+        "buffalo_m",
+        "buffalo_m/w600k_r50.onnx",
+        "4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43",
+    ),
+    "w600k_mbf": FaceModelSpec(
+        "buffalo_sc",
+        "w600k_mbf.onnx",
+        "9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f",
+    ),
+}
+
+
+# --------------------------------------------------------------------------------------
+# Data structures (shared with Phase 2/3)
+# --------------------------------------------------------------------------------------
+
+
+@dataclass
+class FaceDetection:
+    """One detected face in source-image pixel coordinates."""
+
+    bbox: tuple[float, float, float, float]  # x1, y1, x2, y2 (pixels)
+    score: float  # detector confidence 0..1
+    landmarks: np.ndarray  # (5, 2) pixels: left eye, right eye, nose, mouth L, mouth R
+    image_size: tuple[int, int]  # (width, height) of the source image
+    embedding: np.ndarray | None = None  # (512,) float32, L2-normalized
+    sharpness: float = 0.0  # Laplacian variance of the aligned 112x112 grayscale crop
+    yaw: float = 0.0  # signed frontalness proxy (0 = frontal, |1| ~ strong profile)
+    quality_ok: bool = False
+    reject_reason: str = ""
+
+    @property
+    def width(self) -> float:
+        return max(0.0, self.bbox[2] - self.bbox[0])
+
+    @property
+    def height(self) -> float:
+        return max(0.0, self.bbox[3] - self.bbox[1])
+
+    @property
+    def face_px(self) -> float:
+        """Short side of the face box in source pixels (resolution available to the embedder)."""
+        return min(self.width, self.height)
+
+    @property
+    def center(self) -> tuple[float, float]:
+        return ((self.bbox[0] + self.bbox[2]) / 2.0, (self.bbox[1] + self.bbox[3]) / 2.0)
+
+    def bbox_norm(self) -> tuple[float, float, float, float]:
+        w, h = self.image_size
+        return (
+            self.bbox[0] / max(1, w),
+            self.bbox[1] / max(1, h),
+            self.bbox[2] / max(1, w),
+            self.bbox[3] / max(1, h),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bbox": [round(v, 1) for v in self.bbox],
+            "score": round(self.score, 4),
+            "facePx": round(self.face_px, 1),
+            "sharpness": round(self.sharpness, 1),
+            "yaw": round(self.yaw, 3),
+            "qualityOk": self.quality_ok,
+            "rejectReason": self.reject_reason,
+        }
+
+
+@dataclass
+class FaceMatch:
+    """Gallery decision for one detection."""
+
+    name: str
+    similarity: float  # combined score (top-k mean + centroid) / 2
+    margin: float  # gap to the runner-up identity
+    detection: FaceDetection
+    best_template: float = 0.0
+    centroid: float = 0.0
+    runner_up: str = ""
+    frame_ts: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "similarity": round(self.similarity, 4),
+            "margin": round(self.margin, 4),
+            "bestTemplate": round(self.best_template, 4),
+            "centroid": round(self.centroid, 4),
+            "runnerUp": self.runner_up,
+            "frameTs": self.frame_ts,
+            "face": self.detection.to_dict(),
+        }
+
+
+@dataclass
+class PersonScore:
+    name: str
+    score: float
+    best_template: float
+    topk_mean: float
+    centroid: float
+
+
+@dataclass
+class Identity:
+    """An identity attached to an event (face, Protect-native, or propagated)."""
+
+    name: str
+    source: str  # "face" | "protect" | "propagated"
+    similarity: float = 0.0
+    margin: float = 0.0
+    faces: int = 0
+    from_camera: str = ""
+    seconds_ago: int | None = None
+    kind: str = "person"  # "person" | "vehicle" (Protect LPR names)
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"name": self.name, "source": self.source}
+        if self.kind != "person":
+            out["kind"] = self.kind
+        if self.source != "protect":
+            out["similarity"] = round(self.similarity, 4)
+        if self.source == "face":
+            out["margin"] = round(self.margin, 4)
+            out["faces"] = self.faces
+        if self.from_camera:
+            out["fromCamera"] = self.from_camera
+        if self.seconds_ago is not None:
+            out["secondsAgo"] = self.seconds_ago
+        return out
+
+    def prompt_label(self) -> str:
+        if self.source == "propagated" and self.from_camera:
+            when = (
+                f" {self.seconds_ago}s earlier"
+                if self.seconds_ago and self.seconds_ago > 2
+                else ""
+            )
+            return (
+                f"{self.name} (identified by face on {self.from_camera}{when}; "
+                "same person by appearance)"
+            )
+        if self.source == "protect":
+            if self.kind == "vehicle":
+                return f"{self.name} (vehicle identified by UniFi Protect license plate)"
+            return f"{self.name} (identified by UniFi Protect)"
+        return f"{self.name} (identified by face recognition)"
+
+
+@dataclass
+class FaceEventResult:
+    frames_scanned: int = 0
+    detections: int = 0
+    quality_faces: int = 0
+    matches: list[FaceMatch] = field(default_factory=list)
+    unknown_quality_faces: int = 0
+    elapsed_ms: int = 0
+
+    @property
+    def identities(self) -> list[Identity]:
+        return summarize_matches(self.matches)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "framesScanned": self.frames_scanned,
+            "detections": self.detections,
+            "qualityFaces": self.quality_faces,
+            "unknownQualityFaces": self.unknown_quality_faces,
+            "matches": [m.to_dict() for m in self.matches],
+            "elapsedMs": self.elapsed_ms,
+        }
+
+
+# --------------------------------------------------------------------------------------
+# Geometry / image helpers
+# --------------------------------------------------------------------------------------
+
+
+def estimate_similarity_transform(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+    """Least-squares 2-D similarity transform (Umeyama, no reflection) mapping src -> dst.
+
+    Returns a 2x3 matrix ``M`` such that ``dst ~= M @ [x, y, 1]``.
+    """
+    src = np.asarray(src, dtype=np.float64)
+    dst = np.asarray(dst, dtype=np.float64)
+    if src.shape != dst.shape or src.ndim != 2 or src.shape[1] != 2 or len(src) < 2:
+        raise ValueError("src and dst must both be (N>=2, 2) point arrays")
+    n = src.shape[0]
+    src_mean = src.mean(axis=0)
+    dst_mean = dst.mean(axis=0)
+    src_c = src - src_mean
+    dst_c = dst - dst_mean
+    cov = dst_c.T @ src_c / n
+    u, s, vt = np.linalg.svd(cov)
+    d = np.ones(2)
+    if np.linalg.det(cov) < 0:
+        d[-1] = -1.0
+    rot = u @ np.diag(d) @ vt
+    src_var = (src_c**2).sum() / n
+    if src_var <= 0:
+        raise ValueError("Degenerate source landmarks")
+    scale = float((s * d).sum() / src_var)
+    trans = dst_mean - scale * rot @ src_mean
+    m = np.zeros((2, 3), dtype=np.float64)
+    m[:, :2] = scale * rot
+    m[:, 2] = trans
+    return m
+
+
+def apply_affine(m: np.ndarray, pts: np.ndarray) -> np.ndarray:
+    pts = np.asarray(pts, dtype=np.float64)
+    return pts @ m[:, :2].T + m[:, 2]
+
+
+def invert_affine(m: np.ndarray) -> np.ndarray:
+    full = np.vstack([m, [0.0, 0.0, 1.0]])
+    return np.linalg.inv(full)[:2]
+
+
+def align_face(
+    image: Image.Image, landmarks: np.ndarray, size: int = ALIGNED_FACE_SIZE
+) -> Image.Image:
+    """Warp ``image`` so the 5 landmarks land on the ArcFace template (size x size RGB)."""
+    dst = ARCFACE_TEMPLATE * (size / ALIGNED_FACE_SIZE)
+    m = estimate_similarity_transform(np.asarray(landmarks, dtype=np.float64), dst)
+    inv = invert_affine(m)  # output pixel -> source pixel, as Pillow AFFINE expects
+    coeffs = (inv[0, 0], inv[0, 1], inv[0, 2], inv[1, 0], inv[1, 1], inv[1, 2])
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    return rgb.transform(
+        (size, size),
+        Image.Transform.AFFINE,
+        coeffs,
+        resample=Image.Resampling.BILINEAR,
+        fillcolor=(0, 0, 0),
+    )
+
+
+def laplacian_variance(gray: np.ndarray) -> float:
+    """Variance of the 4-neighbour Laplacian (higher = sharper)."""
+    g = np.asarray(gray, dtype=np.float32)
+    if g.ndim != 2 or g.shape[0] < 3 or g.shape[1] < 3:
+        return 0.0
+    lap = (
+        g[:-2, 1:-1] + g[2:, 1:-1] + g[1:-1, :-2] + g[1:-1, 2:] - 4.0 * g[1:-1, 1:-1]
+    )
+    return float(lap.var())
+
+
+def estimate_yaw(landmarks: np.ndarray) -> float:
+    """Signed head-yaw proxy from 5-point landmarks (0 frontal, ~±1 near-profile)."""
+    lm = np.asarray(landmarks, dtype=np.float64)
+    le, re_, nose = lm[0], lm[1], lm[2]
+    axis = re_ - le
+    iod = float(np.hypot(*axis))
+    if iod < 1e-6:
+        return 2.0
+    ux = axis / iod
+    mid = (le + re_) / 2.0
+    offset = float(np.dot(nose - mid, ux))
+    return max(-2.0, min(2.0, offset / (iod / 2.0)))
+
+
+def iou_xyxy(a: Sequence[float], b: Sequence[float]) -> float:
+    x1 = max(a[0], b[0])
+    y1 = max(a[1], b[1])
+    x2 = min(a[2], b[2])
+    y2 = min(a[3], b[3])
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    if inter <= 0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    denom = area_a + area_b - inter
+    return inter / denom if denom > 0 else 0.0
+
+
+def _nms(boxes: np.ndarray, scores: np.ndarray, thresh: float) -> list[int]:
+    if len(boxes) == 0:
+        return []
+    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+    areas = np.maximum(0.0, x2 - x1 + 1) * np.maximum(0.0, y2 - y1 + 1)
+    order = scores.argsort()[::-1]
+    keep: list[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        xx1 = np.maximum(x1[i], x1[order[1:]])
+        yy1 = np.maximum(y1[i], y1[order[1:]])
+        xx2 = np.minimum(x2[i], x2[order[1:]])
+        yy2 = np.minimum(y2[i], y2[order[1:]])
+        inter = np.maximum(0.0, xx2 - xx1 + 1) * np.maximum(0.0, yy2 - yy1 + 1)
+        ovr = inter / (areas[i] + areas[order[1:]] - inter)
+        order = order[1:][ovr <= thresh]
+    return keep
+
+
+def load_image(data: bytes | str | Path | Image.Image) -> Image.Image:
+    """Decode bytes/path/PIL into an EXIF-upright RGB image."""
+    if isinstance(data, Image.Image):
+        img = data
+    elif isinstance(data, (bytes, bytearray)):
+        img = Image.open(BytesIO(data))
+    else:
+        img = Image.open(Path(data))
+    img.load()
+    try:
+        img = ImageOps.exif_transpose(img)
+    except Exception:  # pragma: no cover - malformed EXIF
+        pass
+    return img if img.mode == "RGB" else img.convert("RGB")
+
+
+# --------------------------------------------------------------------------------------
+# Model download
+# --------------------------------------------------------------------------------------
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_face_model(spec: FaceModelSpec, model_dir: Path, *, auto_download: bool) -> Path:
+    """Return a verified local path for ``spec``, downloading the pack zip if allowed."""
+    target = model_dir / spec.filename
+    if target.is_file():
+        digest = _sha256_file(target)
+        if digest == spec.sha256:
+            return target
+        LOG.warning("Face model %s has unexpected SHA-256 %s; re-fetching", target, digest)
+        target.unlink()
+    if not auto_download:
+        raise FileNotFoundError(f"Missing face model {target} (faces.auto_download is false)")
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = model_dir / f".{spec.pack}.zip.part"
+    LOG.info("Downloading face model pack %s -> %s", spec.url, model_dir)
+    req = urllib.request.Request(spec.url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=900) as resp, zip_path.open("wb") as out:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+        with zipfile.ZipFile(zip_path) as zf:
+            wanted = [
+                s
+                for s in (*DETECTOR_MODELS.values(), *RECOGNIZER_MODELS.values())
+                if s.pack == spec.pack
+            ]
+            names = set(zf.namelist())
+            for other in wanted:
+                if other.member not in names:
+                    continue
+                dest = model_dir / other.filename
+                if dest.is_file() and _sha256_file(dest) == other.sha256:
+                    continue
+                tmp = dest.with_suffix(dest.suffix + ".part")
+                with zf.open(other.member) as src, tmp.open("wb") as out:
+                    while True:
+                        chunk = src.read(1 << 20)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                digest = _sha256_file(tmp)
+                if digest != other.sha256:
+                    tmp.unlink(missing_ok=True)
+                    raise RuntimeError(
+                        f"SHA-256 mismatch for {other.member}: got {digest}, expected {other.sha256}"
+                    )
+                tmp.replace(dest)
+    finally:
+        zip_path.unlink(missing_ok=True)
+    if not target.is_file():
+        raise FileNotFoundError(f"{spec.member} not found in {spec.pack}.zip")
+    return target
+
+
+def _ort_session(path: Path, threads: int) -> Any:
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = max(1, int(threads))
+    opts.inter_op_num_threads = 1
+    opts.log_severity_level = 3
+    return ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
+
+
+# --------------------------------------------------------------------------------------
+# SCRFD detector
+# --------------------------------------------------------------------------------------
+
+
+class ScrfdDetector:
+    """SCRFD (InsightFace) face detector with 5-point landmarks, pure numpy post-processing."""
+
+    _STRIDES = (8, 16, 32)
+    _NUM_ANCHORS = 2
+
+    def __init__(self, session: Any, *, input_size: int = 640, nms_threshold: float = 0.4) -> None:
+        self.session = session
+        self.input_size = int(input_size)
+        if self.input_size % 32:
+            raise ValueError("faces.det_size must be a multiple of 32")
+        self.nms_threshold = nms_threshold
+        self.input_name = session.get_inputs()[0].name
+        self.output_names = [o.name for o in session.get_outputs()]
+        if len(self.output_names) != 9:
+            raise ValueError(
+                f"Expected a 9-output SCRFD model with keypoints, got {len(self.output_names)} outputs"
+            )
+        self._centers: dict[tuple[int, int, int], np.ndarray] = {}
+
+    def _anchor_centers(self, h: int, w: int, stride: int) -> np.ndarray:
+        key = (h, w, stride)
+        cached = self._centers.get(key)
+        if cached is None:
+            ys, xs = np.mgrid[:h, :w]
+            centers = np.stack([xs, ys], axis=-1).astype(np.float32).reshape(-1, 2) * stride
+            cached = np.repeat(centers, self._NUM_ANCHORS, axis=0)
+            self._centers[key] = cached
+        return cached
+
+    def detect(
+        self, image: Image.Image, *, score_threshold: float = 0.5, max_upscale: float = 4.0
+    ) -> list[tuple[np.ndarray, float, np.ndarray]]:
+        """Detect faces; returns (bbox_xyxy, score, landmarks(5,2)) in ``image`` pixels."""
+        w, h = image.size
+        if w < 8 or h < 8:
+            return []
+        size = self.input_size
+        scale = min(size / w, size / h, max_upscale)
+        nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+        resized = image.resize((nw, nh), Image.Resampling.BILINEAR)
+        canvas = np.zeros((size, size, 3), dtype=np.float32)
+        canvas[:nh, :nw] = np.asarray(resized, dtype=np.float32)
+        blob = ((canvas - 127.5) / 128.0).transpose(2, 0, 1)[None]
+        outs = self.session.run(self.output_names, {self.input_name: blob})
+
+        all_scores: list[np.ndarray] = []
+        all_boxes: list[np.ndarray] = []
+        all_kps: list[np.ndarray] = []
+        for idx, stride in enumerate(self._STRIDES):
+            scores = np.asarray(outs[idx]).reshape(-1)
+            bbox_d = np.asarray(outs[idx + 3]).reshape(-1, 4) * stride
+            kps_d = np.asarray(outs[idx + 6]).reshape(-1, 10) * stride
+            centers = self._anchor_centers(size // stride, size // stride, stride)
+            keep = np.where(scores >= score_threshold)[0]
+            if keep.size == 0:
+                continue
+            c = centers[keep]
+            d = bbox_d[keep]
+            boxes = np.stack(
+                [c[:, 0] - d[:, 0], c[:, 1] - d[:, 1], c[:, 0] + d[:, 2], c[:, 1] + d[:, 3]],
+                axis=-1,
+            )
+            k = kps_d[keep].reshape(-1, 5, 2) + c[:, None, :]
+            all_scores.append(scores[keep])
+            all_boxes.append(boxes)
+            all_kps.append(k)
+        if not all_scores:
+            return []
+        scores = np.concatenate(all_scores)
+        boxes = np.concatenate(all_boxes) / scale
+        kps = np.concatenate(all_kps) / scale
+        keep_idx = _nms(boxes, scores, self.nms_threshold)
+        results: list[tuple[np.ndarray, float, np.ndarray]] = []
+        for i in keep_idx:
+            box = boxes[i].copy()
+            box[[0, 2]] = np.clip(box[[0, 2]], 0, w)
+            box[[1, 3]] = np.clip(box[[1, 3]], 0, h)
+            if box[2] - box[0] < 2 or box[3] - box[1] < 2:
+                continue
+            results.append((box, float(scores[i]), kps[i].astype(np.float64)))
+        return results
+
+
+# --------------------------------------------------------------------------------------
+# ArcFace embedder
+# --------------------------------------------------------------------------------------
+
+
+class ArcFaceEmbedder:
+    """512-dim ArcFace (InsightFace w600k_*) embedder for aligned 112x112 RGB faces."""
+
+    def __init__(self, session: Any) -> None:
+        self.session = session
+        inp = session.get_inputs()[0]
+        self.input_name = inp.name
+        self.output_name = session.get_outputs()[0].name
+        if list(inp.shape[1:]) != [3, ALIGNED_FACE_SIZE, ALIGNED_FACE_SIZE]:
+            raise ValueError(f"Unexpected ArcFace input shape {inp.shape}")
+
+    def embed(self, faces: Sequence[Image.Image]) -> np.ndarray:
+        if not faces:
+            return np.zeros((0, FACE_EMBED_DIM), dtype=np.float32)
+        rows: list[np.ndarray] = []
+        for face in faces:  # batch=1 keeps peak RAM flat; models export a fixed batch of 1
+            arr = np.asarray(face.convert("RGB"), dtype=np.float32)
+            blob = ((arr - 127.5) / 127.5).transpose(2, 0, 1)[None]
+            out = np.asarray(self.session.run([self.output_name], {self.input_name: blob})[0])
+            rows.append(out.reshape(-1)[:FACE_EMBED_DIM])
+        emb = np.stack(rows).astype(np.float32)
+        if emb.shape[1] != FACE_EMBED_DIM:
+            raise ValueError(f"Expected {FACE_EMBED_DIM}-dim face embeddings, got {emb.shape}")
+        norms = np.linalg.norm(emb, axis=1, keepdims=True)
+        if not np.all(np.isfinite(norms)) or np.any(norms <= 0):
+            raise ValueError("Face embedding has zero or non-finite norm")
+        return emb / norms
+
+
+# --------------------------------------------------------------------------------------
+# Analyzer (detect -> align -> quality -> embed)
+# --------------------------------------------------------------------------------------
+
+
+class FaceAnalyzer:
+    """Reusable face pipeline: ``detect_and_embed()`` is the Phase 2/3 entry point."""
+
+    def __init__(self, config: FacesConfig) -> None:
+        if config.detector not in DETECTOR_MODELS:
+            raise ValueError(f"Unsupported faces.detector {config.detector!r}; use {sorted(DETECTOR_MODELS)}")
+        if config.recognizer not in RECOGNIZER_MODELS:
+            raise ValueError(
+                f"Unsupported faces.recognizer {config.recognizer!r}; use {sorted(RECOGNIZER_MODELS)}"
+            )
+        self.config = config
+        self.model_dir = Path(config.model_dir)
+        self.detector: ScrfdDetector | None = None
+        self.embedder: ArcFaceEmbedder | None = None
+        self._load_lock = threading.Lock()
+
+    @property
+    def model_id(self) -> str:
+        det = DETECTOR_MODELS[self.config.detector]
+        rec = RECOGNIZER_MODELS[self.config.recognizer]
+        return f"{self.config.detector}:{det.sha256[:12]}+{self.config.recognizer}:{rec.sha256[:12]}"
+
+    @property
+    def ready(self) -> bool:
+        return self.detector is not None and self.embedder is not None
+
+    def prepare_sync(self) -> None:
+        with self._load_lock:
+            if self.ready:
+                return
+            det_path = ensure_face_model(
+                DETECTOR_MODELS[self.config.detector], self.model_dir, auto_download=self.config.auto_download
+            )
+            rec_path = ensure_face_model(
+                RECOGNIZER_MODELS[self.config.recognizer], self.model_dir, auto_download=self.config.auto_download
+            )
+            threads = max(1, int(self.config.threads))
+            self.detector = ScrfdDetector(_ort_session(det_path, threads), input_size=self.config.det_size)
+            self.embedder = ArcFaceEmbedder(_ort_session(rec_path, threads))
+            LOG.info(
+                "Loaded face models %s + %s from %s (threads=%d)",
+                self.config.detector,
+                self.config.recognizer,
+                self.model_dir,
+                threads,
+            )
+
+    async def prepare(self) -> None:
+        await asyncio.to_thread(self.prepare_sync)
+
+    def assess_quality(self, det: FaceDetection) -> None:
+        cfg = self.config
+        reasons: list[str] = []
+        if det.score < cfg.min_det_score:
+            reasons.append("low_score")
+        if det.face_px < cfg.min_face_px:
+            reasons.append("small")
+        if abs(det.yaw) > cfg.max_yaw:
+            reasons.append("profile")
+        if det.sharpness < cfg.min_sharpness:
+            reasons.append("blurry")
+        det.quality_ok = not reasons
+        det.reject_reason = ",".join(reasons)
+
+    def detect(
+        self,
+        image: Image.Image,
+        *,
+        regions: Iterable[tuple[float, float, float, float]] | None = None,
+        full_frame: bool = True,
+    ) -> list[FaceDetection]:
+        """Detect faces on the full frame and/or on normalized sub-regions (e.g. person boxes).
+
+        Region passes letterbox a crop into the detector input, which recovers small faces
+        that a single full-frame 640px pass would miss. Results are de-duplicated by IoU and
+        always expressed in source-image pixels.
+        """
+        if self.detector is None:
+            raise RuntimeError("FaceAnalyzer.prepare() has not been called")
+        w, h = image.size
+        thr = min(0.5, self.config.min_det_score)
+        raw: list[tuple[np.ndarray, float, np.ndarray]] = []
+        if full_frame:
+            raw.extend(self.detector.detect(image, score_threshold=thr))
+        for region in regions or ():
+            x1 = max(0, int(math.floor(region[0] * w)))
+            y1 = max(0, int(math.floor(region[1] * h)))
+            x2 = min(w, int(math.ceil(region[2] * w)))
+            y2 = min(h, int(math.ceil(region[3] * h)))
+            if x2 - x1 < 16 or y2 - y1 < 16:
+                continue
+            if (x2 - x1) * (y2 - y1) >= 0.8 * w * h and full_frame:
+                continue  # effectively the full frame; already scanned
+            crop = image.crop((x1, y1, x2, y2))
+            for box, score, kps in self.detector.detect(crop, score_threshold=thr):
+                raw.append(
+                    (box + np.array([x1, y1, x1, y1]), score, kps + np.array([x1, y1], dtype=np.float64))
+                )
+
+        raw.sort(key=lambda r: -r[1])
+        kept: list[tuple[np.ndarray, float, np.ndarray]] = []
+        for cand in raw:
+            if all(iou_xyxy(cand[0], k[0]) < 0.4 for k in kept):
+                kept.append(cand)
+
+        detections: list[FaceDetection] = []
+        for box, score, kps in kept[: max(1, self.config.max_faces_per_frame)]:
+            det = FaceDetection(
+                bbox=(float(box[0]), float(box[1]), float(box[2]), float(box[3])),
+                score=score,
+                landmarks=kps,
+                image_size=(w, h),
+                yaw=estimate_yaw(kps),
+            )
+            detections.append(det)
+        return detections
+
+    def embed_detections(
+        self, image: Image.Image, detections: Sequence[FaceDetection], *, quality_only: bool = True
+    ) -> None:
+        if self.embedder is None:
+            raise RuntimeError("FaceAnalyzer.prepare() has not been called")
+        pending: list[tuple[FaceDetection, Image.Image]] = []
+        for det in detections:
+            aligned = align_face(image, det.landmarks)
+            det.sharpness = laplacian_variance(np.asarray(aligned.convert("L"), dtype=np.float32))
+            self.assess_quality(det)
+            if det.quality_ok or not quality_only:
+                pending.append((det, aligned))
+        if not pending:
+            return
+        vectors = self.embedder.embed([a for _, a in pending])
+        for (det, _), vec in zip(pending, vectors, strict=True):
+            det.embedding = vec
+
+    def detect_and_embed(
+        self,
+        image: bytes | Image.Image,
+        *,
+        regions: Iterable[tuple[float, float, float, float]] | None = None,
+        full_frame: bool = True,
+        quality_only: bool = True,
+    ) -> list[FaceDetection]:
+        """Detect, align, quality-gate and embed faces (synchronous; call via a thread)."""
+        img = load_image(image)
+        dets = self.detect(img, regions=regions, full_frame=full_frame)
+        self.embed_detections(img, dets, quality_only=quality_only)
+        return dets
+
+
+# --------------------------------------------------------------------------------------
+# Gallery
+# --------------------------------------------------------------------------------------
+
+
+@dataclass
+class GalleryEntry:
+    path: str  # relative to gallery_dir
+    person: str
+    mtime_ns: int
+    size: int
+    embedding: np.ndarray | None
+    status: str  # "ok" | reason for rejection
+    face_px: float = 0.0
+    score: float = 0.0
+
+
+@dataclass
+class GalleryPerson:
+    name: str
+    templates: np.ndarray  # (n, 512)
+    centroid: np.ndarray  # (512,)
+    sources: list[str]
+
+
+def _valid_person_dir(p: Path) -> bool:
+    return p.is_dir() and not p.name.startswith(".") and bool(p.name.strip())
+
+
+def _scan_gallery_files(gallery_dir: Path) -> list[tuple[str, str, int, int]]:
+    """Return sorted (relpath, person, mtime_ns, size) for every reference image."""
+    found: list[tuple[str, str, int, int]] = []
+    if not gallery_dir.is_dir():
+        return found
+    for person_dir in sorted(gallery_dir.iterdir()):
+        if not _valid_person_dir(person_dir):
+            continue
+        for f in sorted(person_dir.iterdir()):
+            if f.name.startswith(".") or not f.is_file() or f.suffix.lower() not in IMAGE_SUFFIXES:
+                continue
+            st = f.stat()
+            found.append((f"{person_dir.name}/{f.name}", person_dir.name, st.st_mtime_ns, st.st_size))
+    return found
+
+
+def _encode_vec(vec: np.ndarray) -> str:
+    return base64.b64encode(np.asarray(vec, dtype=np.float32).tobytes()).decode("ascii")
+
+
+def _decode_vec(raw: str) -> np.ndarray:
+    arr = np.frombuffer(base64.b64decode(raw), dtype=np.float32)
+    if arr.shape != (FACE_EMBED_DIM,):
+        raise ValueError("bad cached vector")
+    return arr.copy()
+
+
+def select_reference_face(
+    detections: Sequence[FaceDetection], *, dominance: float = 0.6
+) -> tuple[FaceDetection | None, str]:
+    """Pick the single dominant face in a reference photo, or explain why none qualifies."""
+    if not detections:
+        return None, "no_face"
+    ranked = sorted(detections, key=lambda d: d.width * d.height, reverse=True)
+    best = ranked[0]
+    if len(ranked) > 1:
+        second = ranked[1]
+        if second.width * second.height >= dominance * best.width * best.height:
+            return None, "multiple_faces"
+    return best, "ok"
+
+
+class FaceGallery:
+    """Known-faces gallery: ``<gallery_dir>/<Person Name>/*.{jpg,jpeg,png,webp}``.
+
+    Embeddings are cached on disk keyed by (relpath, mtime_ns, size, model id) and the
+    gallery re-syncs automatically (throttled) whenever files are added/changed/removed.
+    """
+
+    def __init__(self, config: FacesConfig, analyzer: FaceAnalyzer) -> None:
+        self.config = config
+        self.analyzer = analyzer
+        self.gallery_dir = Path(config.gallery_dir)
+        self.cache_path = self.gallery_dir / ".cache" / "embeddings.json"
+        self.entries: dict[str, GalleryEntry] = {}
+        self.people: dict[str, GalleryPerson] = {}
+        self._signature = ""
+        self._last_check = 0.0
+        self._lock = threading.RLock()
+        self.last_sync_ms = 0
+        self.last_error: str | None = None
+        self._names_pattern: re.Pattern[str] | None = None
+
+    # -- persistence ---------------------------------------------------------------
+
+    def _load_cache(self) -> dict[str, dict[str, Any]]:
+        try:
+            raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return {}
+        if raw.get("version") != CACHE_VERSION or raw.get("model") != self.analyzer.model_id:
+            return {}
+        entries = raw.get("entries")
+        return entries if isinstance(entries, dict) else {}
+
+    def _save_cache(self) -> None:
+        payload = {
+            "version": CACHE_VERSION,
+            "model": self.analyzer.model_id,
+            "entries": {
+                rel: {
+                    "person": e.person,
+                    "mtime_ns": e.mtime_ns,
+                    "size": e.size,
+                    "status": e.status,
+                    "face_px": round(e.face_px, 1),
+                    "score": round(e.score, 4),
+                    "embedding": _encode_vec(e.embedding) if e.embedding is not None else None,
+                }
+                for rel, e in self.entries.items()
+            },
+        }
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(self.cache_path.parent, 0o700)
+            tmp = self.cache_path.with_suffix(".json.part")
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.chmod(tmp, 0o600)
+            tmp.replace(self.cache_path)
+        except OSError as exc:
+            LOG.warning("Could not write face gallery cache %s: %s", self.cache_path, exc)
+
+    # -- syncing ---------------------------------------------------------------------
+
+    @staticmethod
+    def _signature_of(files: list[tuple[str, str, int, int]]) -> str:
+        h = hashlib.sha1()
+        for rel, _person, mtime, size in files:
+            h.update(f"{rel}\0{mtime}\0{size}\n".encode())
+        return h.hexdigest()
+
+    def _embed_reference(self, path: Path) -> tuple[np.ndarray | None, str, float, float]:
+        try:
+            img = load_image(path)
+        except Exception as exc:
+            return None, f"unreadable:{type(exc).__name__}", 0.0, 0.0
+        dets = self.analyzer.detect(img, full_frame=True)
+        best, reason = select_reference_face(dets)
+        if best is None:
+            return None, reason, 0.0, 0.0
+        self.analyzer.embed_detections(img, [best], quality_only=False)
+        if best.face_px < self.config.min_reference_face_px:
+            return None, "small", best.face_px, best.score
+        if best.score < self.config.min_det_score:
+            return None, "low_score", best.face_px, best.score
+        if best.sharpness < self.config.min_sharpness:
+            return None, "blurry", best.face_px, best.score
+        if best.embedding is None:
+            return None, "no_embedding", best.face_px, best.score
+        return best.embedding, "ok", best.face_px, best.score
+
+    def sync(self, *, force: bool = False) -> bool:
+        """Re-scan the gallery; returns True when templates changed."""
+        with self._lock:
+            files = _scan_gallery_files(self.gallery_dir)
+            signature = self._signature_of(files)
+            self._last_check = time.monotonic()
+            if not force and signature == self._signature and self._signature:
+                return False
+            if not self.analyzer.ready:
+                self.analyzer.prepare_sync()
+            cached = {} if force else self._load_cache()
+            new_entries: dict[str, GalleryEntry] = {}
+            embedded = 0
+            for rel, person, mtime, size in files:
+                prev = cached.get(rel)
+                if (
+                    prev
+                    and prev.get("mtime_ns") == mtime
+                    and prev.get("size") == size
+                    and prev.get("person") == person
+                ):
+                    try:
+                        vec = _decode_vec(prev["embedding"]) if prev.get("embedding") else None
+                        new_entries[rel] = GalleryEntry(
+                            rel, person, mtime, size, vec, str(prev.get("status") or "ok"),
+                            float(prev.get("face_px") or 0.0), float(prev.get("score") or 0.0),
+                        )
+                        continue
+                    except (ValueError, KeyError, TypeError):
+                        pass
+                vec, status, face_px, score = self._embed_reference(self.gallery_dir / rel)
+                embedded += 1
+                if status != "ok":
+                    LOG.warning("Face gallery: skipping %s (%s)", rel, status)
+                new_entries[rel] = GalleryEntry(rel, person, mtime, size, vec, status, face_px, score)
+            self.entries = new_entries
+            self._rebuild_people()
+            self._signature = signature
+            self.last_sync_ms = int(time.time() * 1000)
+            self.last_error = None
+            self._save_cache()
+            LOG.info(
+                "Face gallery synced: %d people, %d templates (%d newly embedded, %d rejected)",
+                len(self.people),
+                sum(len(p.templates) for p in self.people.values()),
+                embedded,
+                sum(1 for e in self.entries.values() if e.status != "ok"),
+            )
+            return True
+
+    def maybe_refresh(self) -> None:
+        """Cheap throttled stat-scan; re-embeds only when files changed."""
+        interval = max(1.0, float(self.config.refresh_interval_seconds))
+        if (time.monotonic() - self._last_check) < interval:
+            return
+        try:
+            self.sync()
+        except Exception as exc:  # keep serving the previous gallery
+            self.last_error = str(exc)
+            LOG.warning("Face gallery refresh failed: %s", exc)
+
+    def _rebuild_people(self) -> None:
+        grouped: dict[str, list[tuple[str, np.ndarray]]] = {}
+        for rel, e in self.entries.items():
+            if e.status == "ok" and e.embedding is not None:
+                grouped.setdefault(e.person, []).append((rel, e.embedding))
+        people: dict[str, GalleryPerson] = {}
+        for name, items in grouped.items():
+            templates = np.stack([v for _, v in items]).astype(np.float32)
+            centroid = templates.mean(axis=0)
+            norm = float(np.linalg.norm(centroid))
+            centroid = centroid / norm if norm > 0 else centroid
+            people[name] = GalleryPerson(name, templates, centroid, [r for r, _ in items])
+        self.people = people
+        names = sorted(people, key=len, reverse=True)
+        self._names_pattern = (
+            re.compile(r"\b(?:" + "|".join(re.escape(n) for n in names) + r")(?:'s)?\b", re.IGNORECASE)
+            if names
+            else None
+        )
+
+    # -- matching --------------------------------------------------------------------
+
+    @property
+    def names(self) -> list[str]:
+        return sorted(self.people)
+
+    def score(self, embedding: np.ndarray) -> list[PersonScore]:
+        """Per-person scores sorted best-first.
+
+        score = (mean of the top-k template similarities + centroid similarity) / 2 with
+        k = min(top_k, templates). Averaging rewards consistent agreement with several
+        references rather than one lucky template, which keeps strangers from matching.
+        """
+        e = np.asarray(embedding, dtype=np.float32).reshape(-1)
+        out: list[PersonScore] = []
+        with self._lock:
+            people = list(self.people.values())
+        k_cfg = max(1, int(self.config.top_k))
+        for p in people:
+            sims = p.templates @ e
+            k = min(k_cfg, len(sims))
+            topk = float(np.sort(sims)[-k:].mean())
+            cen = float(p.centroid @ e)
+            out.append(PersonScore(p.name, (topk + cen) / 2.0, float(sims.max()), topk, cen))
+        out.sort(key=lambda s: s.score, reverse=True)
+        return out
+
+    def match(self, det: FaceDetection, *, frame_ts: int | None = None) -> FaceMatch | None:
+        """Return a confirmed FaceMatch, or None for unknown/ambiguous faces."""
+        if det.embedding is None or not det.quality_ok:
+            return None
+        scores = self.score(det.embedding)
+        return decide_match(
+            scores,
+            det,
+            min_similarity=self.config.min_similarity,
+            min_margin=self.config.min_margin,
+            frame_ts=frame_ts,
+        )
+
+    def redact_names(self, text: str, replacement: str = "a person") -> str:
+        """Replace any gallery name in ``text`` (used to keep names out of shared context)."""
+        pat = self._names_pattern
+        if not text or pat is None:
+            return text
+        return pat.sub(replacement, text)
+
+    def mentioned_names(self, text: str) -> set[str]:
+        pat = self._names_pattern
+        if not text or pat is None:
+            return set()
+        lowered = {n.lower(): n for n in self.people}
+        found: set[str] = set()
+        for m in pat.finditer(text):
+            token = m.group(0)
+            if token.lower().endswith("'s"):
+                token = token[:-2]
+            canon = lowered.get(token.lower())
+            if canon:
+                found.add(canon)
+        return found
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            per_person = {
+                name: len(p.templates) for name, p in sorted(self.people.items())
+            }
+            rejected = {
+                rel: e.status for rel, e in sorted(self.entries.items()) if e.status != "ok"
+            }
+        return {
+            "people": len(per_person),
+            "templates": sum(per_person.values()),
+            "perPerson": per_person,
+            "rejected": rejected,
+            "lastSyncMs": self.last_sync_ms,
+            "lastError": self.last_error,
+        }
+
+
+def decide_match(
+    scores: Sequence[PersonScore],
+    det: FaceDetection,
+    *,
+    min_similarity: float,
+    min_margin: float,
+    frame_ts: int | None = None,
+) -> FaceMatch | None:
+    """Accept the top identity only if it clears both the absolute and the margin threshold."""
+    if not scores:
+        return None
+    best = scores[0]
+    runner = scores[1] if len(scores) > 1 else None
+    margin = best.score - (runner.score if runner else 0.0)
+    if best.score < min_similarity or margin < min_margin:
+        return None
+    return FaceMatch(
+        name=best.name,
+        similarity=best.score,
+        margin=margin,
+        detection=det,
+        best_template=best.best_template,
+        centroid=best.centroid,
+        runner_up=runner.name if runner else "",
+        frame_ts=frame_ts,
+    )
+
+
+def summarize_matches(matches: Sequence[FaceMatch]) -> list[Identity]:
+    """Collapse per-frame matches into one Identity per name (best similarity wins)."""
+    by_name: dict[str, Identity] = {}
+    for m in matches:
+        cur = by_name.get(m.name)
+        if cur is None:
+            by_name[m.name] = Identity(m.name, "face", m.similarity, m.margin, 1)
+        else:
+            cur.faces += 1
+            if m.similarity > cur.similarity:
+                cur.similarity = m.similarity
+                cur.margin = m.margin
+    return sorted(by_name.values(), key=lambda i: -i.similarity)
+
+
+# --------------------------------------------------------------------------------------
+# Protect-native identity extraction (forward compatible)
+# --------------------------------------------------------------------------------------
+
+_NATIVE_NAME_KEYS = ("matchedName", "faceName", "groupName", "licensePlateName", "plateName")
+_NATIVE_META_KEYS = ("faceMeta", "personMeta", "vehicleMeta", "roiMeta", "thumbnailMeta")
+
+
+def extract_native_identities(payload: dict[str, Any]) -> list[Identity]:
+    """Carry through any identity names Protect attaches to recognizeKeyFrames metadata.
+
+    Protect 7.3.x validates frame-selection metadata with strict schemas
+    (``{name, coord, trackerId, confidence, objectType, attributes.objectType}``), and
+    ``name`` there is the object class, so today no person/plate names are forwarded and this
+    returns ``[]``. It is kept so native G6 face / LPR names flow through automatically if a
+    future Protect release (or Phase 2 face groups) includes them.
+    """
+    seen: dict[str, Identity] = {}
+    for key in _NATIVE_META_KEYS:
+        meta = payload.get(key)
+        if not isinstance(meta, list):
+            continue
+        for item in meta[:256]:
+            if not isinstance(item, dict):
+                continue
+            rois = item.get("roi")
+            for roi in (rois if isinstance(rois, list) else [rois])[:64]:
+                if not isinstance(roi, dict):
+                    continue
+                attrs = roi.get("attributes") if isinstance(roi.get("attributes"), dict) else {}
+                obj = str(roi.get("objectType") or attrs.get("objectType") or "").lower()
+                for src in (roi, attrs):
+                    for nk in _NATIVE_NAME_KEYS:
+                        val = src.get(nk)
+                        if isinstance(val, str):
+                            name = " ".join(val.split())[:64]
+                            if name and name.lower() not in {"unknown", "person", "face", "vehicle"}:
+                                is_vehicle = (
+                                    key == "vehicleMeta" or "plate" in nk.lower() or obj == "vehicle"
+                                )
+                                seen.setdefault(
+                                    name,
+                                    Identity(name, "protect", kind="vehicle" if is_vehicle else "person"),
+                                )
+    return list(seen.values())
+
+
+# --------------------------------------------------------------------------------------
+# Service facade used by the worker
+# --------------------------------------------------------------------------------------
+
+
+class FaceRecognizer:
+    """Thread-safe facade combining FaceAnalyzer + FaceGallery for event processing."""
+
+    def __init__(self, config: FacesConfig) -> None:
+        self.config = config
+        self.analyzer = FaceAnalyzer(config)
+        self.gallery = FaceGallery(config, self.analyzer)
+        self.ready = False
+        self.last_error: str | None = None
+        self.events_scanned = 0
+        self.faces_matched = 0
+
+    async def prepare(self) -> None:
+        await asyncio.to_thread(self._prepare_sync)
+
+    def _prepare_sync(self) -> None:
+        self.analyzer.prepare_sync()
+        self.gallery.sync()
+        self.ready = True
+
+    def analyze_frames_sync(
+        self,
+        frames: Sequence[tuple[int | None, bytes, Sequence[tuple[float, float, float, float]]]],
+    ) -> FaceEventResult:
+        """Scan (timestamp, jpeg, person_regions) frames and match quality faces."""
+        started = time.monotonic()
+        self.gallery.maybe_refresh()
+        result = FaceEventResult()
+        for ts, data, regions in frames:
+            try:
+                img = load_image(data)
+            except Exception as exc:
+                LOG.debug("Face scan skipped undecodable frame: %s", exc)
+                continue
+            dets = self.analyzer.detect(img, regions=regions, full_frame=True)
+            self.analyzer.embed_detections(img, dets, quality_only=True)
+            result.frames_scanned += 1
+            result.detections += len(dets)
+            for det in dets:
+                if not det.quality_ok:
+                    continue
+                result.quality_faces += 1
+                match = self.gallery.match(det, frame_ts=ts)
+                if match is None:
+                    result.unknown_quality_faces += 1
+                else:
+                    result.matches.append(match)
+        result.elapsed_ms = round((time.monotonic() - started) * 1000)
+        self.events_scanned += 1
+        self.faces_matched += len(result.matches)
+        return result
+
+    async def analyze_frames(
+        self,
+        frames: Sequence[tuple[int | None, bytes, Sequence[tuple[float, float, float, float]]]],
+    ) -> FaceEventResult:
+        return await asyncio.to_thread(self.analyze_frames_sync, frames)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "ready": self.ready,
+            "detector": self.config.detector,
+            "recognizer": self.config.recognizer,
+            "minSimilarity": self.config.min_similarity,
+            "minMargin": self.config.min_margin,
+            "eventsScanned": self.events_scanned,
+            "facesMatched": self.faces_matched,
+            "lastError": self.last_error,
+            **({"gallery": self.gallery.stats()} if self.ready else {}),
+        }

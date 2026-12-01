@@ -54,7 +54,7 @@ class _FakeVision:
     def __init__(self) -> None:
         self.calls: list[tuple[int, bool, list[float] | None, str]] = []
 
-    async def describe(self, images, *, frame_offsets_s=None, hint="", summary_only=False):
+    async def describe(self, images, *, frame_offsets_s=None, hint="", summary_only=False, people=None):
         assert len(images) >= 1
         assert images[0].startswith(b"\xff\xd8\xff")
         self.calls.append((len(images), summary_only, frame_offsets_s, hint))

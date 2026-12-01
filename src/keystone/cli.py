@@ -131,6 +131,140 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+_VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".ts"}
+
+
+def _video_frames(path: Path, ffmpeg: str, fps: float, max_frames: int) -> list[tuple[float, bytes]]:
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="keystone-faces-") as tmp:
+        pattern = str(Path(tmp) / "f%05d.jpg")
+        subprocess.run(
+            [
+                ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(path),
+                "-vf", f"fps={fps}", "-frames:v", str(max_frames), "-q:v", "3", pattern,
+            ],
+            check=True,
+        )
+        files = sorted(Path(tmp).glob("f*.jpg"))
+        return [(i / fps, f.read_bytes()) for i, f in enumerate(files)]
+
+
+def _gallery_report(recognizer) -> dict:
+    """Template stats plus intra/inter-person similarity to spot mislabeled references."""
+    import numpy as np
+
+    people = recognizer.gallery.people
+    report: dict = {"people": {}, "closestPairs": []}
+    for name, person in sorted(people.items()):
+        t = person.templates
+        to_centroid = t @ person.centroid
+        report["people"][name] = {
+            "templates": len(t),
+            "minToCentroid": round(float(to_centroid.min()), 3),
+            "meanToCentroid": round(float(to_centroid.mean()), 3),
+            "weakest": person.sources[int(np.argmin(to_centroid))],
+        }
+    names = sorted(people)
+    pairs = []
+    for i, a in enumerate(names):
+        for b in names[i + 1 :]:
+            sims = people[a].templates @ people[b].templates.T
+            pairs.append(
+                {
+                    "a": a,
+                    "b": b,
+                    "maxTemplate": round(float(sims.max()), 3),
+                    "centroid": round(float(people[a].centroid @ people[b].centroid), 3),
+                }
+            )
+    report["closestPairs"] = sorted(pairs, key=lambda p: -p["maxTemplate"])[:10]
+    return report
+
+
+def _cmd_faces(args: argparse.Namespace) -> int:
+    import json as _json
+
+    from .face import FaceRecognizer, load_image
+
+    cfg = load_config(args.config)
+    _setup_logging("WARNING" if args.faces_cmd == "test" and args.json else cfg.log_level)
+    recognizer = FaceRecognizer(cfg.faces)
+    recognizer.analyzer.prepare_sync()
+    if args.faces_cmd in ("list", "sync"):
+        recognizer.gallery.sync(force=bool(getattr(args, "force", False)))
+        stats = recognizer.gallery.stats()
+        out = {"galleryDir": cfg.faces.gallery_dir, "model": recognizer.analyzer.model_id, **stats}
+        out["analysis"] = _gallery_report(recognizer)
+        if args.json:
+            print(_json.dumps(out, indent=2))
+        else:
+            print(f"Gallery {out['galleryDir']} ({out['model']})")
+            for name, info in out["analysis"]["people"].items():
+                print(
+                    f"  {name:<20} refs={info['templates']:<3} "
+                    f"to-centroid mean={info['meanToCentroid']:.3f} min={info['minToCentroid']:.3f} "
+                    f"(weakest: {info['weakest']})"
+                )
+            for rel, why in out["rejected"].items():
+                print(f"  rejected {rel}: {why}")
+            if out["analysis"]["closestPairs"]:
+                print("  Closest identity pairs (max template / centroid cosine):")
+                for p in out["analysis"]["closestPairs"][:5]:
+                    print(f"    {p['a']} ~ {p['b']}: {p['maxTemplate']:.3f} / {p['centroid']:.3f}")
+        return 0
+
+    # test
+    recognizer.gallery.sync()
+    results = []
+    for raw in args.paths:
+        path = Path(raw)
+        if path.suffix.lower() in _VIDEO_SUFFIXES:
+            frames = _video_frames(path, cfg.ffmpeg_path, args.fps, args.max_frames)
+        else:
+            frames = [(0.0, path.read_bytes())]
+        for t, data in frames:
+            img = load_image(data)
+            dets = recognizer.analyzer.detect_and_embed(img, quality_only=False)
+            for det in dets:
+                scores = recognizer.gallery.score(det.embedding) if det.embedding is not None else []
+                match = recognizer.gallery.match(det)
+                results.append(
+                    {
+                        "file": str(path),
+                        "t": round(t, 2),
+                        "imageSize": list(img.size),
+                        "face": det.to_dict(),
+                        "top": [
+                            {"name": s.name, "score": round(s.score, 4), "best": round(s.best_template, 4)}
+                            for s in scores[:3]
+                        ],
+                        "match": match.name if match else None,
+                        "similarity": round(match.similarity, 4) if match else None,
+                        "margin": round(match.margin, 4) if match else None,
+                    }
+                )
+    if args.json:
+        print(_json.dumps(results, indent=2))
+    else:
+        for r in results:
+            top = ", ".join(f"{s['name']}={s['score']:.3f}" for s in r["top"])
+            verdict = (
+                f"MATCH {r['match']} ({r['similarity']:.3f}, margin {r['margin']:.3f})"
+                if r["match"]
+                else f"no match ({r['face']['rejectReason'] or 'below threshold'})"
+            )
+            print(
+                f"{r['file']} t={r['t']}s face={r['face']['facePx']:.0f}px "
+                f"det={r['face']['score']:.2f} sharp={r['face']['sharpness']:.0f} "
+                f"yaw={r['face']['yaw']:+.2f} -> {verdict} [{top}]"
+            )
+        if not results:
+            print("No faces detected.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog=APP_SLUG,
@@ -155,11 +289,31 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--model", default="qwen3.5:9b", help="Vision model name")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing file")
 
+    p_faces = sub.add_parser("faces", help="Inspect the known-faces gallery and test recognition")
+    faces_sub = p_faces.add_subparsers(dest="faces_cmd", required=True)
+    for name, help_text in (
+        ("list", "Show gallery people, reference counts and similarity diagnostics"),
+        ("sync", "Re-scan the gallery and refresh the embedding cache"),
+    ):
+        fp = faces_sub.add_parser(name, help=help_text)
+        fp.add_argument("-c", "--config", default=None, help="Path to YAML config file")
+        fp.add_argument("--json", action="store_true", help="Emit JSON")
+        if name == "sync":
+            fp.add_argument("--force", action="store_true", help="Ignore the cache and re-embed all")
+    fp = faces_sub.add_parser("test", help="Detect and match faces in images or video files")
+    fp.add_argument("paths", nargs="+", help="Image (.jpg/.png/.webp) or video (.mp4) files")
+    fp.add_argument("-c", "--config", default=None, help="Path to YAML config file")
+    fp.add_argument("--json", action="store_true", help="Emit JSON")
+    fp.add_argument("--fps", type=float, default=2.0, help="Video sampling rate")
+    fp.add_argument("--max-frames", type=int, default=60, help="Max frames per video")
+
     args = parser.parse_args(argv)
     if args.subcommand == "init":
         return _cmd_init(args)
     if args.subcommand == "trust":
         return _cmd_trust(args)
+    if args.subcommand == "faces":
+        return _cmd_faces(args)
     if args.subcommand == "run":
         cfg = load_config(args.config)
         _setup_logging(cfg.log_level)

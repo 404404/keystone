@@ -14,6 +14,7 @@ from .config import Config
 from .control import ControlService, DeviceStateStore
 from .discovery import DiscoveryService, DiscoveryTarget
 from .embedder import Embedder, create_embedder
+from .face import FaceRecognizer
 from .notifier import EventNotifier
 from .ram_tags import RamTagVocabulary
 from .search import SearchService
@@ -46,6 +47,9 @@ class KeystoneRuntime:
         self.vision = vision or VisionClient(self.config.vision)
         self.embedder = embedder or create_embedder(self.config.embeddings)
         self.notifier = EventNotifier(self.config.notifier)
+        self.faces: FaceRecognizer | None = (
+            FaceRecognizer(self.config.faces) if self.config.faces.enabled else None
+        )
 
         self.control: ControlService | None = None
         self.worker: WorkerService | None = None
@@ -85,6 +89,7 @@ class KeystoneRuntime:
                 "model": self.config.vision.model,
                 "baseUrl": self.config.vision.base_url,
             },
+            "faces": self.faces.status() if self.faces else {"enabled": False},
             "embeddings": {
                 "enabled": self.config.embeddings.enabled,
                 "backend": self.config.embeddings.backend,
@@ -136,6 +141,14 @@ class KeystoneRuntime:
         if self.config.embeddings.enabled:
             await self.embedder.prepare()
 
+        # Face models + gallery. Failures degrade to "no identities" instead of blocking captions.
+        if self.faces is not None:
+            try:
+                await self.faces.prepare()
+            except Exception as exc:
+                self.faces.last_error = str(exc)
+                LOG.error("Face recognition disabled: %s", exc)
+
         self.worker = WorkerService(
             self.config,
             self.store,
@@ -145,6 +158,7 @@ class KeystoneRuntime:
             self.notifier,
             client_ssl_context=client_ssl,
             media_fingerprint=control_fp,
+            faces=self.faces,
         )
         self.search = SearchService(
             self.config,

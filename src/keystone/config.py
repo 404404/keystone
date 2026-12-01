@@ -112,6 +112,36 @@ class EmbeddingsConfig:
 
 
 @dataclass
+class FacesConfig:
+    """Local face recognition (SCRFD + 512-dim ArcFace) against a known-faces gallery."""
+
+    enabled: bool = False
+    gallery_dir: str = ""  # Defaults to <state_dir>/faces (<gallery_dir>/<Person Name>/*.jpg)
+    model_dir: str = ""  # Defaults to <state_dir>/models/face
+    auto_download: bool = True
+    detector: str = "scrfd_2.5g"  # scrfd_2.5g | scrfd_500m
+    recognizer: str = "w600k_r50"  # w600k_r50 (accurate) | w600k_mbf (lightweight)
+    threads: int = 2
+    det_size: int = 640
+    min_det_score: float = 0.6
+    min_face_px: int = 40  # Minimum face box short side (source pixels) to attempt matching
+    min_reference_face_px: int = 64
+    min_sharpness: float = 15.0  # Laplacian variance of the aligned 112px face
+    max_yaw: float = 0.75  # Reject near-profile faces (0 = frontal)
+    min_similarity: float = 0.45  # Combined (top-k mean + centroid)/2 cosine score
+    min_margin: float = 0.10  # Required gap to the runner-up identity
+    top_k: int = 3
+    max_faces_per_frame: int = 8
+    max_frames: int = 6  # Frames scanned per event (Protect thumbnails first, then VLM frames)
+    frame_max_side: int = 2560  # Decode frames at up to this size (no upscaling) when enabled
+    refresh_interval_seconds: float = 60.0
+    propagate: bool = True
+    propagation_seconds: int = 90
+    propagation_min_similarity: float = 0.85  # CLIP person-crop similarity to inherit a name (fail-safe)
+    propagation_min_margin: float = 0.05
+
+
+@dataclass
 class NotifierConfig:
     webhook_url: str = ""
     webhook_headers: dict[str, str] = field(default_factory=dict)
@@ -162,6 +192,7 @@ class Config:
     aiport: AiPortConfig = field(default_factory=AiPortConfig)
     vision: VisionConfig = field(default_factory=VisionConfig)
     embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
+    faces: FacesConfig = field(default_factory=FacesConfig)
     notifier: NotifierConfig = field(default_factory=NotifierConfig)
     web: WebConfig = field(default_factory=WebConfig)
     cameras: dict[str, CameraContextConfig] = field(default_factory=dict)
@@ -183,6 +214,10 @@ class Config:
             self.aiport.detector_model_dir = str(self.state_dir / "models" / "yolox")
         if not self.embeddings.model_dir:
             self.embeddings.model_dir = str(self.state_dir / "models" / "clip-vit-l-14")
+        if not self.faces.gallery_dir:
+            self.faces.gallery_dir = str(self.state_dir / "faces")
+        if not self.faces.model_dir:
+            self.faces.model_dir = str(self.state_dir / "models" / "face")
         return self
 
 
@@ -279,6 +314,13 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("EMBEDDINGS_AUTO_DOWNLOAD", cfg.embeddings, "auto_download", _as_bool),
         ("EMBEDDINGS_THREADS", cfg.embeddings, "threads", int),
         ("EMBEDDINGS_RETROACTIVE", cfg.embeddings, "retroactive_processing", _as_bool),
+        ("FACES_ENABLED", cfg.faces, "enabled", _as_bool),
+        ("FACES_GALLERY_DIR", cfg.faces, "gallery_dir", str),
+        ("FACES_MODEL_DIR", cfg.faces, "model_dir", str),
+        ("FACES_AUTO_DOWNLOAD", cfg.faces, "auto_download", _as_bool),
+        ("FACES_THREADS", cfg.faces, "threads", int),
+        ("FACES_MIN_SIMILARITY", cfg.faces, "min_similarity", float),
+        ("FACES_MIN_MARGIN", cfg.faces, "min_margin", float),
         ("WEBHOOK_URL", cfg.notifier, "webhook_url", str),
         ("MQTT_HOST", cfg.notifier, "mqtt_host", str),
         ("MQTT_PORT", cfg.notifier, "mqtt_port", int),

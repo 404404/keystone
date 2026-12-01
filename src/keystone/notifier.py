@@ -39,6 +39,7 @@ class EventNotifier:
         description: str,
         tags: list[str],
         attributes: dict[str, Any],
+        identities: list[dict[str, Any]] | None = None,
     ) -> None:
         if not self.enabled:
             return
@@ -50,6 +51,9 @@ class EventNotifier:
             "description": description,
             "tags": tags,
             "attributes": attributes,
+            # Verified identities: [{"name", "source": face|protect|propagated, "similarity", ...}]
+            "identities": identities or [],
+            "people": [str(i.get("name")) for i in identities or [] if i.get("name")],
         }
         if self.config.webhook_url:
             await self._send_webhook(payload)
