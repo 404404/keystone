@@ -104,6 +104,13 @@ def test_ram_tags_red_tesla_mapping():
     assert "red" in matched_flat
     assert "tesla" in matched_flat
     assert RamTagVocabulary.infer_object_types("red tesla today") == ["vehicle"]
+    # Carrier / delivery brand names can match trucks, drivers, or packages — do not restrict to package-only
+    assert RamTagVocabulary.infer_object_types("USPS") == []
+    assert RamTagVocabulary.infer_object_types("ups") == []
+    assert RamTagVocabulary.infer_object_types("FedEx") == []
+    assert RamTagVocabulary.infer_object_types("amazon delivery") == []
+    assert RamTagVocabulary.infer_object_types("USPS truck") == ["vehicle"]
+    assert RamTagVocabulary.infer_object_types("USPS package") == ["package"]
 
 
 def test_parse_vision_output_variants():

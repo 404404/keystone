@@ -69,7 +69,7 @@ _OBJECT_FILTER_WORDS: dict[str, frozenset[str]] = {
     "person": frozenset({
         "person", "people", "man", "men", "woman", "women", "child", "children",
         "kid", "kids", "boy", "girl", "pedestrian", "runner", "jogger", "walker",
-        "driver", "worker", "visitor", "guest", "delivery", "postman", "courier",
+        "driver", "worker", "visitor", "guest", "postman", "courier",
     }),
     "vehicle": frozenset({
         "vehicle", "vehicles", "car", "cars", "truck", "trucks", "suv", "suvs",
@@ -84,8 +84,7 @@ _OBJECT_FILTER_WORDS: dict[str, frozenset[str]] = {
         "chicken", "chickens", "hen", "rooster", "puppy", "kitten", "wildlife",
     }),
     "package": frozenset({
-        "package", "packages", "parcel", "parcels", "box", "boxes", "delivery",
-        "amazon", "fedex", "ups", "usps", "mail", "envelope",
+        "package", "packages", "parcel", "parcels", "box", "boxes", "envelope",
     }),
 }
 
