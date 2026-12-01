@@ -149,6 +149,7 @@ class AiPortConfig:
     motion_threshold: float = 1.8
     confidence_threshold: float = 0.45
     leave_grace_seconds: float = 3.5
+    stationary_timeout_seconds: float = 12.0
 
 
 @dataclass

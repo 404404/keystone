@@ -561,3 +561,64 @@ async def test_aiport_review_hardening_edge_cases(tmp_path: Path):
     assert cam.destination == "tcp://127.0.0.1:7550"
     assert res["video"]["video1"]["avSerializer"]["destinations"] == ["tcp://127.0.0.1:7550"]
     await svc._stop_camera_pipelines(cam)
+
+
+def test_stationary_parked_vehicle_suppression_and_wakeup():
+    """Parked vehicles must close cleanly once stationary and stay silent until they move."""
+    snaps = SnapshotRingBuffer(max_items=16)
+    tracker = SmartDetectTracker(
+        device_id="AABBCCDDEEFF",
+        snapshots=snaps,
+        confirm_hits=1,
+        leave_grace_ms=3_500,
+        max_event_ms=60_000,
+        moving_interval_ms=2_000,
+        stationary_timeout_ms=10_000,
+    )
+    frame_a = _make_jpeg((40, 80, 120))
+    frame_b = _make_jpeg((160, 180, 200))
+
+    # Car drives down the driveway (box moves across frames)
+    det_arrive_1 = Detection("vehicle", 0.91, (400, 100, 250, 200), (0.40, 0.10, 0.65, 0.30), "car")
+    det_arrive_2 = Detection("vehicle", 0.95, (250, 150, 270, 220), (0.25, 0.15, 0.52, 0.37), "car")
+    det_parked = Detection("vehicle", 0.95, (108, 190, 285, 235), (0.108, 0.190, 0.393, 0.425), "car")
+    det_parked_jitter = Detection("vehicle", 0.95, (109, 190, 285, 235), (0.109, 0.190, 0.394, 0.425), "car")
+
+    ev_enter = tracker.update([det_arrive_1], frame_a, wall_ms=1_000, stream_ms=1_000)
+    assert [e["edgeType"] for e in ev_enter] == ["enter"]
+    assert tracker.active is True
+
+    # Moves into parking spot at t=4s (best arrival frame)
+    tracker.update([det_arrive_2], frame_a, wall_ms=2_500, stream_ms=2_500)
+    tracker.update([det_parked], frame_a, wall_ms=4_000, stream_ms=4_000)
+
+    # Sits stationary until t=14s (10s motionless) -> closes arrival event with arrival timestamp
+    tracker.update([det_parked_jitter], frame_b, wall_ms=9_000, stream_ms=9_000)
+    ev_leave = tracker.update([det_parked], frame_b, wall_ms=14_000, stream_ms=14_000)
+    assert [e["edgeType"] for e in ev_leave] == ["leave"]
+    assert ev_leave[0]["smartDetectSnapshots"][0]["clockBestWall"] == 4_000
+    assert ev_leave[0]["descriptors"][0]["timestamp"] == 4_000
+    assert tracker.active is False
+
+    # Stays silent past 60s+ and across brief 1-frame occlusion (no 60s rollover spam!)
+    assert tracker.update([det_parked_jitter], frame_b, wall_ms=75_000, stream_ms=75_000) == []
+    assert tracker.update([], frame_b, wall_ms=76_000, stream_ms=76_000) == []
+    assert tracker.update([det_parked], frame_b, wall_ms=135_000, stream_ms=135_000) == []
+    assert tracker.active is False
+
+    # Car starts backing out -> wakes up with a fresh trackerID and emits enter
+    det_backing_1 = Detection("vehicle", 0.92, (210, 175, 280, 230), (0.210, 0.175, 0.490, 0.405), "car")
+    det_backing_2 = Detection("vehicle", 0.92, (320, 150, 270, 220), (0.320, 0.150, 0.590, 0.370), "car")
+    ev_wake_1 = tracker.update([det_backing_1], frame_a, wall_ms=200_000, stream_ms=200_000)
+    ev_wake_2 = tracker.update([det_backing_2], frame_a, wall_ms=201_000, stream_ms=201_000)
+    woke = ev_wake_1 + ev_wake_2
+    assert any(e["edgeType"] == "enter" for e in woke)
+    enter_ev = next(e for e in woke if e["edgeType"] == "enter")
+    assert enter_ev["descriptors"][0]["trackerID"] != 1000
+
+    # Startup baseline seeding suppresses an already-parked vehicle on restart
+    fresh = SmartDetectTracker(device_id="AABBCCDDEEFF", snapshots=snaps, confirm_hits=1)
+    fresh.seed_baseline([det_parked], wall_ms=1_000)
+    assert fresh.active is False
+    assert fresh.update([det_parked_jitter], frame_b, wall_ms=2_000, stream_ms=2_000) == []
+    assert fresh.active is False

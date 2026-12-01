@@ -1098,6 +1098,7 @@ class AiPortService:
                 zones=list(cam.zones) if cam.zones is not None else None,
                 exclude_zones=list(cam.exclude_zones),
                 leave_grace_ms=int(self.config.aiport.leave_grace_seconds * 1000),
+                stationary_timeout_ms=int(self.config.aiport.stationary_timeout_seconds * 1000),
             )
         if cam.analyzer_task is None or cam.analyzer_task.done():
             cam.analyzer_task = asyncio.create_task(
@@ -1119,6 +1120,7 @@ class AiPortService:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
         backoff = 1.0
         motion_gate = MotionGate(threshold=self.config.aiport.motion_threshold)
+        baseline_seeded = False
         assert cam.tracker is not None
 
         while cam.device_id in self._cameras:
@@ -1178,9 +1180,21 @@ class AiPortService:
                         cam.frames_analyzed += 1
 
                         now_mono = time.monotonic()
+                        has_motion = motion_gate.has_motion(frame)
+                        if not baseline_seeded:
+                            baseline_seeded = True
+                            last_forced_infer = now_mono
+                            dets = await self.detector.detect(frame)
+                            if cam.relay is not None:
+                                wall_ms, _ = cam.relay.current_clocks()
+                            else:
+                                wall_ms = int(time.time() * 1000) + self._clock_offset_ms
+                            cam.tracker.seed_baseline(dets, wall_ms=wall_ms)
+                            continue
+
                         should_infer = (
                             cam.tracker.active
-                            or motion_gate.has_motion(frame)
+                            or has_motion
                             or (now_mono - last_forced_infer >= 60.0)
                         )
                         if not should_infer:

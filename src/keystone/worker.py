@@ -7,6 +7,7 @@ import itertools
 import json
 import logging
 import math
+import re
 import ssl
 import tempfile
 import time
@@ -37,6 +38,72 @@ _CLASS_ATTR_KEYS: dict[str, frozenset[str]] = {
     "animal": frozenset(),
     "package": frozenset({"carrier"}),
 }
+_MIN_CONTEXT_CROP_SIDE = 0.035
+_MIN_CONTEXT_CROP_AREA = 0.003
+_EMPTY_SCENE_RE = re.compile(
+    r"\b(?:no people or vehicles|no person or vehicle|nothing visible|empty scene|"
+    r"no motion detected|no subjects? visible|no activity visible)\b",
+    re.IGNORECASE,
+)
+_CLASS_MENTION_PATTERNS: dict[str, re.Pattern[str]] = {
+    "vehicle": re.compile(
+        r"\b(?:car|cars|sedan|suv|truck|pickup|van|minivan|tesla|vehicle|vehicles|coupe|"
+        r"wagon|hatchback|crossover|jeep|motorcycle|motorbike|scooter|bike|bicycle|bus|"
+        r"camper|rv|trailer|ford|toyota|honda|chevrolet|chevy|bmw|mercedes|porsche|rivian|"
+        r"subaru|nissan|audi|lexus|hyundai|kia|mazda|volkswagen|vw|volvo|gmc|ram|dodge)\b",
+        re.IGNORECASE,
+    ),
+    "person": re.compile(
+        r"\b(?:person|people|man|men|woman|women|boy|girl|child|children|kid|kids|someone|"
+        r"individual|figure|driver|pedestrian|walker|runner|cyclist|visitor|courier|"
+        r"postman|mailman|worker|shirt|t-shirt|jacket|coat|hoodie|sweater|shorts|pants|"
+        r"jeans|dress|hat|cap|backpack)\b",
+        re.IGNORECASE,
+    ),
+    "animal": re.compile(
+        r"\b(?:animal|animals|dog|cat|bird|deer|coyote|fox|squirrel|raccoon|rabbit|bear|"
+        r"pet|wildlife|horse|chicken|chickens|duck|hawk|owl|crow)\b",
+        re.IGNORECASE,
+    ),
+    "package": re.compile(
+        r"\b(?:package|packages|parcel|parcels|box|boxes|cardboard|envelope|mailer)\b",
+        re.IGNORECASE,
+    ),
+}
+
+
+def _is_usable_context_region(region: tuple[float, float, float, float]) -> bool:
+    """Reject tiny distant bounding boxes whose low-res CLIP crops match spuriously."""
+    w = max(0.0, region[2] - region[0])
+    h = max(0.0, region[3] - region[1])
+    return w >= _MIN_CONTEXT_CROP_SIDE and h >= _MIN_CONTEXT_CROP_SIDE and (w * h) >= _MIN_CONTEXT_CROP_AREA
+
+
+def _is_empty_description(description: str) -> bool:
+    return bool(_EMPTY_SCENE_RE.search(description))
+
+
+def _description_mentions_class(
+    description: str,
+    tags: list[str] | None,
+    attributes: dict[str, Any] | None,
+    object_class: str,
+) -> bool:
+    cls = object_class.lower()
+    if attributes:
+        if cls == "vehicle" and any(
+            attributes.get(k) for k in ("vehicle_color", "vehicle_make", "vehicle_type")
+        ):
+            return True
+        if cls == "person" and any(attributes.get(k) for k in ("clothing", "accessories")):
+            return True
+    pat = _CLASS_MENTION_PATTERNS.get(cls)
+    if pat is None:
+        return True
+    haystack = description
+    if tags:
+        haystack = f"{haystack} {' '.join(tags)}"
+    return bool(pat.search(haystack))
 
 
 def _filter_attributes_for_object(
@@ -423,18 +490,38 @@ class WorkerService:
         end_ms: int,
         description: str,
         queries: list[tuple[str | None, list[float]]],
+        tags: list[str] | None = None,
+        attributes: dict[str, Any] | None = None,
     ) -> None:
         desc = description.strip()
-        if not desc or self.config.vision.cross_camera_context_seconds <= 0 or not queries:
+        if (
+            not desc
+            or _is_empty_description(desc)
+            or self.config.vision.cross_camera_context_seconds <= 0
+            or not queries
+        ):
             return
         now = time.monotonic()
         label = self._camera_label(camera_id)
+        distinct_classes = {obj_class.lower() for obj_class, _ in queries if obj_class}
+        multi_class = len(distinct_classes) > 1
         seen_classes: set[str | None] = set()
         added = 0
         for obj_class, vec in queries:
             norm_class = obj_class.lower() if obj_class else None
             if norm_class in seen_classes:
                 continue
+            if norm_class and not _description_mentions_class(desc, tags, attributes, norm_class):
+                # In mixed-class events (e.g. vehicle + distant person), never attach a
+                # vehicle-only caption to the person class; also guard single-class events
+                # whose caption clearly describes a different object class instead.
+                other_mentioned = any(
+                    other != norm_class
+                    and _description_mentions_class(desc, tags, attributes, other)
+                    for other in _CLASS_MENTION_PATTERNS
+                )
+                if multi_class or other_mentioned:
+                    continue
             seen_classes.add(norm_class)
             self._recent_sightings.append(
                 _RecentSighting(
@@ -783,13 +870,26 @@ class WorkerService:
         moments = sorted({int(m) for m in (body.get("keyMoments") or []) if start_ms <= int(m) <= end_ms})
         if not moments:
             moments = [(start_ms + end_ms) // 2]
+        primary_key_moment_ms = moments[0]
 
-        # Bound long video downloads to a focused window around the first key moment
+        # Bound long video downloads to a focused window around the first key moment.
+        # If Protect's keyMoment landed outside all thumbnailMeta detections (for example at the
+        # tail of a long event), re-center the window on the highest-confidence thumbnailMeta
+        # detection so VLM frames and embeddings see the active subject instead of an empty tail.
         window: tuple[int, int] | None = None
         if end_ms - start_ms > self.config.caption_window_ms:
             anchor = moments[0]
             w_end = min(end_ms, anchor + self.config.caption_window_ms // 2)
             w_start = max(start_ms, w_end - self.config.caption_window_ms)
+            thumb_regions = [
+                (ts, conf)
+                for _tr, ts, _coord, _kind, conf in extract_meta_regions(body.get("thumbnailMeta"))
+                if start_ms <= ts <= end_ms
+            ]
+            if thumb_regions and not any(w_start <= ts <= w_end for ts, _ in thumb_regions):
+                anchor = max(thumb_regions, key=lambda item: (item[1], -item[0]))[0]
+                w_end = min(end_ms, anchor + self.config.caption_window_ms // 2)
+                w_start = max(start_ms, w_end - self.config.caption_window_ms)
             window = (w_start, w_end)
             clip_start, clip_end = w_start, w_end
             moments = [m for m in moments if clip_start <= m <= clip_end] or [anchor]
@@ -835,9 +935,15 @@ class WorkerService:
                         frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000.0)
                     vectors = await self.embedder.embed_image_crops(frame_cache[ts], [o[1] for o in objs])
                     clip_vectors_by_ts[ts] = vectors
-                    for (_tracker, _region, kind, _mode, _conf), vec in zip(objs, vectors, strict=True):
-                        query_embeddings.append((kind, vec))
-                if not query_embeddings and self.config.vision.cross_camera_context_seconds > 0 and vlm_frames:
+                    for (_tracker, region, kind, _mode, _conf), vec in zip(objs, vectors, strict=True):
+                        if _is_usable_context_region(region):
+                            query_embeddings.append((kind, vec))
+                if (
+                    not targets
+                    and not query_embeddings
+                    and self.config.vision.cross_camera_context_seconds > 0
+                    and vlm_frames
+                ):
                     mid_frame = vlm_frames[len(vlm_frames) // 2]
                     [full_vec] = await self.embedder.embed_image_crops(mid_frame, [(0.0, 0.0, 1.0, 1.0)])
                     query_embeddings.append((None, full_vec))
@@ -865,6 +971,8 @@ class WorkerService:
                     end_ms=end_ms,
                     description=vlm_result.description,
                     queries=query_embeddings,
+                    tags=vlm_result.tags,
+                    attributes=vlm_result.attributes,
                 )
         infer_txt_ms = round((time.monotonic() - t_vlm_start) * 1000)
 
@@ -882,7 +990,7 @@ class WorkerService:
         snapshot_images: list[tuple[str, bytes]] = []
 
         if scene_ram_tags:
-            key_moment_tags.append({"keyMomentMs": moments[0], "tags": scene_ram_tags})
+            key_moment_tags.append({"keyMomentMs": primary_key_moment_ms, "tags": scene_ram_tags})
 
         if self.config.embeddings.enabled and targets:
             distinct_kinds = {t[3].lower() for t in targets if t[3]}
@@ -1038,6 +1146,8 @@ class WorkerService:
                     end_ms=end_ms,
                     description=vlm_result.description,
                     queries=query_embeddings,
+                    tags=vlm_result.tags,
+                    attributes=vlm_result.attributes,
                 )
         ram_tags = self.vocab.map_event_tags(
             candidate_tags=vlm_result.tags,

@@ -358,3 +358,45 @@ def test_camera_hints_and_cross_camera_clip_context(tmp_path):
         camera_id="cam_yard", start_ms=250_000, end_ms=260_000, queries=[("vehicle", similar_vec)]
     )
     assert "Related sighting" not in expired_hint
+
+    # Mixed-class event whose caption only describes the vehicle must NOT pollute person sightings
+    from keystone.worker import _is_usable_context_region, _pad_xywh_1000
+
+    assert _is_usable_context_region(_pad_xywh_1000([200, 173, 20, 36])) is False
+    assert _is_usable_context_region(_pad_xywh_1000([573, 699, 42, 93])) is True
+    assert _is_usable_context_region(_pad_xywh_1000([793, 327, 203, 629])) is True
+
+    person_vec = [0.0, 0.0, 0.8, 0.6]
+    worker._record_sightings(
+        camera_id="cam_doorbell",
+        start_ms=300_000,
+        end_ms=316_000,
+        description="Man in dark shirt and shorts arrives at front door.",
+        queries=[("person", [0.0, 0.0, 0.72, 0.69])],
+        tags=["man", "person", "dark", "shirt"],
+    )
+    worker._record_sightings(
+        camera_id="cam_front_yard",
+        start_ms=290_000,
+        end_ms=320_000,
+        description="White Tesla sedan parked stationary on driveway near house.",
+        queries=[("vehicle", tesla_vec), ("person", person_vec)],
+        tags=["car", "sedan", "tesla", "white"],
+    )
+    # Empty-scene false positive must never be recorded
+    worker._record_sightings(
+        camera_id="cam_hall",
+        start_ms=315_000,
+        end_ms=322_000,
+        description="No people or vehicles visible; interior remains static with no motion detected.",
+        queries=[("person", person_vec)],
+    )
+    kitchen_hint = worker._build_context_hint(
+        camera_id="cam_kitchen",
+        start_ms=325_000,
+        end_ms=340_000,
+        queries=[("person", person_vec)],
+    )
+    assert "Man in dark shirt and shorts arrives at front door." in kitchen_hint
+    assert "White Tesla" not in kitchen_hint
+    assert "No people or vehicles" not in kitchen_hint

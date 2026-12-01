@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import urllib.request
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -76,6 +77,15 @@ def _iou_norm(a: tuple[float, float, float, float], b: tuple[float, float, float
     area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
     denom = area_a + area_b - inter
     return inter / denom if denom > 0.0 else 0.0
+
+
+def _box_center_shift(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> float:
+    """Euclidean distance between box centers in normalized 0..1 coordinates."""
+    dx = ((a[0] + a[2]) - (b[0] + b[2])) * 0.5
+    dy = ((a[1] + a[3]) - (b[1] + b[3])) * 0.5
+    return math.hypot(dx, dy)
 
 
 def _nms(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float = 0.45) -> list[int]:
@@ -413,6 +423,11 @@ class _Track:
     best_box_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
     best_box_1000: tuple[int, int, int, int] = (0, 0, 1000, 1000)
     best_frame_bytes: bytes = b""
+    anchor_box_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
+    last_moved_ms: int = 0
+    stationary: bool = False
+    wake_hits: int = 0
+    missed_frames: int = 0
 
 
 @dataclass
@@ -429,6 +444,13 @@ class SmartDetectTracker:
     leave_grace_ms: int = 3500
     max_event_ms: int = 60_000
     moving_interval_ms: int = 500
+    stationary_timeout_ms: int = 12_000
+    stationary_iou: float = 0.80
+    stationary_shift: float = 0.035
+    wake_iou: float = 0.72
+    wake_shift: float = 0.05
+    stationary_expire_frames: int = 5
+    stationary_expire_ms: int = 15_000
 
     _next_id: int = 1000
     _tracks: dict[int, _Track] = field(default_factory=dict)
@@ -439,7 +461,34 @@ class SmartDetectTracker:
 
     @property
     def active(self) -> bool:
-        return self._event_open or bool(self._tracks)
+        return self._event_open or any(not tr.stationary for tr in self._tracks.values())
+
+    def seed_baseline(self, detections: list[Detection], *, wall_ms: int) -> None:
+        """Seed pre-existing objects on startup as stationary so parked cars do not alert on restart."""
+        if self._tracks or self._event_open:
+            return
+        for det in detections:
+            zids = self._matching_zones(det)
+            if not zids:
+                continue
+            tid = self._next_id
+            self._next_id += 1
+            self._tracks[tid] = _Track(
+                tracker_id=tid,
+                object_type=det.object_type,
+                vehicle_type=det.vehicle_type,
+                box_norm=det.box_norm,
+                box_1000=det.box_1000,
+                confidence=det.confidence,
+                first_seen_ms=wall_ms,
+                last_seen_ms=wall_ms,
+                zones=zids,
+                hits=1,
+                confirmed=True,
+                anchor_box_norm=det.box_norm,
+                last_moved_ms=wall_ms,
+                stationary=True,
+            )
 
     def _matching_zones(self, det: Detection) -> list[int]:
         if det.object_type not in self.allowed_types:
@@ -488,6 +537,8 @@ class SmartDetectTracker:
                 if tid in matched_tids or tr.object_type != det.object_type:
                     continue
                 iou = _iou_norm(tr.box_norm, det.box_norm)
+                if tr.stationary:
+                    iou = max(iou, _iou_norm(tr.anchor_box_norm, det.box_norm))
                 if iou > best_iou:
                     best_iou = iou
                     best_tid = tid
@@ -500,11 +551,62 @@ class SmartDetectTracker:
                 tr.last_seen_ms = wall_ms
                 tr.zones = zids
                 tr.hits += 1
+                tr.missed_frames = 0
                 if det.vehicle_type:
                     tr.vehicle_type = det.vehicle_type
+
+                if tr.stationary:
+                    iou_anchor = _iou_norm(tr.anchor_box_norm, det.box_norm)
+                    shift_anchor = _box_center_shift(tr.anchor_box_norm, det.box_norm)
+                    if iou_anchor < self.wake_iou or shift_anchor >= self.wake_shift:
+                        tr.wake_hits += 1
+                        big_move = iou_anchor < 0.45 or shift_anchor >= 0.12
+                        if tr.wake_hits >= 2 or big_move:
+                            # Stationary object started moving -> promote to fresh active track
+                            del self._tracks[best_tid]
+                            new_tid = self._next_id
+                            self._next_id += 1
+                            tr.tracker_id = new_tid
+                            tr.stationary = False
+                            tr.wake_hits = 0
+                            tr.confirmed = True
+                            tr.first_seen_ms = wall_ms
+                            tr.last_moved_ms = wall_ms
+                            tr.anchor_box_norm = det.box_norm
+                            tr.best_conf = det.confidence
+                            tr.best_wall_ms = wall_ms
+                            tr.best_stream_ms = stream_ms
+                            tr.best_box_norm = det.box_norm
+                            tr.best_box_1000 = det.box_1000
+                            tr.best_frame_bytes = frame_bytes
+                            self._tracks[new_tid] = tr
+                            matched_tids.add(new_tid)
+                            continue
+                    else:
+                        tr.wake_hits = 0
+                    matched_tids.add(best_tid)
+                    continue
+
                 if tr.hits >= self.confirm_hits or det.confidence >= self.instant_confirm_conf:
                     tr.confirmed = True
-                if det.confidence >= tr.best_conf:
+
+                iou_anchor = _iou_norm(tr.anchor_box_norm, det.box_norm)
+                shift_anchor = _box_center_shift(tr.anchor_box_norm, det.box_norm)
+                moved = iou_anchor < self.stationary_iou or shift_anchor >= self.stationary_shift
+                if moved:
+                    tr.anchor_box_norm = det.box_norm
+                    tr.last_moved_ms = wall_ms
+                elif (
+                    self.stationary_timeout_ms > 0
+                    and (wall_ms - tr.last_moved_ms) >= self.stationary_timeout_ms
+                ):
+                    tr.stationary = True
+                    tr.wake_hits = 0
+
+                if not tr.stationary and (
+                    (moved and det.confidence >= tr.best_conf)
+                    or det.confidence >= tr.best_conf + 0.01
+                ):
                     tr.best_conf = det.confidence
                     tr.best_wall_ms = wall_ms
                     tr.best_stream_ms = stream_ms
@@ -534,17 +636,31 @@ class SmartDetectTracker:
                     best_box_norm=det.box_norm,
                     best_box_1000=det.box_1000,
                     best_frame_bytes=frame_bytes,
+                    anchor_box_norm=det.box_norm,
+                    last_moved_ms=wall_ms,
                 )
                 matched_tids.add(tid)
 
-        # Expire stale tracks
-        expired = [
-            tid for tid, tr in self._tracks.items() if wall_ms - tr.last_seen_ms > self.leave_grace_ms
-        ]
+        # Expire stale tracks (keep stationary parked tracks across brief occlusions/sleeps)
+        expired: list[int] = []
+        for tid, tr in self._tracks.items():
+            if tid in matched_tids:
+                continue
+            tr.missed_frames += 1
+            if tr.stationary:
+                if (
+                    tr.missed_frames >= self.stationary_expire_frames
+                    and (wall_ms - tr.last_seen_ms) > self.stationary_expire_ms
+                ):
+                    expired.append(tid)
+            elif (wall_ms - tr.last_seen_ms) > self.leave_grace_ms:
+                expired.append(tid)
         for tid in expired:
             del self._tracks[tid]
 
-        confirmed_active = [tr for tr in self._tracks.values() if tr.confirmed]
+        confirmed_active = [
+            tr for tr in self._tracks.values() if tr.confirmed and not tr.stationary
+        ]
         for tr in confirmed_active:
             self._event_tracks[tr.tracker_id] = tr
 
@@ -588,6 +704,7 @@ class SmartDetectTracker:
     def _descriptor(self, tr: _Track, wall_ms: int, *, use_best: bool = False) -> dict[str, Any]:
         conf_val = tr.best_conf if (use_best and tr.best_conf > 0) else tr.confidence
         box_1000 = tr.best_box_1000 if (use_best and tr.best_conf > 0) else tr.box_1000
+        ts_val = tr.best_wall_ms if (use_best and tr.best_wall_ms > 0) else wall_ms
         conf_int = max(1, min(99, round(conf_val * 100)))
         attrs: dict[str, Any] = {"color": None, "faceMask": None, "vehicleType": None}
         if tr.object_type == "vehicle" and tr.vehicle_type:
@@ -610,7 +727,7 @@ class SmartDetectTracker:
             "objectType": tr.object_type,
             "speed": None,
             "stationary": False,
-            "timestamp": wall_ms,
+            "timestamp": ts_val,
             "trackerID": int(tr.tracker_id),
             "zones": list(tr.zones) or [1],
         }
