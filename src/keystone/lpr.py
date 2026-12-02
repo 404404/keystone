@@ -25,10 +25,12 @@ import asyncio
 import hashlib
 import logging
 import math
+import re
 import time
 import urllib.request
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from collections import Counter, deque
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -39,6 +41,7 @@ from PIL import Image
 if TYPE_CHECKING:
     from .config import AccelerationConfig, LprConfig
 
+from .enhancer import enhance_plate_crop, laplacian_variance
 from .ort_runtime import create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
@@ -257,6 +260,7 @@ class PlateDetection:
     crop_jpeg: bytes = b""
     timestamp_ms: int | None = None
     vehicle_tracker_id: int | None = None
+    crop_quality: float | None = None  # measured before thumbnail compression or enhancement
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -268,6 +272,124 @@ class PlateDetection:
             "timestamp": self.timestamp_ms,
             "vehicleTrackerId": self.vehicle_tracker_id,
         }
+
+
+_SERIAL_FORMAT = re.compile(r"(?:[0-9][A-Z]{3}[0-9]{3}|[0-9][A-Z]{2}[0-9]{4}|[0-9][A-Z][0-9]{5}|[A-Z]{3}[0-9]{4})")
+_CONFUSABLE = dict(zip("0O1I8B5S2Z6G", "O0I1B8S5Z2G6", strict=True))
+
+
+def _crop_quality(crop: Image.Image) -> float:
+    # Saturating factors keep very large crops or compression noise from dominating.
+    sharpness = min(1.0, math.sqrt(laplacian_variance(crop) / 400))
+    area = min(1.0, math.sqrt(crop.width * crop.height / (140 * 36)))
+    return (0.25 + 0.75 * sharpness) * (0.25 + 0.75 * area)
+
+
+def _vote_weight(read: PlateDetection) -> float:
+    quality = read.crop_quality
+    if quality is None and read.crop_jpeg:
+        try:
+            with Image.open(BytesIO(read.crop_jpeg)) as crop:
+                quality = _crop_quality(crop)
+        except OSError:
+            pass
+    return read.det_score * read.confidence * (quality if quality is not None else 0.25)
+
+
+def _disambiguate(text: str, slots: list[Counter[str]]) -> str:
+    """Break a close, evidenced one-character tie only for a unique standard serial."""
+    if _SERIAL_FORMAT.fullmatch(text):
+        return text
+    corrections = []
+    for i, char in enumerate(text):
+        alt = _CONFUSABLE.get(char)
+        if not alt or not slots[i][alt] or slots[i][alt] < 0.8 * max(slots[i].values()):
+            continue
+        corrected = text[:i] + alt + text[i + 1:]
+        if _SERIAL_FORMAT.fullmatch(corrected):
+            corrections.append(corrected)
+    return corrections[0] if len(corrections) == 1 else text
+
+
+def _consensus(votes: Sequence[tuple[PlateDetection, float]]) -> PlateDetection | None:
+    if not votes:
+        return None
+    lengths = Counter()
+    for read, weight in votes:
+        lengths[len(read.text)] += weight
+    length = max(lengths, key=lengths.get)
+    group = [(read, w) for read, w in votes if len(read.text) == length]
+    totals: Counter[str] = Counter()
+    slots: list[Counter[str]] = [Counter() for _ in range(length)]
+    # Keep beam alternatives out of the independent frame count and the majority vote.
+    alternatives: list[Counter[str]] = [Counter() for _ in range(length)]
+    for read, weight in group:
+        totals[read.text] += weight
+        for i, char in enumerate(read.text):
+            slots[i][char] += weight
+        for alt, confidence in read.candidates:
+            if len(alt) != length or alt == read.text:
+                continue
+            diff = [i for i in range(length) if read.text[i] != alt[i]]
+            if len(diff) == 1 and _CONFUSABLE.get(read.text[diff[0]]) == alt[diff[0]]:
+                # Beam scores are geometric means over ten slots. Undo the root so
+                # a very unlikely slot can't masquerade as a close whole-string score.
+                ratio = min(1.0, confidence / read.confidence) ** OCR_MAX_SLOTS
+                alternatives[diff[0]][alt[diff[0]]] += weight * ratio
+
+    whole = max(totals, key=totals.get)
+    chars = list(whole)
+    for i, slot in enumerate(slots):
+        char, support = slot.most_common(1)[0]
+        if support > lengths[length] / 2:
+            chars[i] = char
+        slot.update(alternatives[i])
+    text = _disambiguate("".join(chars), slots)
+
+    # Keep a real observation's crop, timestamp and geometry together. Prefer an
+    # exact read, or the closest supporting frame for a reconstructed string.
+    def matches(read: PlateDetection) -> int:
+        return sum(a == b for a, b in zip(read.text, text, strict=True))
+
+    best, _ = max(group, key=lambda pair: (matches(pair[0]), pair[1]))
+    agreement = sum(w * matches(read) / length for read, w in group) / sum(lengths.values())
+    confidence = best.confidence * agreement
+    # Modest, bounded corroboration bonus for repeated independent whole-string reads.
+    exact = sum(read.text == text for read, _ in group)
+    share = totals[text] / sum(lengths.values())
+    if exact >= 2 and share > 0.5:
+        confidence = best.confidence + (1 - best.confidence) * share * min(0.45, (exact - 1) * 0.20)
+    confidence = min(1.0, confidence)
+    candidates: dict[str, float] = {}
+    for read, _ in votes:
+        for name, score in [(read.text, read.confidence), *read.candidates]:
+            candidates[name] = max(score, candidates.get(name, 0.0))
+    ranked = sorted(candidates.items(), key=lambda item: -item[1])
+    top = [(text, confidence)] + [(alt, c) for alt, c in ranked if alt != text][:LPR_TOP_K - 1]
+    return replace(best, text=text, confidence=confidence, candidates=top)
+
+
+def aggregate_plate_reads(reads: Iterable[PlateDetection]) -> PlateDetection | None:
+    """Vote observations of one vehicle, one read per frame. Return None without evidence."""
+    votes = [(read, _vote_weight(read)) for read in reads if read.text]
+    return _consensus([(read, w) for read, w in votes if w > 0])
+
+
+class PlateVoteTracker:
+    """Rolling window for one tracked vehicle. Call add once per frame."""
+
+    def __init__(self, max_reads: int = 16) -> None:
+        if max_reads < 1:
+            raise ValueError("max_reads must be positive")
+        self._votes: deque[tuple[PlateDetection, float]] = deque(maxlen=max_reads)
+
+    def add(self, read: PlateDetection) -> None:
+        weight = _vote_weight(read)
+        if read.text and weight > 0:
+            self._votes.append((read, weight))
+
+    def consensus(self) -> PlateDetection | None:
+        return _consensus(list(self._votes))
 
 
 @dataclass
@@ -637,7 +759,13 @@ class LicensePlateRecognizer:
         for norm, _score, _tid in found:
             padded = _pad_box(norm, _PLATE_PAD_X, _PLATE_PAD_Y)
             crops.append(frame.crop(_px_box(padded, fw, fh)))
-        reads = self._ocr(crops)
+        small = [i for i, crop in enumerate(crops) if crop.width < 140 or crop.height < 36]
+        enhanced = [enhance_plate_crop(crops[i]) for i in small]
+        batch_reads = self._ocr(crops + enhanced)
+        reads = batch_reads[:len(crops)]
+        for i, alt in zip(small, batch_reads[len(crops):], strict=True):
+            if alt and (not reads[i] or alt[0][1] > reads[i][0][1]):
+                reads[i] = alt
 
         out: list[PlateDetection] = []
         for (norm, score, tid), crop, cands in zip(found, crops, reads, strict=True):
@@ -656,6 +784,7 @@ class LicensePlateRecognizer:
                     box_1000=_box_to_1000(norm),
                     candidates=cands,
                     crop_jpeg=buf.getvalue(),
+                    crop_quality=_crop_quality(crop),
                     timestamp_ms=timestamp_ms,
                     vehicle_tracker_id=tid,
                 )
@@ -693,13 +822,12 @@ class LicensePlateRecognizer:
         """Scan ``(ts, jpeg, [(vehicle_tracker_id, (x1,y1,x2,y2)), ...])`` frames; vote per vehicle.
 
         Reads are grouped per vehicle tracker (or per text when no tracker is known). Within a
-        group the text with the highest summed confidence wins; its most confident instance
-        provides the crop/box. A vehicle with a locked read (>= ``LPR_LOCK_CONFIDENCE``) is not
-        re-scanned in later frames.
+        group, vote by detector, OCR and original crop quality. Later frames skip vehicles
+        with a locked read (>= ``LPR_LOCK_CONFIDENCE``).
         """
         started = time.monotonic()
         result = PlateEventResult()
-        votes: dict[Any, dict[str, list[PlateDetection]]] = {}
+        votes: dict[int | str, list[PlateDetection]] = {}
         locked: set[int] = set()
         for ts, data, regions in list(frames)[: max(1, int(self.config.max_frames))]:
             todo = [(tid, box) for tid, box in regions if tid not in locked]
@@ -718,25 +846,22 @@ class LicensePlateRecognizer:
                 continue
             result.frames_scanned += 1
             result.detections += len(dets)
+            # Nearby vehicles can yield multiple boxes inside the same padded ROI.
+            # Each frame may contribute at most one observation per group.
+            frame_best: dict[int | str, PlateDetection] = {}
             for det in dets:
                 group = det.vehicle_tracker_id if det.vehicle_tracker_id is not None else f"text:{det.text}"
-                votes.setdefault(group, {}).setdefault(det.text, []).append(det)
+                if group not in frame_best or _vote_weight(det) > _vote_weight(frame_best[group]):
+                    frame_best[group] = det
+            for group, det in frame_best.items():
+                votes.setdefault(group, []).append(det)
                 if det.vehicle_tracker_id is not None and det.confidence >= LPR_LOCK_CONFIDENCE:
                     locked.add(det.vehicle_tracker_id)
 
-        for by_text in votes.values():
-            text, dets = max(by_text.items(), key=lambda kv: (sum(d.confidence for d in kv[1]), len(kv[1])))
-            best = max(dets, key=lambda d: d.confidence)
-            # Merge alternates seen across frames into the winner's top-K list.
-            cand: dict[str, float] = {}
-            for alt_dets in by_text.values():
-                for d in alt_dets:
-                    for t, c in d.candidates:
-                        cand[t] = max(cand.get(t, 0.0), c)
-            cand[text] = max(cand.get(text, 0.0), best.confidence)
-            ranked = sorted(cand.items(), key=lambda kv: (kv[0] != text, -kv[1]))[:LPR_TOP_K]
-            best.candidates = [(t, float(c)) for t, c in ranked]
-            result.plates.append(best)
+        for reads in votes.values():
+            winner = aggregate_plate_reads(reads)
+            if winner is not None:
+                result.plates.append(winner)
         result.plates.sort(key=lambda d: -d.confidence)
         result.elapsed_ms = round((time.monotonic() - started) * 1000)
         result.infer_ms = result.elapsed_ms
@@ -747,6 +872,21 @@ class LicensePlateRecognizer:
         await self._ensure_ready()
         async with self._infer_sem:
             return await asyncio.to_thread(self.analyze_frames_sync, frames)
+
+    async def recognize_frames_voted(
+        self, frames: Iterable[bytes], *, vehicle_region: tuple[float, float, float, float] | None = None,
+    ) -> PlateDetection | None:
+        """Vote JPEG frames of the same vehicle, optionally within a normalized ROI.
+
+        Frames containing multiple detections in the selected region are ambiguous and skipped.
+        For multiple tracked vehicles with moving regions use analyze_frames instead.
+        """
+        reads = []
+        for frame in frames:
+            detections = await self.detect_plates_in_frame(frame, [vehicle_region] if vehicle_region else None)
+            if len(detections) == 1:
+                reads.append(detections[0])
+        return aggregate_plate_reads(reads)
 
     def status(self) -> dict[str, Any]:
         return {
