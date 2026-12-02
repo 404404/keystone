@@ -18,9 +18,10 @@ import numpy as np
 from PIL import Image
 
 from .brand import USER_AGENT
+from .color import classify_person_color, classify_vehicle_color
 from .config import AccelerationConfig
 from .face import DetectedFace
-from .lpr import plate_recognition_attrs
+from .lpr import PlateDetection, plate_recognition_attrs
 from .native_face import build_face_track_attributes, face_mask, link_person_tracker
 from .ort_runtime import create_onnx_session
 
@@ -103,6 +104,7 @@ class Detection:
     box_1000: tuple[int, int, int, int]  # Protect 0..1000 integer [x, y, w, h]
     box_norm: tuple[float, float, float, float]  # [x1, y1, x2, y2] in 0..1
     vehicle_type: str | None = None
+    plate: PlateDetection | None = None
 
 
 def _iou_norm(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
@@ -729,6 +731,8 @@ class _Track:
     best_box_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
     best_box_1000: tuple[int, int, int, int] = (0, 0, 1000, 1000)
     best_frame_bytes: bytes = b""
+    color_wall_ms: int | None = None
+    color: tuple[str, int] | None = None
     anchor_box_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
     last_moved_ms: int = 0
     stationary: bool = False
@@ -755,7 +759,7 @@ class _Track:
     face_seen_ms: int = 0
     face_box_1000: tuple[int, int, int, int] = (0, 0, 0, 0)  # latest face box (live descriptors)
 
-    # License plate (vehicles only, AI Port LPR): best read so far + top-K alternates
+    # Best OCR result for a vehicle or standalone plate track
     plate_text: str = ""
     plate_conf: float = 0.0
     plate_candidates: list[tuple[str, float]] = field(default_factory=list)
@@ -853,9 +857,9 @@ class SmartDetectTracker:
     def set_plate(
         self, tracker_id: int, text: str, confidence: float, candidates: list[tuple[str, float]]
     ) -> bool:
-        """Attach a plate read to a vehicle track if it beats the current one."""
+        """Keep the best OCR result for a vehicle or standalone plate track."""
         tr = self._tracks.get(tracker_id)
-        if tr is None or tr.object_type != "vehicle" or not text:
+        if tr is None or tr.object_type not in {"vehicle", "licensePlate"} or not text:
             return False
         if text == tr.plate_text:
             # Same plate again: keep the best confidence, refresh alternates.
@@ -871,7 +875,7 @@ class SmartDetectTracker:
         return True
 
     def _plate_for(self, tr: _Track) -> str:
-        return tr.plate_text if (self.lpr_enabled and tr.object_type == "vehicle") else ""
+        return tr.plate_text if (self.lpr_enabled and tr.object_type in {"vehicle", "licensePlate"}) else ""
 
     def set_lines(self, lines: list[SmartLine]) -> None:
         """Replace tripwires; keep counts/side state only for lines whose geometry is unchanged."""
@@ -1265,6 +1269,9 @@ class SmartDetectTracker:
                 if det.vehicle_type:
                     tr.vehicle_type = det.vehicle_type
 
+                if det.plate is not None:
+                    self.set_plate(best_tid, det.plate.text, det.plate.confidence, det.plate.candidates)
+
                 if tr.stationary:
                     iou_anchor = _iou_norm(tr.anchor_box_norm, det.box_norm)
                     shift_anchor = _box_center_shift(tr.anchor_box_norm, det.box_norm)
@@ -1350,6 +1357,7 @@ class SmartDetectTracker:
             else:
                 if (
                     det.object_type != "package"
+                    and det.plate is None
                     and box_motion_fn is not None
                     and not box_motion_fn(det.box_norm)
                 ):
@@ -1359,10 +1367,11 @@ class SmartDetectTracker:
                 self._next_id += 1
                 confirmed = (
                     det.object_type == "package"
+                    or det.plate is not None
                     or det.confidence >= self.instant_confirm_conf
                     or self.confirm_hits <= 1
                 )
-                self._tracks[tid] = _Track(
+                tr = _Track(
                     tracker_id=tid,
                     object_type=det.object_type,
                     vehicle_type=det.vehicle_type,
@@ -1383,7 +1392,10 @@ class SmartDetectTracker:
                     anchor_box_norm=det.box_norm,
                     last_moved_ms=wall_ms,
                 )
-                self._observe_geometry(self._tracks[tid], wall_ms)
+                self._tracks[tid] = tr
+                if det.plate is not None:
+                    self.set_plate(tid, det.plate.text, det.plate.confidence, det.plate.candidates)
+                self._observe_geometry(tr, wall_ms)
                 matched_tids.add(tid)
 
         # Expire stale tracks (keep stationary parked tracks across brief occlusions/sleeps)
@@ -1468,6 +1480,9 @@ class SmartDetectTracker:
         ts_val = tr.best_wall_ms if (use_best and tr.best_wall_ms > 0) else wall_ms
         conf_int = max(1, min(99, round(conf_val * 100)))
         attrs: dict[str, Any] = {"color": None, "faceMask": None, "vehicleType": None}
+        if tr.color is not None:
+            name, confidence = tr.color
+            attrs["color"] = {"confidence": confidence, "val": name}
         if tr.object_type == "vehicle" and tr.vehicle_type:
             attrs["vehicleType"] = {"confidence": conf_int, "val": tr.vehicle_type}
         if use_best:
@@ -1535,7 +1550,24 @@ class SmartDetectTracker:
 
     def _descriptors(self, tracks: list[_Track], wall_ms: int, *, use_best: bool = False) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
+        # Several tracks commonly share the same best JPEG. Decode it once per payload
+        # and cache only the small classification result between events.
+        decoded_frame = None
+        rgb = None
         for tr in tracks:
+            if tr.object_type in {"vehicle", "person"} and tr.color_wall_ms != tr.best_wall_ms:
+                tr.color_wall_ms = tr.best_wall_ms
+                tr.color = None
+                if decoded_frame is not tr.best_frame_bytes:
+                    decoded_frame = tr.best_frame_bytes
+                    try:
+                        with Image.open(BytesIO(decoded_frame)) as img:
+                            rgb = img.convert("RGB")
+                    except (OSError, ValueError):
+                        rgb = None
+                if rgb is not None:
+                    classify = classify_vehicle_color if tr.object_type == "vehicle" else classify_person_color
+                    tr.color = classify(rgb, tr.best_box_norm)
             out.append(self._descriptor(tr, wall_ms, use_best=use_best))
             face_desc = self._face_descriptor(tr, wall_ms, use_best=use_best)
             if face_desc is not None:
@@ -1595,6 +1627,7 @@ class SmartDetectTracker:
                 -t.best_conf,
             ),
         )[:4]
+        descriptors = self._descriptors(ranked, wall_ms, use_best=True)
         for tr in ranked:
             if not tr.best_frame_bytes:
                 continue
@@ -1632,11 +1665,14 @@ class SmartDetectTracker:
                 "zone": self._desc_zones(tr),
                 "trackerId": int(tr.tracker_id),
             }
+            if tr.color is not None:
+                name, confidence = tr.color
+                entry["color"] = {"confidence": confidence, "val": name}
             if tr.object_type == "vehicle" and tr.vehicle_type:
                 entry["vehicleType"] = {"confidence": conf_int, "val": tr.vehicle_type}
             if plate:
                 # VehicleRecognizer: matchedName on a vehicle joins smartDetectObjectGroup vehicle_LPR-<PLATE>
-                entry.update(plate_recognition_attrs("vehicle", plate, tr.plate_candidates))
+                entry.update(plate_recognition_attrs(tr.object_type, plate, tr.plate_candidates))
             attr_map[str(tr.tracker_id)] = entry
             self._add_face_leave_entries(tr, entry, snaps, attr_map)
 
@@ -1646,7 +1682,7 @@ class SmartDetectTracker:
             "clockStream": stream_ms,
             "clockStreamRate": 1000,
             "edgeType": "leave",
-            "descriptors": self._descriptors(ranked, wall_ms, use_best=True),
+            "descriptors": descriptors,
             "zonesStatus": self._zones_status(ranked, "leave", use_best=True),
             "linesStatus": self._lines_status(final=True),
             "loiterZonesStatus": self._loiter_zones_status(final=True),

@@ -11,6 +11,7 @@ import hmac
 import json
 import logging
 import math
+import re
 import secrets
 import ssl
 import time
@@ -40,6 +41,7 @@ from .aiport_audio import (
     pcm_s16le_to_float32,
 )
 from .aiport_detector import (
+    Detection,
     MotionGate,
     SmartDetectTracker,
     SmartLine,
@@ -63,7 +65,7 @@ from .config import Config
 from .control import DeviceStateStore
 from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
-from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer
+from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection
 from .ort_runtime import probe_vaapi_device
 from .tls import (
     PinnedTCPConnector,
@@ -119,6 +121,7 @@ class PairedCameraState:
 FACE_SCAN_INTERVAL_S = 1.5
 # AI Port LPR runs at most this often per camera while a vehicle is visible.
 LPR_MIN_INTERVAL_S = 1.5
+LPR_MOTION_INTERVAL_S = 2.5
 SMART_DETECT_TYPES = frozenset({"person", "vehicle", "animal", "package"})
 # Smart detect object types Protect may enable via ChangeSmartDetectSettings objectTypes.
 SMART_DETECT_OBJECT_TYPES = frozenset({"person", "vehicle", "animal", "licensePlate", "package"})
@@ -152,6 +155,27 @@ AUDIO_VAD_BATCH_BYTES = AUDIO_VAD_BATCH_FRAMES * 512 * 2
 AUDIO_VAD_FIRST_READ_TIMEOUT = 15.0  # No PCM at all within this -> treat the mic as silent
 AUDIO_VAD_READ_TIMEOUT = 30.0
 AUDIO_VAD_SILENT_BACKOFFS = (30.0, 60.0)
+
+
+async def _stderr_tail(stream: asyncio.StreamReader) -> bytes:
+    tail = bytearray()
+    while chunk := await stream.read(4096):
+        tail.extend(chunk)
+        del tail[:-4096]
+    return bytes(tail)
+
+
+_NETWORK_FAILURE = re.compile(
+    r"connection (?:refused|reset|timed out|closed|aborted)|timeout|timed out|end of file|"
+    r"i/o error|input/output error|server returned [45]|(?:rtsp|http)[^\n]*\b[45]\d\d\b|"
+    r"method \w+ failed: [45]\d\d|network is unreachable|no route to host|broken pipe|failed to resolve|"
+    r"temporary failure in name resolution|network is down",
+    re.IGNORECASE,
+)
+_HARDWARE_FAILURE = re.compile(
+    r"va-?api|hwaccel|renderd|\bihd|libva|device creation failed|impossible to convert between the formats",
+    re.IGNORECASE,
+)
 
 
 def analyzer_video_filter(detect_fps: float, max_width: int) -> str:
@@ -483,6 +507,8 @@ class AiPortService:
             "smartDetectLoiterZones": True,
             "excludeZone": {"maxZones": 16, "rectangleOnly": False},
             "squareEventThumbnail": True,
+            "fullHdSnapshot": True,
+            "supportAccessLPOnly": True,
             "audio": ["aac"] if has_audio else [],
             "audioCodecs": ["aac"] if has_audio else [],
             "audioStyle": ["nature"],
@@ -1453,16 +1479,15 @@ class AiPortService:
         jpeg_bytes: bytes | None = None
         if filename:
             jpeg_bytes = self.snapshots.get(filename)
-        elif dev_id:
+        else:
             cam = self._cameras.get(dev_id)
-            if cam is not None and cam.latest_frame:
-                jpeg_bytes = cam.latest_frame
-        elif what == "snapshot":
-            # Generic AI Port device thumbnail poll (no filename and no specific camera deviceID)
-            for cam in self._cameras.values():
-                if cam.latest_frame:
+            if not dev_id and what == "snapshot":
+                cam = next((c for c in self._cameras.values() if c.latest_frame), None)
+            if cam is not None:
+                if what == "snapshot" and payload.get("quality") == "max":
+                    jpeg_bytes = await self._source_snapshot(cam)
+                else:
                     jpeg_bytes = cam.latest_frame
-                    break
 
         if not jpeg_bytes:
             LOG.warning("GetRequest miss (what=%s filename=%s deviceID=%s)", what, filename, dev_id)
@@ -1470,6 +1495,25 @@ class AiPortService:
 
         await self._upload_snapshot(uri, jpeg_bytes, filename or "snapshot.jpg")
         return {"status": "ok", "statusCode": 200}
+
+    async def _source_snapshot(self, cam: PairedCameraState) -> bytes | None:
+        """Read one unscaled JPEG on demand, independently of the low-FPS analyzer."""
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.config.ffmpeg_path, "-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp",
+                "-i", cam.stream_url, "-map", "0:v:0", "-frames:v", "1", "-q:v", "2",
+                "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            data, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
+            if proc.returncode == 0 and data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9"):
+                return data
+        except (TimeoutError, OSError):
+            pass
+        finally:
+            await terminate_process(proc)
+        return None
 
     async def _upload_snapshot(self, uri: str, jpeg_bytes: bytes, filename: str) -> None:
         assert self._upload_session is not None
@@ -1910,58 +1954,66 @@ class AiPortService:
         candidates = cam.tracker.lpr_candidates(wall_ms, lock_conf=LPR_LOCK_CONFIDENCE)
         if not candidates:
             return
-        cam.lpr_last_mono = time.monotonic()
         for tid, _box in candidates:
             cam.tracker.note_lpr_attempt(tid)
-        try:
-            plates = await self.lpr.detect_plates_in_frame(
-                frame,
-                [box for _tid, box in candidates],
-                timestamp_ms=wall_ms,
-                vehicle_tracker_ids=[tid for tid, _box in candidates],
-            )
-        except Exception as exc:
-            self.lpr.last_error = f"{type(exc).__name__}: {exc}"
-            LOG.debug("AI Port LPR failed for %s: %s", cam.device_id, exc)
-            return
+        plates = await self._scan_plates(cam, frame, wall_ms, candidates)
         for plate in plates:
             if plate.vehicle_tracker_id is None:
                 continue
             if cam.tracker.set_plate(
                 plate.vehicle_tracker_id, plate.text, plate.confidence, plate.candidates
             ):
-                cam.plates_recognized += 1
-                self.total_plates += 1
-                cam_name = self._camera_name(cam.device_id) or cam.device_id
-                vehicle_label = self.config.vehicles.get(plate.text) or plate.text
-                append_activity(
-                    self.recent_activity,
+                self._record_plate(cam, plate)
+
+    async def _scan_plates(
+        self, cam: PairedCameraState, frame: bytes, wall_ms: int,
+        candidates: list[tuple[int, tuple[float, float, float, float]]],
+    ) -> list[PlateDetection]:
+        assert self.lpr is not None
+        cam.lpr_last_mono = time.monotonic()
+        try:
+            return await self.lpr.detect_plates_in_frame(
+                frame, [box for _, box in candidates] or None, timestamp_ms=wall_ms,
+                vehicle_tracker_ids=[tid for tid, _ in candidates] or None,
+            )
+        except Exception as exc:
+            self.lpr.last_error = f"{type(exc).__name__}: {exc}"
+            LOG.debug("AI Port LPR failed for %s: %s", cam.device_id, exc)
+            return []
+
+    def _record_plate(self, cam: PairedCameraState, plate: PlateDetection) -> None:
+        cam.plates_recognized += 1
+        self.total_plates += 1
+        cam_name = self._camera_name(cam.device_id) or cam.device_id
+        vehicle_label = self.config.vehicles.get(plate.text) or plate.text
+        append_activity(
+            self.recent_activity,
+            {
+                "kind": "lpr",
+                "source": "aiport",
+                "cameraId": cam.device_id,
+                "cameraName": cam_name,
+                "identities": [
                     {
-                        "kind": "lpr",
-                        "source": "aiport",
-                        "cameraId": cam.device_id,
-                        "cameraName": cam_name,
-                        "identities": [
-                            {
-                                "name": vehicle_label,
-                                "source": "lpr",
-                                "kind": "vehicle",
-                                "plate": plate.text,
-                                "similarity": round(plate.confidence, 4),
-                            }
-                        ],
-                        "plates": {"plates": [plate.to_dict()]},
-                        "description": f"AI Port read plate {plate.text} ({round(plate.confidence * 100)}%)",
-                    },
-                    thumb_jpeg=plate.crop_jpeg or None,
-                )
-                LOG.info(
-                    "AI Port LPR cam=%s vehicle=%d plate=%s conf=%.2f",
-                    cam.device_id,
-                    plate.vehicle_tracker_id,
-                    plate.text,
-                    plate.confidence,
-                )
+                        "name": vehicle_label,
+                        "source": "lpr",
+                        "kind": "vehicle",
+                        "plate": plate.text,
+                        "similarity": round(plate.confidence, 4),
+                    }
+                ],
+                "plates": {"plates": [plate.to_dict()]},
+                "description": f"AI Port read plate {plate.text} ({round(plate.confidence * 100)}%)",
+            },
+            thumb_jpeg=plate.crop_jpeg or None,
+        )
+        LOG.info(
+            "AI Port LPR cam=%s vehicle=%s plate=%s conf=%.2f",
+            cam.device_id,
+            plate.vehicle_tracker_id,
+            plate.text,
+            plate.confidence,
+        )
 
     def _should_use_vaapi(self, cam: PairedCameraState) -> bool:
         if cam.vaapi_disabled:
@@ -2073,6 +2125,7 @@ class AiPortService:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
         backoff = 1.0
         motion_gate = MotionGate(threshold=self.config.aiport.motion_threshold)
+        zero_frame_failures = 0
         baseline_seeded = False
         assert cam.tracker is not None
 
@@ -2081,7 +2134,10 @@ class AiPortService:
             use_vaapi = self._should_use_vaapi(cam)
             cam.vaapi_active = use_vaapi
             frames_this_run = 0
-            immediate_retry = False
+            stderr_task = None
+            failure = ""
+            network_timeout = False
+            rc = None
             try:
                 args = build_analyzer_ffmpeg_args(
                     ffmpeg_path=self.config.ffmpeg_path,
@@ -2093,15 +2149,18 @@ class AiPortService:
                 proc = await asyncio.create_subprocess_exec(
                     *args,
                     stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
                 )
                 assert proc.stdout is not None
+                if (stderr := getattr(proc, "stderr", None)) is not None:
+                    stderr_task = asyncio.create_task(_stderr_tail(stderr))
                 buf = bytearray()
                 last_forced_infer = 0.0
 
                 while self._cameras.get(cam.device_id) is cam:
                     chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=30.0)
                     if not chunk:
+                        rc = await asyncio.wait_for(proc.wait(), timeout=2.0)
                         break
                     buf.extend(chunk)
                     while True:
@@ -2162,7 +2221,23 @@ class AiPortService:
                             now_mono,
                             has_motion=has_motion,
                         )
-                        all_dets = dets + pkg_dets if pkg_dets else dets
+                        all_dets = dets + pkg_dets
+
+                        has_vehicle = any(d.object_type == "vehicle" for d in dets)
+                        if (
+                            not has_vehicle
+                            and has_motion
+                            and self._lpr_ready_for(cam)
+                            and now_mono - cam.lpr_last_mono >= LPR_MOTION_INTERVAL_S
+                        ):
+                            for plate in await self._scan_plates(cam, frame, wall_ms, []):
+                                det = Detection(
+                                    "licensePlate", plate.det_score, plate.box_1000,
+                                    plate.box_norm, plate=plate,
+                                )
+                                if cam.tracker.matches_zone(det):
+                                    all_dets.append(det)
+                                    self._record_plate(cam, plate)
 
                         events = cam.tracker.update(
                             all_dets,
@@ -2203,48 +2278,44 @@ class AiPortService:
                                     )
                         if (
                             now_mono - cam.lpr_last_mono >= LPR_MIN_INTERVAL_S
-                            and any(d.object_type == "vehicle" for d in dets)
+                            and has_vehicle
                             and self._lpr_ready_for(cam)
                         ):
                             await self._run_lpr(cam, frame, wall_ms)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if use_vaapi and frames_this_run == 0:
-                    cam.vaapi_disabled = True
-                    cam.vaapi_active = False
-                    immediate_retry = True
-                    LOG.warning(
-                        "AI Port VA-API decode failed for %s (%s) with 0 frames decoded; "
-                        "disabling VA-API for this camera and retrying with software decode",
-                        cam.device_id,
-                        redact_credentials(str(exc)),
-                    )
-                else:
-                    LOG.warning(
-                        "AI Port analyzer for %s interrupted (%s); retrying in %.0fs",
-                        cam.device_id,
-                        redact_credentials(str(exc)),
-                        backoff,
-                    )
-                    backoff = min(15.0, backoff * 2)
+                failure = str(exc)
+                network_timeout = isinstance(exc, (TimeoutError, ConnectionError))
+                LOG.warning(
+                    "AI Port analyzer for %s interrupted (%s)", cam.device_id, redact_credentials(failure)
+                )
             finally:
                 await terminate_process(proc)
-            if (
-                use_vaapi
-                and frames_this_run == 0
-                and not cam.vaapi_disabled
-                and self._cameras.get(cam.device_id) is cam
-            ):
-                cam.vaapi_disabled = True
-                cam.vaapi_active = False
-                immediate_retry = True
-                rc = proc.returncode if proc is not None else None
-                LOG.warning(
-                    "AI Port VA-API ffmpeg exited (rc=%s) with 0 frames decoded for %s; "
-                    "disabling VA-API for this camera and retrying with software decode",
-                    rc,
-                    cam.device_id,
-                )
-            if self._cameras.get(cam.device_id) is cam and not immediate_retry:
-                await asyncio.sleep(backoff)
+                if stderr_task is not None:
+                    tail = await stderr_task
+                    failure += " " + tail.decode(errors="replace")
+
+            if self._cameras.get(cam.device_id) is not cam:
+                break
+            # A stream URL (including a camera name or credentials) is not diagnostic text.
+            diagnostic = re.sub(r"\w+://\S+", "", failure).strip()
+            ffmpeg_failed = proc is None or rc not in (None, 0)
+            local_error = ffmpeg_failed and diagnostic and not (
+                network_timeout or _NETWORK_FAILURE.search(diagnostic)
+            )
+            if use_vaapi and local_error:
+                zero_frame_failures = zero_frame_failures + 1 if frames_this_run == 0 else 0
+                if _HARDWARE_FAILURE.search(diagnostic) or zero_frame_failures >= 3:
+                    cam.vaapi_disabled = True
+                    cam.vaapi_active = False
+                    LOG.warning(
+                        "AI Port analyzer disabling VA-API for %s after ffmpeg failure (rc=%s)",
+                        cam.device_id, rc,
+                    )
+                    continue
+            else:
+                zero_frame_failures = 0
+            await asyncio.sleep(backoff)
+            if frames_this_run == 0:
+                backoff = min(15.0, backoff * 2)

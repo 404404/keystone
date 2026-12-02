@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import socket
 import ssl
+import sys
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import aiohttp
+import pytest
 from aiohttp import web
 from PIL import Image
 
-from keystone.aiport import AiPortService
+from keystone import aiport
+from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_detector import (
     Detection,
     MotionGate,
@@ -28,6 +34,7 @@ from keystone.aiport_flv import (
 )
 from keystone.config import Config
 from keystone.discovery import build_discovery_response, parse_discovery_query
+from keystone.lpr import PlateDetection
 from keystone.tls import (
     build_server_ssl_context,
     cert_fingerprint_sha256,
@@ -981,3 +988,192 @@ async def test_aiport_change_video_settings_keeps_multichannel_sinks_alive(tmp_p
         assert cam.relay is None
     finally:
         await svc._stop_camera_pipelines(cam)
+
+
+def _analyzer_camera(tmp_path, lpr=None):
+    cfg = Config(state_dir=tmp_path)
+    cfg.aiport.enabled = True
+    cfg.lpr.enabled = cfg.lpr.native_protect = True
+    cfg.acceleration.ffmpeg_hwaccel = "vaapi"
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector(), lpr=lpr)
+    cam = PairedCameraState(device_id="GATE", stream_url="rtsp://localhost/gate")
+    cam.tracker = SmartDetectTracker(device_id=cam.device_id, snapshots=svc.snapshots)
+    svc._cameras[cam.device_id] = cam
+    return svc, cam
+
+
+async def test_stderr_retains_only_last_4k():
+    stream = asyncio.StreamReader()
+    stream.feed_data(b"a" * 12000 + b"end")
+    stream.feed_eof()
+    assert await aiport._stderr_tail(stream) == b"a" * 4093 + b"end"
+
+
+@pytest.mark.parametrize(
+    ("diagnostics", "expected"),
+    [
+        (
+            [
+                "Connection refused",
+                "RTSP timeout",
+                "Server returned 503",
+                "I/O error",
+                "End of file",
+                "rtsp://camera/vaapi: Connection reset by peer",
+            ],
+            True,
+        ),
+        (["Invalid decoder"] * 2 + ["Server returned 401"] + ["Invalid decoder"] * 2, True),
+        (["Invalid decoder"] * 3, False),
+        (["Invalid decoder"] * 2 + ["READ_TIMEOUT"] + ["Invalid decoder"] * 2, True),
+        (["Cannot load libva"], False),
+        (["/dev/dri/renderD128 unavailable"], False),
+        (["Device creation failed"], False),
+        (["Impossible to convert between the formats"], False),
+        (["Failed to initialise VAAPI"], False),
+        (["Invalid decoder"] * 2 + ["FRAME"] + ["Invalid decoder"] * 2, True),
+        (["CLEAN_EOF"] * 3, True),
+    ],
+)
+async def test_analyzer_vaapi_reconnect_policy(tmp_path, monkeypatch, diagnostics, expected):
+    svc, cam = _analyzer_camera(tmp_path)
+    launch = asyncio.create_subprocess_exec
+    hw = []
+    script = (
+        "import os, sys; "
+        "os.write(2, b' ' * 150000 + sys.argv[1].encode()); "
+        "os.write(1, bytes.fromhex(sys.argv[2])); sys.exit(int(sys.argv[3]))"
+    )
+
+    async def fake_exec(*args, **kwargs):
+        hw.append("-hwaccel" in args)
+        if len(hw) > len(diagnostics):
+            svc._cameras.clear()
+            raise OSError("test finished")
+        msg = diagnostics[len(hw) - 1]
+        if msg == "READ_TIMEOUT":
+            raise TimeoutError
+        jpeg = _make_jpeg().hex() if msg == "FRAME" else ""
+        return await launch(
+            sys.executable,
+            "-c",
+            script,
+            msg,
+            jpeg,
+            "0" if msg in {"FRAME", "CLEAN_EOF"} else "1",
+            **kwargs,
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=10)
+    assert hw == [True] * len(diagnostics) + [expected]
+    assert cam.vaapi_disabled is (not expected)
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+async def test_max_snapshot_upload_preserves_source_resolution(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.latest_frame = _make_jpeg()
+    payload = {"deviceID": cam.device_id, "uri": "https://localhost/upload", "what": "snapshot"}
+    upload = AsyncMock()
+    monkeypatch.setattr(svc, "_upload_snapshot", upload)
+    launch = asyncio.create_subprocess_exec
+
+    async def synthetic_source(*args, **kwargs):
+        start = args.index("-rtsp_transport")
+        assert args[start : start + 4] == ("-rtsp_transport", "tcp", "-i", cam.stream_url)
+        return await launch(
+            *args[:start],
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=1920x1080",
+            *args[start + 4 :],
+            **kwargs,
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", synthetic_source)
+    assert svc._features_payload()["fullHdSnapshot"] is True
+    assert svc._features_payload()["supportAccessLPOnly"] is True
+    reply = await svc._handle_get_request({**payload, "quality": "max"})
+    assert reply["statusCode"] == 200
+    with Image.open(BytesIO(upload.await_args.args[1])) as image:
+        assert image.format == "JPEG" and image.size == (1920, 1080)
+        image.load()
+    await svc._handle_get_request({**payload, "quality": "medium"})
+    assert upload.await_args.args[1] == cam.latest_frame
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_analyzer_motion_only_lpr_emits_plate_and_throttles(tmp_path, monkeypatch, enabled):
+    plate = PlateDetection(
+        "ABC123", 0.93, 0.95, (0, 0.4, 0.2, 0.5), (0, 400, 200, 100), candidates=[("ABC123", 0.93)]
+    )
+    reads = AsyncMock(side_effect=[[plate], []])
+    svc, cam = _analyzer_camera(tmp_path, SimpleNamespace(ready=True, detect_plates_in_frame=reads))
+    svc._handle_smart_detect_settings(
+        {"deviceID": cam.device_id, "objectTypes": ["licensePlate"] if enabled else []}
+    )
+    send = AsyncMock()
+    monkeypatch.setattr(svc, "_send_msg", send)
+    now = 100
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+    # Baseline, moving edge (plate), more motion within cooldown, motion after cooldown,
+    # then a static frame late enough to close the event but never eligible for a scan.
+    frames = iter([(100, "black"), (101, "red"), (102, "green"), (104, "blue"), (109, "blue")])
+
+    async def next_frame(_size):
+        nonlocal now
+        item = next(frames, None)
+        if item is None:
+            svc._cameras.clear()
+            return b""
+        now, color = item
+        return _make_jpeg(color)
+
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=next_frame),
+        stderr=None,
+        returncode=0,
+        wait=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    await svc._analyze_camera_loop(cam)
+    assert reads.await_count == (2 if enabled else 0)
+    if enabled:
+        assert [call.kwargs["timestamp_ms"] for call in reads.await_args_list] == [101000, 104000]
+        assert all(call.args[1] is None for call in reads.await_args_list)
+        events = [call.args[1] for call in send.await_args_list]
+        assert events[0]["descriptors"][0]["objectType"] == "licensePlate"
+        assert events[0]["descriptors"][0]["name"] == "ABC123"
+        assert events[-1]["edgeType"] == "leave"
+        (snapshot,) = events[-1]["smartDetectSnapshots"]
+        assert snapshot["smartDetectSnapshotName"] == "ABC123"
+        attrs = events[-1]["trackerIDAttrMap"][str(snapshot["trackerID"])]
+        assert attrs["matchedName"] == "ABC123" and attrs["objectType"] == "licensePlate"
+        assert cam.plates_recognized == 1
+    else:
+        send.assert_not_awaited()
+
+
+async def test_max_snapshot_failed_capture_does_not_upload_cached_thumbnail(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.latest_frame = _make_jpeg()
+    proc = SimpleNamespace(
+        communicate=AsyncMock(return_value=(b"partial JPEG", None)), returncode=1
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    upload = AsyncMock()
+    monkeypatch.setattr(svc, "_upload_snapshot", upload)
+    reply = await svc._handle_get_request(
+        {
+            "deviceID": cam.device_id,
+            "quality": "max",
+            "what": "snapshot",
+            "uri": "https://localhost/u",
+        }
+    )
+    assert reply["statusCode"] == 404
+    upload.assert_not_awaited()
