@@ -816,3 +816,83 @@ async def test_aiport_vaapi_exception_with_zero_frames_falls_back(
     assert "-hwaccel" not in captured_cmds[1]
     assert cam.vaapi_disabled is True
     assert "disabling VA-API" in caplog.text
+
+
+def test_clip_embedder_falls_back_to_cpu_when_openvino_outputs_non_finite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import numpy as np
+
+    class _FakeInput:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _FakeSess:
+        def __init__(self, name: str, finite: bool) -> None:
+            self._name = name
+            self._finite = finite
+
+        def get_inputs(self) -> list[_FakeInput]:
+            return [_FakeInput(self._name)]
+
+        def run(self, _out: Any, _feed: dict[str, Any]) -> list[np.ndarray]:
+            val = 1.0 if self._finite else float("nan")
+            return [np.full((1, 768), val, dtype=np.float32)]
+
+    calls: list[tuple[str, bool]] = []
+
+    def fake_create(
+        _path: Any,
+        *,
+        threads: int = 1,
+        acceleration: Any = None,
+        allow_openvino: bool = True,
+        label: str = "",
+    ) -> tuple[_FakeSess, str]:
+        calls.append((label, allow_openvino))
+        in_name = "pixel_values" if "vision" in label else "input_ids"
+        if allow_openvino:
+            return _FakeSess(in_name, finite=False), "OpenVINOExecutionProvider(GPU)"
+        return _FakeSess(in_name, finite=True), "CPUExecutionProvider"
+
+    class _FakeTokenizer:
+        def no_padding(self) -> None:
+            pass
+
+        def enable_truncation(self, _n: int) -> None:
+            pass
+
+    model_dir = tmp_path / "clip"
+    (model_dir / "onnx").mkdir(parents=True)
+    (model_dir / "tokenizer.json").write_text("{}")
+    (model_dir / "onnx" / "vision_model_int8.onnx").write_bytes(b"v")
+    (model_dir / "onnx" / "text_model_int8.onnx").write_bytes(b"t")
+
+    monkeypatch.setattr("keystone.embedder.create_onnx_session", fake_create)
+    monkeypatch.setattr("tokenizers.Tokenizer.from_file", staticmethod(lambda _p: _FakeTokenizer()))
+
+    from keystone.config import EmbeddingsConfig
+    from keystone.embedder import ClipOnnxEmbedder
+
+    emb = ClipOnnxEmbedder(
+        EmbeddingsConfig(
+            model_dir=str(model_dir),
+            quantization="int8",
+            lazy_text_model=False,
+            auto_download=False,
+        ),
+        acceleration=AccelerationConfig(provider="openvino", openvino_device="GPU"),
+    )
+    with caplog.at_level(logging.WARNING):
+        emb._ensure_and_load_sync()
+
+    assert calls == [
+        ("clip:vision", True),
+        ("clip:vision", False),
+        ("clip:text", True),
+        ("clip:text", False),
+    ]
+    assert emb.active_provider == "CPUExecutionProvider"
+    assert emb.text_active_provider == "CPUExecutionProvider"
+    assert emb._openvino_device is None
+    assert "produced non-finite output" in caplog.text
