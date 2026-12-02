@@ -465,6 +465,243 @@ def parse_protect_zones(raw_zones: Any) -> list[SmartZone]:
     return sorted(parsed, key=lambda z: z.zone_id)
 
 
+LINE_DIRECTIONS = ("A2B", "B2A", "none")
+DEFAULT_LOITER_TRIGGER_MS = 5_000
+MIN_LOITER_TRIGGER_MS = 1_000
+MAX_LOITER_TRIGGER_MS = 3_600_000
+
+
+def _cross(ox: float, oy: float, ax: float, ay: float, bx: float, by: float) -> float:
+    """Z component of (A - O) x (B - O)."""
+    return (ax - ox) * (by - oy) - (ay - oy) * (bx - ox)
+
+
+def segments_intersect(
+    a: tuple[float, float],
+    b: tuple[float, float],
+    c: tuple[float, float],
+    d: tuple[float, float],
+) -> bool:
+    """True when finite segment a-b intersects finite segment c-d (touching endpoints counts)."""
+    d1 = _cross(c[0], c[1], d[0], d[1], a[0], a[1])
+    d2 = _cross(c[0], c[1], d[0], d[1], b[0], b[1])
+    d3 = _cross(a[0], a[1], b[0], b[1], c[0], c[1])
+    d4 = _cross(a[0], a[1], b[0], b[1], d[0], d[1])
+    if ((d1 > 0 and d2 < 0) or (d1 < 0 and d2 > 0)) and (
+        (d3 > 0 and d4 < 0) or (d3 < 0 and d4 > 0)
+    ):
+        return True
+
+    def _on_seg(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> bool:
+        return min(p[0], q[0]) <= r[0] <= max(p[0], q[0]) and min(p[1], q[1]) <= r[1] <= max(p[1], q[1])
+
+    return (
+        (d1 == 0 and _on_seg(c, d, a))
+        or (d2 == 0 and _on_seg(c, d, b))
+        or (d3 == 0 and _on_seg(a, b, c))
+        or (d4 == 0 and _on_seg(a, b, d))
+    )
+
+
+def _finite_floats(values: list[Any]) -> list[float] | None:
+    try:
+        out = [float(v) for v in values]
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in out):
+        return None
+    return out
+
+
+def _parse_object_types(raw: Any) -> set[str] | None:
+    if isinstance(raw, list):
+        return {str(t) for t in raw if isinstance(t, str)}
+    return None
+
+
+@dataclass
+class SmartLine:
+    """Protect line-crossing tripwire in 0..1000 camera coordinates.
+
+    ``point_a`` is any point on Side A (Protect sends midpoint + perpendicular). A2B means an object
+    moved from the half-plane containing ``point_a`` to the opposite one.
+    """
+
+    line_id: int
+    p1: tuple[float, float]
+    p2: tuple[float, float]
+    point_a: tuple[float, float]
+    direction: str = "none"  # "A2B" | "B2A" | "none" (both)
+    object_types: set[str] | None = None
+    sensitivity: int = 50
+
+    @property
+    def length(self) -> float:
+        return math.hypot(self.p2[0] - self.p1[0], self.p2[1] - self.p1[1])
+
+    def signed_distance(self, px: float, py: float) -> float:
+        """Signed perpendicular distance (0..1000 units) of P from the infinite line P1->P2."""
+        length = self.length
+        if length <= 0:
+            return 0.0
+        return _cross(self.p1[0], self.p1[1], self.p2[0], self.p2[1], px, py) / length
+
+    @property
+    def side_a(self) -> int:
+        return 1 if self.signed_distance(*self.point_a) > 0 else -1
+
+    def accepts(self, object_type: str) -> bool:
+        return self.object_types is None or object_type in self.object_types
+
+    def allows(self, direction: str) -> bool:
+        return self.direction == "none" or self.direction == direction
+
+
+def default_point_a(p1: tuple[float, float], p2: tuple[float, float]) -> tuple[float, float]:
+    """Midpoint offset along the left-hand perpendicular of P1->P2 (used when Protect omits PointA)."""
+    mx, my = (p1[0] + p2[0]) / 2.0, (p1[1] + p2[1]) / 2.0
+    dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+    length = math.hypot(dx, dy) or 1.0
+    offset = 50.0
+    return (mx - dy / length * offset, my + dx / length * offset)
+
+
+def _normalize_direction(raw: Any) -> str:
+    val = str(raw or "").strip()
+    upper = val.upper()
+    if upper in {"A2B", "B2A"}:
+        return upper
+    return "none"
+
+
+def parse_protect_lines(raw_lines: Any) -> list[SmartLine]:
+    """Parse Protect smartDetectSettings ``lines`` map into SmartLine tripwires (skips malformed)."""
+    if not isinstance(raw_lines, dict):
+        return []
+    parsed: list[SmartLine] = []
+    for key, val in raw_lines.items():
+        if not isinstance(val, dict):
+            continue
+        try:
+            lid = int(key)
+        except (ValueError, TypeError):
+            continue
+        coord = val.get("coord")
+        if not isinstance(coord, list) or len(coord) not in (4, 6):
+            continue
+        nums = _finite_floats(coord)
+        if nums is None:
+            continue
+        p1, p2 = (nums[0], nums[1]), (nums[2], nums[3])
+        if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) < 1e-6:
+            continue
+        line = SmartLine(
+            line_id=lid,
+            p1=p1,
+            p2=p2,
+            point_a=default_point_a(p1, p2),
+            direction=_normalize_direction(val.get("crosslineDirection")),
+            object_types=_parse_object_types(val.get("objectTypes")),
+        )
+        if len(nums) == 6 and abs(line.signed_distance(nums[4], nums[5])) > 1e-6:
+            line.point_a = (nums[4], nums[5])
+        sens = val.get("sensitivity")
+        if isinstance(sens, (int, float)) and not isinstance(sens, bool):
+            line.sensitivity = int(sens)
+        parsed.append(line)
+    return sorted(parsed, key=lambda ln: ln.line_id)
+
+
+@dataclass
+class SmartLoiterZone:
+    """Protect loitering zone polygon (0..1000) with per-object-type dwell trigger times in ms."""
+
+    zone_id: int
+    polygon: list[tuple[float, float]]
+    object_types: set[str] | None = None
+    trigger_ms: dict[str, int] = field(default_factory=dict)
+    default_trigger_ms: int = DEFAULT_LOITER_TRIGGER_MS
+    sensitivity: int = 50
+
+    def accepts(self, object_type: str) -> bool:
+        return self.object_types is None or object_type in self.object_types
+
+    def trigger_ms_for(self, object_type: str) -> int:
+        return self.trigger_ms.get(object_type, self.default_trigger_ms)
+
+    def contains(self, px: float, py: float) -> bool:
+        return point_in_polygon(px, py, self.polygon)
+
+
+def _clamp_trigger_ms(raw: Any) -> int | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        return None
+    return int(min(MAX_LOITER_TRIGGER_MS, max(MIN_LOITER_TRIGGER_MS, raw)))
+
+
+def _parse_loiter_triggers(raw: Any) -> dict[str, int]:
+    """Accept Protect's Object.assign({}, [...]) dict-of-dicts, a plain list, or {type: ms}."""
+    items: list[Any]
+    if isinstance(raw, dict):
+        items = list(raw.values()) if all(isinstance(v, dict) for v in raw.values()) else [
+            {"objectType": k, "loiterTriggerTime": v} for k, v in raw.items()
+        ]
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        return {}
+    out: dict[str, int] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        obj_type = item.get("objectType")
+        if not isinstance(obj_type, str):
+            continue
+        raw_ms = item.get("loiterTriggerTime", item.get("triggerTime"))
+        ms = _clamp_trigger_ms(raw_ms)
+        if ms is not None:
+            out[obj_type] = ms
+    return out
+
+
+def parse_protect_loiter_zones(raw_zones: Any) -> list[SmartLoiterZone]:
+    """Parse Protect smartDetectSettings ``loiterZones`` map into SmartLoiterZone polygons."""
+    if not isinstance(raw_zones, dict):
+        return []
+    parsed: list[SmartLoiterZone] = []
+    for key, val in raw_zones.items():
+        if not isinstance(val, dict):
+            continue
+        try:
+            zid = int(key)
+        except (ValueError, TypeError):
+            continue
+        coord = val.get("coord")
+        if not isinstance(coord, list) or len(coord) < 6 or len(coord) % 2 != 0:
+            continue
+        nums = _finite_floats(coord)
+        if nums is None:
+            continue
+        polygon = [(nums[i], nums[i + 1]) for i in range(0, len(nums), 2)]
+        raw_triggers = val.get("loiterTriggerTimeMaps")
+        if raw_triggers is None:
+            raw_triggers = val.get("loiterTriggers")
+        zone = SmartLoiterZone(
+            zone_id=zid,
+            polygon=polygon,
+            object_types=_parse_object_types(val.get("objectTypes")),
+            trigger_ms=_parse_loiter_triggers(raw_triggers),
+        )
+        default_ms = _clamp_trigger_ms(val.get("loiterTriggerTime", val.get("triggerTime")))
+        if default_ms is not None:
+            zone.default_trigger_ms = default_ms
+        sens = val.get("sensitivity")
+        if isinstance(sens, (int, float)) and not isinstance(sens, bool):
+            zone.sensitivity = int(sens)
+        parsed.append(zone)
+    return sorted(parsed, key=lambda z: z.zone_id)
+
+
 @dataclass
 class _Track:
     tracker_id: int
@@ -489,6 +726,30 @@ class _Track:
     stationary: bool = False
     wake_hits: int = 0
     missed_frames: int = 0
+    # Line crossing state (0..1000 coords): committed side (+1/-1) and the anchor where it was committed
+    line_side: dict[int, int] = field(default_factory=dict)
+    line_side_pt: dict[int, tuple[float, float]] = field(default_factory=dict)
+    line_last_cross_ms: dict[int, int] = field(default_factory=dict)
+    pending_crossings: list[tuple[int, str]] = field(default_factory=list)
+    lines_active: set[int] = field(default_factory=set)  # lines crossed and still reported open
+    lines_crossed: set[int] = field(default_factory=set)  # every line crossed during this track's life
+    # Loitering state: zone -> dwell start ms (continuous inside), zone -> trigger ms (actively loitering)
+    loiter_entered: dict[int, int] = field(default_factory=dict)
+    loitering: dict[int, int] = field(default_factory=dict)
+    loiter_hit: set[int] = field(default_factory=set)
+    idle_since_ms: int = 0
+
+    def reset_geometry(self) -> None:
+        self.line_side.clear()
+        self.line_side_pt.clear()
+        self.line_last_cross_ms.clear()
+        self.pending_crossings.clear()
+        self.lines_active.clear()
+        self.lines_crossed.clear()
+        self.loiter_entered.clear()
+        self.loitering.clear()
+        self.loiter_hit.clear()
+        self.idle_since_ms = 0
 
 
 @dataclass
@@ -512,6 +773,10 @@ class SmartDetectTracker:
     wake_shift: float = 0.05
     stationary_expire_frames: int = 5
     stationary_expire_ms: int = 15_000
+    lines: list[SmartLine] = field(default_factory=list)
+    loiter_zones: list[SmartLoiterZone] = field(default_factory=list)
+    line_hysteresis: float = 6.0  # 0..1000 units an anchor must clear the line by to commit a side
+    line_cooldown_ms: int = 1_500  # per-track per-line minimum gap between counted crossings
 
     _next_id: int = 1000
     _tracks: dict[int, _Track] = field(default_factory=dict)
@@ -519,6 +784,45 @@ class SmartDetectTracker:
     _event_started_ms: int = 0
     _event_tracks: dict[int, _Track] = field(default_factory=dict)
     _last_moving_ms: int = 0
+    # Per line -> per objectType -> [cumulative A2B, cumulative B2A]
+    _line_counts: dict[int, dict[str, list[int]]] = field(default_factory=dict)
+    # Per line -> per objectType -> [A2B add, B2A add] not yet reported
+    _line_deltas: dict[int, dict[str, list[int]]] = field(default_factory=dict)
+    _line_open: set[int] = field(default_factory=set)
+    _line_level: dict[int, int] = field(default_factory=dict)
+    _loiter_open: set[int] = field(default_factory=set)
+    _loiter_level: dict[int, int] = field(default_factory=dict)
+
+    def set_lines(self, lines: list[SmartLine]) -> None:
+        """Replace tripwires; keep counts/side state only for lines whose geometry is unchanged."""
+        old = {ln.line_id: ln for ln in self.lines}
+        new = {ln.line_id: ln for ln in lines}
+        changed = {lid for lid in old if lid not in new or old[lid] != new[lid]}
+        self.lines = list(lines)
+        for lid in changed:
+            self._line_counts.pop(lid, None)
+            self._line_deltas.pop(lid, None)
+            self._line_open.discard(lid)
+            self._line_level.pop(lid, None)
+            for tr in self._tracks.values():
+                tr.line_side.pop(lid, None)
+                tr.line_side_pt.pop(lid, None)
+                tr.line_last_cross_ms.pop(lid, None)
+                tr.lines_active.discard(lid)
+                tr.pending_crossings = [pc for pc in tr.pending_crossings if pc[0] != lid]
+
+    def set_loiter_zones(self, zones: list[SmartLoiterZone]) -> None:
+        """Replace loiter zones; dwell timers survive only for zones whose definition is unchanged."""
+        old = {z.zone_id: z for z in self.loiter_zones}
+        new = {z.zone_id: z for z in zones}
+        changed = {zid for zid in old if zid not in new or old[zid] != new[zid]}
+        self.loiter_zones = list(zones)
+        for zid in changed:
+            self._loiter_open.discard(zid)
+            self._loiter_level.pop(zid, None)
+            for tr in self._tracks.values():
+                tr.loiter_entered.pop(zid, None)
+                tr.loitering.pop(zid, None)
 
     @property
     def active(self) -> bool:
@@ -530,7 +834,7 @@ class SmartDetectTracker:
             return
         for det in detections:
             zids = self._matching_zones(det)
-            if not zids:
+            if not zids and not self._line_or_loiter_eligible(det):
                 continue
             tid = self._next_id
             self._next_id += 1
@@ -575,6 +879,207 @@ class SmartDetectTracker:
                 matched.append(z.zone_id)
         return matched
 
+    @staticmethod
+    def _anchors(box_norm: tuple[float, float, float, float]) -> tuple[tuple[float, float], tuple[float, float]]:
+        """(bottom-center ground anchor, box center) in Protect 0..1000 coordinates."""
+        x1, y1, x2, y2 = box_norm
+        cx = (x1 + x2) * 500.0
+        return (cx, min(1000.0, y2 * 1000.0)), (cx, (y1 + y2) * 500.0)
+
+    def _excluded(self, det: Detection) -> bool:
+        x, y, w, h = det.box_1000
+        cx, cy = x + w * 0.5, y + h * 0.5
+        for ez in self.exclude_zones:
+            if ez.object_types is not None and det.object_type not in ez.object_types:
+                continue
+            if len(ez.polygon) >= 3 and point_in_polygon(cx, cy, ez.polygon):
+                return True
+        return False
+
+    def _line_or_loiter_eligible(self, det: Detection) -> bool:
+        """Detections outside smart zones are still tracked when a tripwire/loiter zone could use them."""
+        if not self.lines and not self.loiter_zones:
+            return False
+        if det.object_type not in self.allowed_types or self._excluded(det):
+            return False
+        if any(ln.accepts(det.object_type) for ln in self.lines):
+            return True
+        (bx, by), (cx, cy) = self._anchors(det.box_norm)
+        return any(
+            z.accepts(det.object_type) and (z.contains(bx, by) or z.contains(cx, cy))
+            for z in self.loiter_zones
+        )
+
+    def _observe_geometry(self, tr: _Track, wall_ms: int) -> None:
+        """Update loiter dwell timers and line-crossing side state from the track's current box."""
+        (ax, ay), (cx, cy) = self._anchors(tr.box_norm)
+
+        inside = {
+            z.zone_id
+            for z in self.loiter_zones
+            if z.accepts(tr.object_type) and (z.contains(ax, ay) or z.contains(cx, cy))
+        }
+        for zid in list(tr.loiter_entered):
+            if zid not in inside:
+                del tr.loiter_entered[zid]
+                tr.loitering.pop(zid, None)
+        for zid in inside:
+            tr.loiter_entered.setdefault(zid, wall_ms)
+
+        for ln in self.lines:
+            if not ln.accepts(tr.object_type):
+                continue
+            lid = ln.line_id
+            dist = ln.signed_distance(ax, ay)
+            if abs(dist) < self.line_hysteresis:
+                continue  # inside the jitter band: keep the previously committed side
+            side = 1 if dist > 0 else -1
+            prev = tr.line_side.get(lid)
+            if prev is not None and prev != side:
+                last_cross = tr.line_last_cross_ms.get(lid)
+                if last_cross is not None and wall_ms - last_cross < self.line_cooldown_ms:
+                    continue  # bounce right after a crossing: keep committed side, count nothing
+                if segments_intersect(tr.line_side_pt[lid], (ax, ay), ln.p1, ln.p2):
+                    direction = "A2B" if prev == ln.side_a else "B2A"
+                    tr.pending_crossings.append((lid, direction))
+                    tr.line_last_cross_ms[lid] = wall_ms
+            tr.line_side[lid] = side
+            tr.line_side_pt[lid] = (ax, ay)
+
+    def _may_go_stationary(self, tr: _Track, wall_ms: int) -> bool:
+        """Stationary suppression is deferred while a track is dwelling in an eligible loiter zone.
+
+        Before every entered loiter zone has triggered the track can never go stationary. After the
+        trigger it needs a full stationary_timeout of stillness measured from the trigger, so a
+        loitering person stays reported while a frozen object (parked car) gets one alert then goes quiet.
+        """
+        if not tr.loiter_entered:
+            return True
+        if any(zid not in tr.loitering for zid in tr.loiter_entered):
+            return False
+        last_trigger = max(tr.loitering.values())
+        return wall_ms - max(tr.last_moved_ms, last_trigger) >= self.stationary_timeout_ms
+
+    def _apply_line_and_loiter_triggers(self, wall_ms: int) -> None:
+        lines_by_id = {ln.line_id: ln for ln in self.lines}
+        loiter_by_id = {z.zone_id: z for z in self.loiter_zones}
+        for tr in self._tracks.values():
+            if tr.stationary or not tr.confirmed:
+                continue
+            level = max(1, min(99, round(tr.confidence * 100)))
+            for lid, direction in tr.pending_crossings:
+                ln = lines_by_id.get(lid)
+                if ln is None or not ln.allows(direction):
+                    continue
+                idx = 0 if direction == "A2B" else 1
+                self._line_counts.setdefault(lid, {}).setdefault(tr.object_type, [0, 0])[idx] += 1
+                self._line_deltas.setdefault(lid, {}).setdefault(tr.object_type, [0, 0])[idx] += 1
+                self._line_level[lid] = level
+                tr.lines_active.add(lid)
+                tr.lines_crossed.add(lid)
+            tr.pending_crossings.clear()
+            if tr.last_seen_ms != wall_ms:
+                continue  # only trigger loitering on frames where the object is actually observed inside
+            for zid, entered_ms in tr.loiter_entered.items():
+                if zid in tr.loitering:
+                    continue
+                zone = loiter_by_id.get(zid)
+                if zone is not None and wall_ms - entered_ms >= zone.trigger_ms_for(tr.object_type):
+                    tr.loitering[zid] = wall_ms
+                    tr.loiter_hit.add(zid)
+                    if not tr.idle_since_ms:
+                        tr.idle_since_ms = entered_ms
+
+    def _live_tracks(self) -> list[_Track]:
+        return [tr for tr in self._tracks.values() if tr.confirmed and not tr.stationary]
+
+    def _line_loiter_changed(self) -> bool:
+        """True when a crossing, loiter trigger, or line/loiter leave must be reported right away."""
+        if self._line_deltas:
+            return True
+        live = self._live_tracks()
+        live_lines = {lid for tr in live for lid in tr.lines_active}
+        live_loiter = {zid for tr in live for zid in tr.loitering}
+        return bool(
+            (self._line_open - live_lines)
+            or (live_loiter - self._loiter_open)
+            or (self._loiter_open - live_loiter)
+        )
+
+    def _lines_status(self, *, final: bool) -> dict[str, Any] | None:
+        live = self._live_tracks()
+        live_lines: dict[int, int] = {}
+        for tr in live:
+            lvl = max(1, min(99, round(tr.confidence * 100)))
+            for lid in tr.lines_active:
+                live_lines[lid] = max(live_lines.get(lid, 0), lvl)
+        known = {ln.line_id for ln in self.lines}
+        ids = (self._line_open | set(live_lines) | set(self._line_deltas)) & known
+        out: dict[str, Any] = {}
+        for lid in sorted(ids):
+            deltas = self._line_deltas.get(lid, {})
+            if final:
+                status = "leave"
+            elif deltas:
+                status = "enter"
+            elif lid not in live_lines:
+                status = "leave"
+            else:
+                status = "moving"
+            level = live_lines.get(lid) or self._line_level.get(lid, 0)
+            entry: dict[str, Any] = {"status": status, "level": level}
+            for obj_type, (a2b, b2a) in sorted(self._line_counts.get(lid, {}).items()):
+                add = deltas.get(obj_type, [0, 0])
+                entry[obj_type] = {
+                    "crosslineA2B": a2b,
+                    "crosslineB2A": b2a,
+                    "crosslineA2BAdd": add[0],
+                    "crosslineB2AAdd": add[1],
+                }
+            out[str(lid)] = entry
+            if status == "leave":
+                self._line_open.discard(lid)
+            else:
+                self._line_open.add(lid)
+        self._line_deltas.clear()
+        if final:
+            self._line_open.clear()
+            for tr in self._tracks.values():
+                tr.lines_active.clear()
+        return out or None
+
+    def _loiter_zones_status(self, *, final: bool) -> dict[str, Any] | None:
+        live: dict[int, int] = {}
+        for tr in self._live_tracks():
+            lvl = max(1, min(99, round(tr.confidence * 100)))
+            for zid in tr.loitering:
+                live[zid] = max(live.get(zid, 0), lvl)
+        known = {z.zone_id for z in self.loiter_zones}
+        out: dict[str, Any] = {}
+        for zid in sorted((self._loiter_open | set(live)) & known):
+            if final or zid not in live:
+                if zid not in self._loiter_open:
+                    continue  # never announced: nothing to close
+                status = "leave"
+                self._loiter_open.discard(zid)
+            elif zid in self._loiter_open:
+                status = "moving"
+            else:
+                status = "enter"
+                self._loiter_open.add(zid)
+            if zid in live:
+                self._loiter_level[zid] = live[zid]
+            out[str(zid)] = {"status": status, "level": live.get(zid) or self._loiter_level.get(zid, 0)}
+        if final:
+            self._loiter_open.clear()
+        return out or None
+
+    def _desc_zones(self, tr: _Track) -> list[int]:
+        if tr.zones:
+            return list(tr.zones)
+        # Line/loiter-only tracks sit outside every smart zone; never attribute them to zone 1.
+        return [1] if self.zones is None else []
+
     def update(
         self,
         detections: list[Detection],
@@ -588,7 +1093,7 @@ class SmartDetectTracker:
         filtered: list[tuple[Detection, list[int]]] = []
         for d in detections:
             zids = self._matching_zones(d)
-            if zids:
+            if zids or self._line_or_loiter_eligible(d):
                 filtered.append((d, zids))
         matched_tids: set[int] = set()
 
@@ -641,6 +1146,8 @@ class SmartDetectTracker:
                             tr.best_box_norm = det.box_norm
                             tr.best_box_1000 = det.box_1000
                             tr.best_frame_bytes = frame_bytes
+                            tr.reset_geometry()
+                            self._observe_geometry(tr, wall_ms)
                             self._tracks[new_tid] = tr
                             matched_tids.add(new_tid)
                             continue
@@ -657,6 +1164,8 @@ class SmartDetectTracker:
                         # Static background artifact (e.g. IR shed wall / tree trunk): do not confirm
                         tr.hits = max(1, tr.hits - 1)
 
+                self._observe_geometry(tr, wall_ms)
+
                 iou_anchor = _iou_norm(tr.anchor_box_norm, det.box_norm)
                 shift_anchor = _box_center_shift(tr.anchor_box_norm, det.box_norm)
                 moved = iou_anchor < self.stationary_iou or shift_anchor >= self.stationary_shift
@@ -666,9 +1175,14 @@ class SmartDetectTracker:
                 elif (
                     self.stationary_timeout_ms > 0
                     and (wall_ms - tr.last_moved_ms) >= self.stationary_timeout_ms
+                    and self._may_go_stationary(tr, wall_ms)
                 ):
                     tr.stationary = True
                     tr.wake_hits = 0
+                    tr.loiter_entered.clear()
+                    tr.loitering.clear()
+                    tr.lines_active.clear()
+                    tr.pending_crossings.clear()
 
                 if not tr.stationary and (
                     (moved and det.confidence >= tr.best_conf)
@@ -709,6 +1223,7 @@ class SmartDetectTracker:
                     anchor_box_norm=det.box_norm,
                     last_moved_ms=wall_ms,
                 )
+                self._observe_geometry(self._tracks[tid], wall_ms)
                 matched_tids.add(tid)
 
         # Expire stale tracks (keep stationary parked tracks across brief occlusions/sleeps)
@@ -728,8 +1243,12 @@ class SmartDetectTracker:
         for tid in expired:
             del self._tracks[tid]
 
+        self._apply_line_and_loiter_triggers(wall_ms)
+        urgent = self._line_loiter_changed()
+
+        # Tracks outside every smart zone only drive events while crossing a line or loitering
         confirmed_active = [
-            tr for tr in self._tracks.values() if tr.confirmed and not tr.stationary
+            tr for tr in self._live_tracks() if tr.zones or tr.lines_active or tr.loitering
         ]
         for tr in confirmed_active:
             self._event_tracks[tr.tracker_id] = tr
@@ -741,6 +1260,12 @@ class SmartDetectTracker:
             events.append(self._build_leave_payload(wall_ms=wall_ms, stream_ms=stream_ms))
             self._event_open = False
             self._event_tracks.clear()
+            for tr in self._tracks.values():
+                # Per-event descriptor history restarts; ongoing loitering carries into the next event
+                tr.lines_crossed.clear()
+                tr.loiter_hit = set(tr.loitering)
+            # Leave closed every line; zone-less survivors only continue if still loitering
+            confirmed_active = [tr for tr in confirmed_active if tr.zones or tr.loitering]
             if not confirmed_active:
                 return events
             # Reset best-snapshot state on surviving tracks so the new event never reuses old snapshots
@@ -765,7 +1290,9 @@ class SmartDetectTracker:
             self._event_started_ms = wall_ms
             self._last_moving_ms = wall_ms
             events.append(self._build_payload("enter", confirmed_active, wall_ms=wall_ms, stream_ms=stream_ms))
-        elif confirmed_active and self._event_open and wall_ms - self._last_moving_ms >= self.moving_interval_ms:
+        elif confirmed_active and self._event_open and (
+            urgent or wall_ms - self._last_moving_ms >= self.moving_interval_ms
+        ):
             self._last_moving_ms = wall_ms
             events.append(self._build_payload("moving", confirmed_active, wall_ms=wall_ms, stream_ms=stream_ms))
 
@@ -779,6 +1306,14 @@ class SmartDetectTracker:
         attrs: dict[str, Any] = {"color": None, "faceMask": None, "vehicleType": None}
         if tr.object_type == "vehicle" and tr.vehicle_type:
             attrs["vehicleType"] = {"confidence": conf_int, "val": tr.vehicle_type}
+        if use_best:
+            line_ids = sorted(tr.lines_crossed)
+            loiter_ids = sorted(tr.loiter_hit)
+            idle_since = tr.idle_since_ms
+        else:
+            line_ids = sorted(tr.lines_active)
+            loiter_ids = sorted(tr.loitering)
+            idle_since = min((tr.loiter_entered[z] for z in tr.loitering if z in tr.loiter_entered), default=0)
         return {
             "attributes": attrs,
             "confidenceLevel": conf_int,
@@ -787,11 +1322,11 @@ class SmartDetectTracker:
             "depth": None,
             "duration": max(500, wall_ms - tr.first_seen_ms),
             "firstShownTimeMs": tr.first_seen_ms,
-            "idleSinceTimeMs": 0,
+            "idleSinceTimeMs": idle_since,
             "intelligenceZones": [],
             "licensePlate": None,
-            "lines": [],
-            "loiterZones": [],
+            "lines": line_ids,
+            "loiterZones": loiter_ids,
             "matchedId": None,
             "name": "",
             "objectType": tr.object_type,
@@ -799,17 +1334,19 @@ class SmartDetectTracker:
             "stationary": False,
             "timestamp": ts_val,
             "trackerID": int(tr.tracker_id),
-            "zones": list(tr.zones) or [1],
+            "zones": self._desc_zones(tr),
         }
 
     def _zones_status(self, tracks: list[_Track], edge_type: str, *, use_best: bool = False) -> dict[str, Any]:
         per_zone: dict[int, int] = {}
         for tr in tracks:
             lvl = max(1, min(99, round((tr.best_conf if use_best else tr.confidence) * 100)))
-            for zid in tr.zones or [1]:
+            for zid in self._desc_zones(tr):
                 if lvl > per_zone.get(zid, 0):
                     per_zone[zid] = lvl
         if not per_zone:
+            if any(not tr.zones for tr in tracks):
+                return {}  # line/loiter-only event: report no smart zone activity
             per_zone[1] = 0
         return {str(zid): {"level": lvl, "status": edge_type} for zid, lvl in sorted(per_zone.items())}
 
@@ -829,8 +1366,8 @@ class SmartDetectTracker:
             "edgeType": edge_type,
             "descriptors": [self._descriptor(tr, wall_ms) for tr in tracks],
             "zonesStatus": self._zones_status(tracks, edge_type),
-            "linesStatus": None,
-            "loiterZonesStatus": None,
+            "linesStatus": self._lines_status(final=False),
+            "loiterZonesStatus": self._loiter_zones_status(final=False),
             "intelligenceZonesStatus": None,
             "tamperStatus": None,
             "smartDetectSnapshots": None,
@@ -845,8 +1382,11 @@ class SmartDetectTracker:
         full_fov_w = 0
         full_fov_h = 0
 
-        # Keep top 4 highest-confidence tracks from this event
-        ranked = sorted(self._event_tracks.values(), key=lambda t: -t.best_conf)[:4]
+        # Keep top 4 tracks: line crossers / loiterers first, then highest confidence
+        ranked = sorted(
+            self._event_tracks.values(),
+            key=lambda t: (not (t.lines_crossed or t.loiter_hit), -t.best_conf),
+        )[:4]
         for tr in ranked:
             if not tr.best_frame_bytes:
                 continue
@@ -878,7 +1418,7 @@ class SmartDetectTracker:
             entry: dict[str, Any] = {
                 "objectType": tr.object_type,
                 "confidence": conf_int,
-                "zone": list(tr.zones) or [1],
+                "zone": self._desc_zones(tr),
                 "trackerId": int(tr.tracker_id),
             }
             if tr.object_type == "vehicle" and tr.vehicle_type:
@@ -893,8 +1433,8 @@ class SmartDetectTracker:
             "edgeType": "leave",
             "descriptors": [self._descriptor(tr, wall_ms, use_best=True) for tr in ranked],
             "zonesStatus": self._zones_status(ranked, "leave", use_best=True),
-            "linesStatus": None,
-            "loiterZonesStatus": None,
+            "linesStatus": self._lines_status(final=True),
+            "loiterZonesStatus": self._loiter_zones_status(final=True),
             "intelligenceZonesStatus": None,
             "tamperStatus": None,
             "smartDetectSnapshots": snaps or None,

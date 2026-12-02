@@ -28,9 +28,13 @@ from aiohttp import web
 from .aiport_detector import (
     MotionGate,
     SmartDetectTracker,
+    SmartLine,
+    SmartLoiterZone,
     SmartZone,
     SnapshotRingBuffer,
     YoloxDetector,
+    parse_protect_lines,
+    parse_protect_loiter_zones,
     parse_protect_zones,
 )
 from .aiport_flv import FlvStreamRelay, redact_credentials, terminate_process
@@ -66,6 +70,8 @@ class PairedCameraState:
     enabled_types: set[str] = field(default_factory=lambda: {"person", "vehicle", "animal"})
     zones: list[SmartZone] | None = None
     exclude_zones: list[SmartZone] = field(default_factory=list)
+    lines: list[SmartLine] = field(default_factory=list)
+    loiter_zones: list[SmartLoiterZone] = field(default_factory=list)
     relay: FlvStreamRelay | None = None
     analyzer_task: asyncio.Task[None] | None = None
     tracker: SmartDetectTracker | None = None
@@ -218,8 +224,8 @@ class AiPortService:
             "smartDetect": ["person", "vehicle", "animal"],
             "motionDetect": ["enhanced", "stable"],
             "smartDetectZones": True,
-            "smartDetectLines": False,
-            "smartDetectLoiterZones": False,
+            "smartDetectLines": True,
+            "smartDetectLoiterZones": True,
             "squareEventThumbnail": True,
             "audio": ["aac"] if has_audio else [],
             "audioCodecs": ["aac"] if has_audio else [],
@@ -1120,6 +1126,15 @@ class AiPortService:
                 cam.exclude_zones = parse_protect_zones(payload["excludeZones"])
                 if cam.tracker is not None:
                     cam.tracker.exclude_zones = list(cam.exclude_zones)
+            # Protect sends {} (or []) when every line / loiter zone is removed -> clear them
+            if "lines" in payload and isinstance(payload.get("lines"), (dict, list)):
+                cam.lines = parse_protect_lines(payload["lines"])
+                if cam.tracker is not None:
+                    cam.tracker.set_lines(list(cam.lines))
+            if "loiterZones" in payload and isinstance(payload.get("loiterZones"), (dict, list)):
+                cam.loiter_zones = parse_protect_loiter_zones(payload["loiterZones"])
+                if cam.tracker is not None:
+                    cam.tracker.set_loiter_zones(list(cam.loiter_zones))
         return payload
 
     async def _handle_get_request(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1173,6 +1188,8 @@ class AiPortService:
                 allowed_types=set(cam.enabled_types),
                 zones=list(cam.zones) if cam.zones is not None else None,
                 exclude_zones=list(cam.exclude_zones),
+                lines=list(cam.lines),
+                loiter_zones=list(cam.loiter_zones),
                 leave_grace_ms=int(self.config.aiport.leave_grace_seconds * 1000),
                 stationary_timeout_ms=int(self.config.aiport.stationary_timeout_seconds * 1000),
             )
