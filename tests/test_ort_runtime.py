@@ -674,8 +674,11 @@ class _FakeStdout:
 
 
 class _FakeProc:
-    def __init__(self, chunks: list[bytes], returncode: int = 0) -> None:
+    def __init__(
+        self, chunks: list[bytes], returncode: int = 0, stderr: list[bytes] | None = None
+    ) -> None:
         self.stdout = _FakeStdout(chunks)
+        self.stderr = _FakeStdout(stderr or [])
         self.returncode: int | None = returncode
 
     def terminate(self) -> None:
@@ -710,8 +713,8 @@ async def test_aiport_vaapi_auto_probing_and_zero_frame_fallback(
     async def fake_exec(*args: str, **_kwargs: Any) -> _FakeProc:
         captured_cmds.append(args)
         if len(captured_cmds) == 1:
-            # First attempt (with VA-API) exits immediately with 0 frames decoded
-            return _FakeProc([], returncode=1)
+            # First attempt (with VA-API) fails during VA-API init with 0 frames decoded
+            return _FakeProc([], returncode=1, stderr=[b"Failed to initialise VAAPI connection\n"])
         # Second attempt (software fallback) produces 1 valid JPEG frame, then stops the loop
         svc._cameras.pop("CAM_VAAPI", None)
         return _FakeProc([frame], returncode=0)

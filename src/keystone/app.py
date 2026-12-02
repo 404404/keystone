@@ -378,6 +378,7 @@ class KeystoneRuntime:
                 lpr=self.lpr,  # shared instance: zero duplicate model RAM
                 embedder=self.embedder if self.config.embeddings.enabled else None,
             )
+            self.worker.detector = getattr(self.aiport, "detector", None)
             await self.aiport.start()
 
         if self.config.device.discovery_enabled:

@@ -65,7 +65,7 @@ from .config import Config
 from .control import DeviceStateStore
 from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
-from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection
+from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection, PlateVoteTracker
 from .ort_runtime import probe_vaapi_device
 from .tls import (
     PinnedTCPConnector,
@@ -111,6 +111,7 @@ class PairedCameraState:
     faces_detected: int = 0
     lpr_last_mono: float = 0.0
     plates_recognized: int = 0
+    plate_votes: dict[int, PlateVoteTracker] = field(default_factory=dict)
     vaapi_disabled: bool = False
     vaapi_active: bool = False
     package_state: PackageCameraState | None = None
@@ -1956,14 +1957,19 @@ class AiPortService:
             return
         for tid, _box in candidates:
             cam.tracker.note_lpr_attempt(tid)
+        active_tids = {tid for tid, _box in candidates}
+        for stale_tid in [tid for tid in cam.plate_votes if tid not in active_tids]:
+            cam.plate_votes.pop(stale_tid, None)
         plates = await self._scan_plates(cam, frame, wall_ms, candidates)
         for plate in plates:
-            if plate.vehicle_tracker_id is None:
+            tid = plate.vehicle_tracker_id
+            if tid is None:
                 continue
-            if cam.tracker.set_plate(
-                plate.vehicle_tracker_id, plate.text, plate.confidence, plate.candidates
-            ):
-                self._record_plate(cam, plate)
+            voter = cam.plate_votes.setdefault(tid, PlateVoteTracker())
+            voter.add(plate)
+            chosen = voter.consensus() or plate
+            if cam.tracker.set_plate(tid, chosen.text, chosen.confidence, chosen.candidates):
+                self._record_plate(cam, chosen)
 
     async def _scan_plates(
         self, cam: PairedCameraState, frame: bytes, wall_ms: int,
