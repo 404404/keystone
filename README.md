@@ -1,10 +1,10 @@
 # Keystone
 
-**Local AI Key and AI Port for UniFi Protect — on hardware you already own.**
+**A free, virtual AI Key and AI Port for UniFi Protect.**
 
-UniFi Protect's best AI features — searching footage with plain English, getting detailed event descriptions, and adding smart detections to third-party cameras — normally require Ubiquiti's AI Key and AI Port hardware. **Keystone** brings those same native features to Protect using open, local models on your own server.
+UniFi Protect's best AI features — searching footage in plain English, detailed event descriptions, and smart detections on third-party cameras — normally require Ubiquiti's AI Key ($799) and AI Port ($199 for up to three HD cameras) hardware. **Keystone** is software that takes their place: run it on a computer you already have, and open, local models do the same jobs on your own network.
 
-It adopts directly inside **UniFi Protect → Devices** just like real Ubiquiti hardware. No database hacks, no patched Protect files, and no cloud subscriptions.
+Protect adopts it in **UniFi Protect → Devices** as a virtual AI Key, and optionally a virtual AI Port, just like real Ubiquiti hardware. No database hacks, no patched Protect files, and no cloud subscriptions.
 
 > Unofficial community project; not affiliated with or endorsed by Ubiquiti Inc. No vendor firmware, proprietary binaries, or vendor model weights are included. Tested on **UniFi Protect 7.3.74**.
 
@@ -18,8 +18,8 @@ It adopts directly inside **UniFi Protect → Devices** just like real Ubiquiti 
 - **Event descriptions that tell you what actually happened**
   Turn vague *"Vehicle detected"* notifications into concrete summaries like *"White sedan driving past on the right side of the driveway"* or *"UPS delivery driver carrying a cardboard box to the front porch."* Keystone looks across 3 moments of each clip so a car driving past isn't mislabeled as parked, supports optional per-camera layout hints (so it knows which way is entering vs. exiting), shares short-term CLIP-verified context across cameras as subjects move around your property, and supports one-click on-demand summaries on any event.
 
-- **Native smart detections on third-party ONVIF cameras (built-in AI Port)**
-  Already bringing Nest, Reolink, Amcrest, or other ONVIF/RTSP cameras into Protect? Pair up to **10 HD cameras** to Keystone's built-in virtual AI Port to unlock native person, vehicle, and animal detections, custom detection and exclude zones, line crossing, loitering zones, and AI captions — without buying a separate AI Port for every camera or two.
+- **Native smart detections on third-party cameras (virtual AI Port)**
+  Already bringing Reolink, Amcrest, or other ONVIF cameras into Protect, or Nest cameras through Scrypted? Pair up to **10 HD cameras** to Keystone's virtual AI Port to unlock native person, vehicle, and animal detections, custom detection and exclude zones, line crossing, loitering zones, and AI captions — without buying a separate AI Port for every few cameras.
 
 - **Captions that know who's home (optional local face recognition)**
   Drop a few reference photos per person into a local gallery and captions read *"Alex walks up to the front door"* instead of *"A man in a black jacket…"*. Identities are matched on-device (SCRFD + 512-dim ArcFace), carried to other cameras that only see someone from behind, and included in webhook/MQTT payloads. Strangers stay strangers: conservative thresholds, and the vision model is never allowed to guess a name.
@@ -72,9 +72,9 @@ keystone run -c config.yaml
 
 If you run without Docker Compose and want Find Anything search on Protect 7.3+, install PostgreSQL 16+ with `pgvector`, enable TLS (`ssl = on`), run [docker/init-protect-db.sql](docker/init-protect-db.sql), and set `device.sync_postgres_password: true` in `config.yaml`.
 
-## Adding third-party ONVIF cameras (built-in AI Port)
+## Adding third-party cameras (virtual AI Port)
 
-To enable the built-in virtual AI Port, turn it on in `config.yaml`:
+To enable the virtual AI Port, turn it on in `config.yaml`:
 
 ```yaml
 aiport:
@@ -87,6 +87,10 @@ aiport:
 ```
 
 Restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi Devices**, pair your ONVIF cameras to it, and enable **Basic Object Recognition** + **AI Summary** under **Protect → Settings → Intelligence**.
+
+### Nest and other cloud cameras
+
+Protect only adds third-party cameras that speak ONVIF, so cloud cameras like Google Nest need a bridge first. [Scrypted](https://scrypted.app), with its Google Device Access and ONVIF plugins, can republish each Nest camera as an ONVIF camera that Protect adopts. Pair those with Keystone's AI Port like any other third-party camera. Keystone is tested with Nest cameras bridged this way; UniFi and ONVIF cameras don't need Scrypted.
 
 ## Recognizing household members (local face recognition)
 
