@@ -273,6 +273,45 @@ def event_may_contain_people(body: dict[str, Any]) -> bool:
     return not kinds or bool(kinds & {"person", "face"})
 
 
+def extract_trigger_objects(body: dict[str, Any]) -> list[str]:
+    """Return sorted canonical object classes detected in this Protect event."""
+    kinds: set[str] = set()
+    for source in ("thumbnailMeta", "personMeta", "vehicleMeta", "faceMeta", "roiMeta"):
+        for _tr, _ts, _coord, kind, _conf in extract_meta_regions(body.get(source)):
+            k = "person" if source == "faceMeta" else (kind or "").strip().lower()
+            if k == "face":
+                k = "person"
+            if k in _SNAPSHOT_TYPES:
+                kinds.add(k)
+        if kinds and source == "thumbnailMeta":
+            break
+    return sorted(kinds)
+
+
+def _job_camera_event(payload: dict[str, Any]) -> tuple[str, str]:
+    params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+    cam = (
+        payload.get("camera")
+        or payload.get("cameraId")
+        or params.get("camera")
+        or params.get("cameraId")
+        or "?"
+    )
+    evt = (
+        payload.get("event")
+        or payload.get("eventId")
+        or params.get("event")
+        or params.get("eventId")
+        or "?"
+    )
+    return str(cam), str(evt)
+
+
+def _format_exc(exc: Exception) -> str:
+    msg = str(exc).strip()
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
 def face_search_regions(
     boxes: list[tuple[int, int, list[float], str]], frame_ts: int | None
 ) -> list[tuple[float, float, float, float]]:
@@ -840,8 +879,13 @@ class WorkerService:
     def _log_face_result(self, event_id: str, camera_id: str, result: FaceEventResult | None) -> None:
         if result is None:
             return
+        rejected_suffix = (
+            f" rejected={dict(sorted(result.rejected_reasons.items()))}"
+            if result.rejected_reasons
+            else ""
+        )
         LOG.info(
-            "Faces event=%s cam=%s: frames=%d detections=%d quality=%d matched=%s unknown=%d (%d ms)",
+            "Faces event=%s cam=%s: frames=%d detections=%d quality=%d matched=%s unknown=%d%s (%d ms)",
             event_id,
             camera_id,
             result.frames_scanned,
@@ -849,6 +893,7 @@ class WorkerService:
             result.quality_faces,
             [f"{m.name}:{m.similarity:.3f}/{m.margin:.3f}" for m in result.matches],
             result.unknown_quality_faces,
+            rejected_suffix,
             result.elapsed_ms,
         )
 
@@ -918,10 +963,10 @@ class WorkerService:
             ram_type = body.get("ramType")
             if ram_type in ("video", "videoWithRecognition"):
                 op = "recognizeKeyFrames"
-                budget = 90.0
+                budget = 120.0
             elif ram_type == "image":
                 op = "describeImage"
-                budget = 60.0
+                budget = 120.0
             elif ram_type == "multipleImages":
                 op = "indexImages"
                 budget = 300.0
@@ -971,11 +1016,12 @@ class WorkerService:
         if self._queue.full():
             raise RuntimeError("Worker queue is full")
         self._queue.put_nowait(job)
+        cam_id, evt_id = _job_camera_event(job.payload)
         LOG.info(
             "Admitted %s (camera=%s event=%s queue=%d)",
             job.operation,
-            job.payload.get("camera") or job.payload.get("cameraId") or "?",
-            job.payload.get("event") or job.payload.get("eventId") or "?",
+            cam_id,
+            evt_id,
             self._queue.qsize(),
         )
         return {"status": "queued", "operation": job.operation}
@@ -987,10 +1033,12 @@ class WorkerService:
             try:
                 remaining = job.deadline - time.monotonic()
                 if remaining <= 1.0:
+                    cam_id, evt_id = _job_camera_event(job.payload)
                     LOG.warning(
-                        "Dropping expired %s job (event=%s)",
+                        "Dropping expired %s job (camera=%s event=%s)",
                         job.operation,
-                        job.payload.get("event") or job.payload.get("eventId"),
+                        cam_id,
+                        evt_id,
                     )
                     self.failed += 1
                     continue
@@ -1001,12 +1049,13 @@ class WorkerService:
                 raise
             except Exception as exc:
                 self.failed += 1
+                cam_id, evt_id = _job_camera_event(job.payload)
                 LOG.warning(
                     "Job %s failed (camera=%s event=%s): %s",
                     job.operation,
-                    job.payload.get("camera") or job.payload.get("cameraId") or "?",
-                    job.payload.get("event") or job.payload.get("eventId") or "?",
-                    exc,
+                    cam_id,
+                    evt_id,
+                    _format_exc(exc),
                 )
             finally:
                 self.active -= 1
@@ -1322,6 +1371,7 @@ class WorkerService:
         # events across cameras immediately see each other's completed descriptions.
         vlm_result = VisionResult(description="", tags=[], attributes={})
         t_vlm_start = time.monotonic()
+        trigger_objects = extract_trigger_objects(body)
         if self.vision.enabled:
             async with self._vlm_sem:
                 hint = self._build_context_hint(
@@ -1346,6 +1396,7 @@ class WorkerService:
                     frame_offsets_s=vlm_offsets,
                     hint=hint,
                     people=[i.prompt_label() for i in identities],
+                    focus_objects=trigger_objects,
                 )
                 vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
                 self._record_sightings(
@@ -1531,6 +1582,7 @@ class WorkerService:
         )
         self._remember_event_identities(event_id, identities)
         vlm_result = VisionResult(description="", tags=[], attributes={})
+        trigger_objects = extract_trigger_objects(body)
         if self.vision.enabled:
             async with self._vlm_sem:
                 hint = self._build_context_hint(
@@ -1540,7 +1592,10 @@ class WorkerService:
                     queries=query_embeddings,
                 )
                 vlm_result = await self.vision.describe(
-                    [img_bytes], hint=hint, people=[i.prompt_label() for i in identities]
+                    [img_bytes],
+                    hint=hint,
+                    people=[i.prompt_label() for i in identities],
+                    focus_objects=trigger_objects,
                 )
                 vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
                 self._record_sightings(
@@ -1575,6 +1630,13 @@ class WorkerService:
             "timeElapsedMs": elapsed_ms,
         }
         await self._post_ram_callback(job.res_url, payload)
+        LOG.info(
+            "Described image event=%s cam=%s in %.1fs: %r",
+            event_id,
+            camera_id,
+            elapsed_ms / 1000.0,
+            vlm_result.description,
+        )
 
     async def _run_index_images(self, job: _QueuedJob) -> None:
         started = time.monotonic()
@@ -1718,22 +1780,38 @@ class WorkerService:
             or self.config.embeddings.backend.lower() != "clip"
         ):
             raise RuntimeError("Reverification is disabled or requires CLIP embeddings")
+        started = time.monotonic()
         params = job.payload.get("params") or {}
         if self._verify_vectors is None:
             self._verify_vectors = {
                 kind: await self.embedder.embed_text(prompt)
                 for kind, prompt in _VERIFY_PROMPTS.items()
             }
-        media_url = rewrite_export_to_mp4(self._resolve_controller_url(str(params["reqUrl"])))
-        query = dict(parse_qsl(urlsplit(media_url).query))
-        start_ms = int(query.get("start", 0))
+        raw_url = self._resolve_controller_url(str(params["reqUrl"]))
+        raw_query = dict(parse_qsl(urlsplit(raw_url).query))
+        regions = extract_meta_regions(params.get("thumbnailMeta"))
+        raw_start = int(raw_query.get("start") or (min(r[1] for r in regions) if regions else 0))
+        raw_end = int(raw_query.get("end") or (max(r[1] for r in regions) if regions else raw_start))
+        # Protect sets start == end for single-thumbnail reverifications, which makes its MP4
+        # exporter return HTTP 404. Pad narrow windows so export succeeds reliably.
+        if raw_start > 0 and raw_end - raw_start < 2000:
+            clip_start = max(0, raw_start - 1500)
+            clip_end = raw_end + 1500
+            window: tuple[int, int] | None = (clip_start, clip_end)
+        else:
+            clip_start = raw_start
+            window = None
+        media_url = rewrite_export_to_mp4(raw_url, window=window)
         mp4_bytes = await self._fetch_bytes(media_url)
+        t_pre_done = time.monotonic()
 
-        results = []
+        verification_results: list[dict[str, Any]] = []
         frame_cache: dict[int, bytes] = {}
-        for tracker, ts, coord, kind, _conf in extract_meta_regions(params.get("thumbnailMeta")):
+        for tracker, ts, coord, kind, _conf in regions:
             if ts not in frame_cache:
-                frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - start_ms) / 1000.0)
+                frame_cache[ts] = await self._extract_frame(
+                    mp4_bytes, max(0.0, (ts - clip_start) / 1000.0)
+                )
             [img_vec] = await self.embedder.embed_image_crops(frame_cache[ts], [_pad_xywh_1000(coord, 0.1)])
             logits = {
                 k: 100.0 * sum(a * b for a, b in zip(img_vec, pvec, strict=True))
@@ -1744,21 +1822,53 @@ class WorkerService:
             total = sum(weights.values())
             probs = {k: w / total for k, w in weights.items()}
             best = max(probs, key=lambda k: probs[k])
-            if best == kind:
-                verdict, confirmed = kind, True
+            orig_kind = (kind or "person").lower()
+            if best == orig_kind:
+                verdict, confirmed = orig_kind, True
             elif best != "background" and probs[best] >= 0.9:
                 verdict, confirmed = best, False
             else:
                 verdict, confirmed = "none", best != "background"
-            results.append(
+            verification_results.append(
                 {
-                    "trackerId": tracker,
+                    "thumbnailMs": ts,
+                    "trackerID": tracker,
+                    "objectType": orig_kind,
+                    "isValidDetection": confirmed,
                     "detectedAs": verdict,
-                    "isConfirmed": confirmed,
-                    "score": round(probs[best], 4),
+                    "detectionConfidence": round(probs[best], 4),
                 }
             )
+        t_infer_done = time.monotonic()
+        pre_process_ms = round((t_pre_done - started) * 1000)
+        infer_ms = round((t_infer_done - t_pre_done) * 1000)
+        total_ms = round((t_infer_done - started) * 1000)
+        camera_id = str(params.get("camera") or "")
+        event_id = str(params.get("event") or "")
         await self._post_json_callback(
             job.res_url,
-            {"camera": params.get("camera"), "event": params.get("event"), "results": results},
+            {
+                "action": str(job.payload.get("action") or "classify"),
+                "inference_time_ms": infer_ms,
+                "result": {
+                    "cameraId": camera_id,
+                    "eventId": event_id,
+                    "verificationResults": verification_results,
+                    "status": "success",
+                    "preProcessMs": pre_process_ms,
+                    "inferMs": infer_ms,
+                    "timeElapsedMs": total_ms,
+                },
+            },
+        )
+        LOG.info(
+            "Reverified event=%s cam=%s in %.1fs (%d detections: %s)",
+            event_id or "?",
+            camera_id or "?",
+            total_ms / 1000.0,
+            len(verification_results),
+            [
+                f"{r['objectType']}->{r['detectedAs']}({r['detectionConfidence']:.2f})"
+                for r in verification_results
+            ],
         )

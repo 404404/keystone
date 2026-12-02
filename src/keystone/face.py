@@ -250,6 +250,7 @@ class FaceEventResult:
     quality_faces: int = 0
     matches: list[FaceMatch] = field(default_factory=list)
     unknown_quality_faces: int = 0
+    rejected_reasons: dict[str, int] = field(default_factory=dict)
     elapsed_ms: int = 0
 
     @property
@@ -257,7 +258,7 @@ class FaceEventResult:
         return summarize_matches(self.matches)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "framesScanned": self.frames_scanned,
             "detections": self.detections,
             "qualityFaces": self.quality_faces,
@@ -265,6 +266,9 @@ class FaceEventResult:
             "matches": [m.to_dict() for m in self.matches],
             "elapsedMs": self.elapsed_ms,
         }
+        if self.rejected_reasons:
+            out["rejectedReasons"] = dict(sorted(self.rejected_reasons.items()))
+        return out
 
 
 # --------------------------------------------------------------------------------------
@@ -1231,6 +1235,8 @@ class FaceRecognizer:
             result.detections += len(dets)
             for det in dets:
                 if not det.quality_ok:
+                    for reason in (r for r in det.reject_reason.split(",") if r):
+                        result.rejected_reasons[reason] = result.rejected_reasons.get(reason, 0) + 1
                     continue
                 result.quality_faces += 1
                 match = self.gallery.match(det, frame_ts=ts)

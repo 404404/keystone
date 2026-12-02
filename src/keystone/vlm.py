@@ -107,6 +107,29 @@ def build_people_line(people: list[str] | None) -> str:
     )
 
 
+def build_focus_line(focus_objects: list[str] | None) -> str:
+    """Guide the VLM toward non-vehicle trigger classes when no vehicle triggered the event."""
+    kinds = {str(k).strip().lower() for k in (focus_objects or []) if str(k).strip()}
+    if not kinds or "vehicle" in kinds:
+        return ""
+    if "person" in kinds:
+        return (
+            "Detected subject: person. Focus your description on the person(s) and their action "
+            "(even if small or partially visible in the background) rather than stationary vehicles or clutter."
+        )
+    if "animal" in kinds:
+        return (
+            "Detected subject: animal. Focus your description on the animal(s) and their action "
+            "rather than stationary background vehicles or objects."
+        )
+    if "package" in kinds:
+        return (
+            "Detected subject: package. Focus your description on the package/delivery "
+            "and any person handling it."
+        )
+    return ""
+
+
 def prepare_image_jpeg(image_bytes: bytes, max_side: int = 960, quality: int = 85) -> bytes:
     """Resize an image to fit within max_side x max_side and encode as RGB JPEG."""
     with Image.open(BytesIO(image_bytes)) as img:
@@ -195,6 +218,7 @@ class VisionClient:
         hint: str = "",
         summary_only: bool = False,
         people: list[str] | None = None,
+        focus_objects: list[str] | None = None,
     ) -> VisionResult:
         """Send 1..N JPEG frames to the configured VLM and return structured VisionResult.
 
@@ -242,6 +266,9 @@ class VisionClient:
         people_line = build_people_line(people)
         if people_line:
             user_prompt += f"\n{people_line}"
+        focus_line = build_focus_line(focus_objects)
+        if focus_line:
+            user_prompt += f"\n{focus_line}"
         if hint.strip():
             user_prompt += f"\nContext: {hint.strip()}"
 

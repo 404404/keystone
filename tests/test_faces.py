@@ -578,10 +578,26 @@ class _Vision:
         self.calls: list[dict] = []
         self.reply = "A person walks to the door."
 
-    async def describe(self, images, *, frame_offsets_s=None, hint="", summary_only=False, people=None):
+    async def describe(
+        self,
+        images,
+        *,
+        frame_offsets_s=None,
+        hint="",
+        summary_only=False,
+        people=None,
+        focus_objects=None,
+    ):
         from keystone.vlm import VisionResult
 
-        self.calls.append({"hint": hint, "people": list(people or []), "summary": summary_only})
+        self.calls.append(
+            {
+                "hint": hint,
+                "people": list(people or []),
+                "summary": summary_only,
+                "focus_objects": list(focus_objects or []),
+            }
+        )
         if people:
             name = people[0].split(" (")[0]
             return VisionResult(description=f"{name} walks to the door.", tags=["person", name.lower()])

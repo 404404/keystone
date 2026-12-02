@@ -526,3 +526,218 @@ def test_known_vehicles_plate_mapping(tmp_path):
         ("Alice's white sedan", "vehicle", "protect"),
         ("70457Z2", "vehicle", "protect"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_reverify_pads_zero_width_window_and_matches_protect_schema(tmp_path):
+    """_run_reverify pads start==end windows and posts Protect 7.3.74 result.verificationResults."""
+    from keystone.config import Config
+    from keystone.control import DeviceStateStore
+    from keystone.notifier import EventNotifier
+    from keystone.worker import WorkerService, _job_camera_event, _QueuedJob
+
+    cfg = Config(state_dir=tmp_path / "state").resolve_defaults()
+    cfg.controller.host = "192.168.1.1"
+    cfg.embeddings.enabled = True
+    cfg.embeddings.reverification = True
+    cfg.embeddings.backend = "clip"
+
+    class _FakeEmbedder:
+        async def embed_text(self, prompt: str) -> list[float]:
+            if prompt == "a photo of a person":
+                return [1.0, 0.0, 0.0, 0.0]
+            return [0.0, 1.0, 0.0, 0.0]
+
+        async def embed_image_crops(self, _img: bytes, regions: list) -> list[list[float]]:
+            return [[1.0, 0.0, 0.0, 0.0] for _ in regions]
+
+    worker = WorkerService(
+        cfg,
+        DeviceStateStore(cfg.state_dir),
+        vision=None,  # type: ignore[arg-type]
+        embedder=_FakeEmbedder(),  # type: ignore[arg-type]
+        vocab=RamTagVocabulary(),
+        notifier=EventNotifier(cfg.notifier),
+        client_ssl_context=None,  # type: ignore[arg-type]
+        media_fingerprint="0" * 64,
+    )
+
+    fetched_urls: list[str] = []
+    extract_offsets: list[float] = []
+    posted: list[tuple[str, dict]] = []
+
+    async def fake_fetch(url: str) -> bytes:
+        fetched_urls.append(url)
+        return b"fake-mp4"
+
+    async def fake_extract(_mp4: bytes, offset_s: float) -> bytes:
+        extract_offsets.append(offset_s)
+        return b"\xff\xd8\xff\xd9"
+
+    async def fake_post(url: str, payload: dict) -> None:
+        posted.append((url, payload))
+
+    worker._fetch_bytes = fake_fetch  # type: ignore[method-assign]
+    worker._extract_frame = fake_extract  # type: ignore[method-assign]
+    worker._post_json_callback = fake_post  # type: ignore[method-assign]
+
+    ts = 1796187420000
+    payload = {
+        "action": "classify",
+        "params": {
+            "reqUrl": (
+                f"https://192.168.1.1:7444/internal/aiprocessors/video/export"
+                f"?camera=cam1&event=ev1&channel=0&start={ts}&end={ts}&format=ubv"
+            ),
+            "camera": "cam1",
+            "event": "ev1",
+            "thumbnailMeta": [
+                {
+                    "ts": ts,
+                    "roi": [
+                        {
+                            "trackerId": 42,
+                            "objectType": "person",
+                            "confidence": 85,
+                            "coord": [100, 200, 120, 240],
+                        }
+                    ],
+                }
+            ],
+        },
+    }
+    assert _job_camera_event(payload) == ("cam1", "ev1")
+
+    job = _QueuedJob(
+        priority=1,
+        seq=0,
+        operation="reverify",
+        payload=payload,
+        res_url="https://192.168.1.1:7444/internal/aiprocessors/reverification",
+        admitted_at=0.0,
+        deadline=100.0,
+    )
+    await worker._run_reverify(job)
+
+    assert len(fetched_urls) == 1
+    assert f"start={ts - 1500}" in fetched_urls[0]
+    assert f"end={ts + 1500}" in fetched_urls[0]
+    assert "format=mp4" in fetched_urls[0]
+    assert extract_offsets == [pytest.approx(1.5)]
+
+    assert len(posted) == 1
+    url, body = posted[0]
+    assert url.endswith("/internal/aiprocessors/reverification")
+    assert body["action"] == "classify"
+    assert isinstance(body["inference_time_ms"], int)
+    res = body["result"]
+    assert res["cameraId"] == "cam1"
+    assert res["eventId"] == "ev1"
+    assert res["status"] == "success"
+    assert isinstance(res["preProcessMs"], int)
+    assert isinstance(res["inferMs"], int)
+    assert isinstance(res["timeElapsedMs"], int)
+    assert len(res["verificationResults"]) == 1
+    vr = res["verificationResults"][0]
+    assert vr["thumbnailMs"] == ts
+    assert vr["trackerID"] == 42
+    assert vr["objectType"] == "person"
+    assert vr["isValidDetection"] is True
+    assert vr["detectedAs"] == "person"
+    assert vr["detectionConfidence"] > 0.5
+
+
+@pytest.mark.asyncio
+async def test_describe_image_budget_and_exception_formatting(tmp_path):
+    from keystone.config import Config
+    from keystone.control import DeviceStateStore
+    from keystone.notifier import EventNotifier
+    from keystone.worker import WorkerService, _format_exc
+
+    assert _format_exc(TimeoutError()) == "TimeoutError"
+    assert _format_exc(RuntimeError("boom")) == "RuntimeError: boom"
+
+    cfg = Config(state_dir=tmp_path / "state").resolve_defaults()
+    worker = WorkerService(
+        cfg,
+        DeviceStateStore(cfg.state_dir),
+        vision=None,  # type: ignore[arg-type]
+        embedder=None,  # type: ignore[arg-type]
+        vocab=RamTagVocabulary(),
+        notifier=EventNotifier(cfg.notifier),
+        client_ssl_context=None,  # type: ignore[arg-type]
+        media_fingerprint="0" * 64,
+    )
+    await worker.submit(
+        {
+            "command": "recognizeKeyFrames",
+            "payload": {
+                "ramType": "image",
+                "camera": "cam1",
+                "event": "ev-img",
+                "reqUrl": "/internal/aiprocessors/image/1",
+            },
+        }
+    )
+    job = worker._queue.get_nowait()
+    assert job.operation == "describeImage"
+    assert job.deadline - job.admitted_at == pytest.approx(120.0)
+
+
+def test_trigger_object_focus_prompt_and_face_reject_reasons():
+    import numpy as np
+
+    from keystone.config import FacesConfig
+    from keystone.face import FaceDetection, FaceEventResult, FaceRecognizer
+    from keystone.vlm import build_focus_line
+    from keystone.worker import extract_trigger_objects
+
+    person_only = {
+        "thumbnailMeta": [
+            {"ts": 1000, "roi": [{"trackerId": 1, "objectType": "person", "coord": [10, 10, 50, 100]}]}
+        ],
+        "vehicleMeta": [
+            {"ts": 1000, "roi": [{"trackerId": 2, "objectType": "vehicle", "coord": [200, 200, 400, 300]}]}
+        ],
+    }
+    assert extract_trigger_objects(person_only) == ["person"]
+    assert "Focus your description on the person(s)" in build_focus_line(["person"])
+    assert build_focus_line(["vehicle"]) == ""
+    assert build_focus_line(["person", "vehicle"]) == ""
+    assert "Focus your description on the animal(s)" in build_focus_line(["animal"])
+    assert "Focus your description on the package" in build_focus_line(["package"])
+
+    # Verify FaceRecognizer aggregates reject_reason counts on FaceEventResult
+    rec = FaceRecognizer(FacesConfig(enabled=True))
+    rec.ready = True
+    det1 = FaceDetection(
+        bbox=(0, 0, 20, 20),
+        score=0.55,
+        landmarks=np.zeros((5, 2)),
+        image_size=(640, 480),
+        quality_ok=False,
+        reject_reason="low_score,small,blurry",
+    )
+    det2 = FaceDetection(
+        bbox=(0, 0, 22, 22),
+        score=0.70,
+        landmarks=np.zeros((5, 2)),
+        image_size=(640, 480),
+        quality_ok=False,
+        reject_reason="small,profile",
+    )
+    rec.gallery.maybe_refresh = lambda: None  # type: ignore[method-assign]
+    rec.analyzer.detect = lambda img, **kw: [det1, det2]  # type: ignore[method-assign]
+    rec.analyzer.embed_detections = lambda img, dets, **kw: None  # type: ignore[method-assign]
+
+    from io import BytesIO
+
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (64, 64), (10, 10, 10)).save(buf, format="JPEG")
+    res: FaceEventResult = rec.analyze_frames_sync([(1000, buf.getvalue(), [])])
+    assert res.detections == 2
+    assert res.quality_faces == 0
+    assert res.rejected_reasons == {"blurry": 1, "low_score": 1, "profile": 1, "small": 2}
+    assert res.to_dict()["rejectedReasons"] == {"blurry": 1, "low_score": 1, "profile": 1, "small": 2}
