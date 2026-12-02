@@ -54,6 +54,36 @@ Upstream code attribution & third-party model acknowledgments:
   pinned to commit e3fd467e3a83420614abb9bf0b1c2c3addd359bc and verified by
   SHA-256 (cd7311b8d9e13cdb1e208b12363182da58c7bf45e26d1aa67bbeac4751aae92e)
   before it is loaded. The weights are NOT included in this repository.
+- Optional license plate recognition (`lpr:`) downloads these weights at runtime.
+  They are verified by SHA-256 on download and again before every load, and are
+  NOT included in this repository:
+  * Plate detector (default `lpr.detector: yolox_tiny`): open-lpr
+    `plate_yolox_tiny_640.onnx`, a YOLOX-tiny model trained with the Apache-2.0
+    YOLOX codebase (Megvii-BaseDetection/YOLOX). Licensed under the Apache
+    License, Version 2.0 (LICENSE and NOTICE in the model repository; the model
+    card states that no Ultralytics/AGPL weights or code were used). Source:
+    https://huggingface.co/faisalthaheem/open-lpr-models/resolve/aed0df35ec2891c5a90437041ebeadb592cc516b/onnx/plate_yolox_tiny_640.onnx
+    (pinned to commit aed0df35ec2891c5a90437041ebeadb592cc516b), SHA-256
+    e5350bb2152eb44fa129b2438d1e39bbbf3c27accfe51cd893ce6e17d028d0b9.
+  * Plate detector (optional `lpr.detector: yolox_s`): Autolane
+    `yolox_plates_s.onnx`, YOLOX-S fine-tuned on US license plates. Licensed
+    under the Apache License, Version 2.0 (model card). Source:
+    https://huggingface.co/autolane/yolox-s-alpr/resolve/72332940134a1afd244576e09f84dc8fe94414a2/yolox_plates_s.onnx
+    (pinned to commit 72332940134a1afd244576e09f84dc8fe94414a2), SHA-256
+    f9302f8c9a951861cf5e1266951d3962ce299b6636e73fa32032ffe38fe90ee7.
+  * Plate OCR: fast-plate-ocr (ankandrew/fast-plate-ocr,
+    https://github.com/ankandrew/fast-plate-ocr), MIT License, Copyright (c)
+    2024 ankandrew. The maintainer states the fast-plate-ocr model weights are
+    MIT as well. Release `arg-plates` assets:
+    https://github.com/ankandrew/fast-plate-ocr/releases/download/arg-plates/cct_s_v2_global.onnx
+    (default `lpr.ocr_model: cct_s_v2`), SHA-256
+    384bbbd2cea3ef54761d3df70822ef3a349ee1a112aeafddbe0e3ba06bc6e47b, and
+    https://github.com/ankandrew/fast-plate-ocr/releases/download/arg-plates/cct_xs_v2_global.onnx
+    (`cct_xs_v2`), SHA-256
+    8031afb5fdc6b4d80462c9d542f1284ebd2cfddf5dbacd62609848d7e2855f44.
+  The YOLOv9 plate detectors from ankandrew/open-image-models are intentionally
+  not used: their maintainer has stated they were trained and exported with a fork
+  of the GPL-3.0 WongKinYiu/yolov9 code.
 - src/keystone/data/ram_tags.txt lists the 5,375 enabled English tag strings
   recognized by UniFi Protect's Recognize Anything (RAM) tag filter API,
   extracted from UniFi Protect's enabled tag vocabulary (excluding internal

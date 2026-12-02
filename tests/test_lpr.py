@@ -1,0 +1,877 @@
+"""Native UniFi Protect license plate recognition (AI Key ``lpr`` part + AI Port ``licensePlate``)."""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import io
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+import numpy as np
+import pytest
+from aiohttp import web
+from PIL import Image
+
+from keystone import lpr as lpr_mod
+from keystone.aiport import AiPortService, PairedCameraState
+from keystone.aiport_detector import Detection, SmartDetectTracker, SnapshotRingBuffer
+from keystone.config import Config, LprConfig, load_config
+from keystone.control import ControlService, DeviceStateStore
+from keystone.lpr import (
+    LPR_LOCK_CONFIDENCE,
+    LPR_TRACKER_ID_BASE,
+    OCR_ALPHABET,
+    LicensePlateRecognizer,
+    PlateDetection,
+    PlateEventResult,
+    build_lpr_inference_payload,
+    decode_plate_slots,
+    ensure_lpr_model,
+    normalize_plate_text,
+    vehicle_attrs_from_vlm,
+)
+from keystone.worker import (
+    WorkerService,
+    _QueuedJob,
+    collect_vehicle_regions,
+    select_lpr_timestamps,
+)
+
+# ----------------------------------------------------------------------------------------------
+# Strict Protect 7.4.112 validators (lprInferenceSchema + attributeSchema, module 482984)
+# ----------------------------------------------------------------------------------------------
+
+
+def _is_int(v: Any) -> bool:
+    return type(v) is int
+
+
+def _is_num(v: Any) -> bool:
+    return type(v) in (int, float) and math.isfinite(v)
+
+
+def validate_attribute_schema(attrs: dict[str, Any]) -> None:
+    assert isinstance(attrs, dict)
+    allowed = {"matchedName", "namesTopK", "objectType", "topKCandidate", "color", "vehicleType"}
+    assert set(attrs) <= allowed, set(attrs) - allowed
+    assert isinstance(attrs["matchedName"], str) and attrs["matchedName"]
+    assert attrs["objectType"] in {"vehicle", "licensePlate"}
+    names = attrs["namesTopK"]
+    assert isinstance(names, list) and names and len(names) % 2 == 0
+    assert all(type(n) is str for n in names), "namesTopK: z.string().array()"
+    for plate, conf in zip(names[0::2], names[1::2], strict=True):
+        assert plate and float(conf) == pytest.approx(float(conf))
+        assert len(conf.split(".")[1]) == 6  # f"{conf:.6f}"
+    top = attrs["topKCandidate"]
+    assert isinstance(top, list) and top
+    for cand in top:
+        assert set(cand) == {"name", "confidence"}
+        assert type(cand["name"]) is str and cand["name"]
+        assert type(cand["confidence"]) is float and 0.0 <= cand["confidence"] <= 1.0
+    assert top[0]["name"] == attrs["matchedName"] == names[0]
+    assert [c["name"] for c in top] == names[0::2]
+    for key in ("color", "vehicleType"):
+        if key in attrs:
+            assert set(attrs[key]) == {"val", "confidence"}
+            assert type(attrs[key]["val"]) is str and _is_int(attrs[key]["confidence"])
+
+
+def validate_lpr_inference_schema(payload: dict[str, Any]) -> None:
+    expected = {
+        "cameraId", "eventId", "eventTracks", "lprAttrs", "lprSnapshots",
+        "inferMs", "preProcessMs", "status", "timeElapsedMs",
+    }  # fmt: skip
+    assert set(payload) == expected
+    assert type(payload["cameraId"]) is str and type(payload["eventId"]) is str
+    assert payload["status"] == "ok"
+    for key in ("inferMs", "preProcessMs", "timeElapsedMs"):
+        assert _is_int(payload[key]) and payload[key] >= 0
+    for track in payload["eventTracks"]:
+        assert set(track) == {"timestamp", "descriptors"}
+        assert _is_int(track["timestamp"])
+        for d in track["descriptors"]:
+            assert set(d) == {
+                "attributes", "boxColor", "confidenceLevel", "coord", "coord3d", "lines",
+                "name", "objectType", "stationary", "tag", "trackerID", "zones",
+            }  # fmt: skip
+            assert d["objectType"] == "licensePlate"
+            assert _is_int(d["confidenceLevel"]) and 0 <= d["confidenceLevel"] <= 100
+            assert len(d["coord"]) == 4 and all(_is_int(v) and 0 <= v <= 1000 for v in d["coord"])
+            assert d["coord3d"] == [0, 0, 0]
+            assert d["lines"] == [] and d["zones"] == [] and d["stationary"] is False
+            assert _is_int(d["trackerID"]) and d["trackerID"] > LPR_TRACKER_ID_BASE
+            assert type(d["name"]) is str and d["name"]
+    for tid, attrs in payload["lprAttrs"].items():
+        assert tid.isdigit()
+        validate_attribute_schema(attrs)
+    for snap in payload["lprSnapshots"]:
+        assert set(snap) == {
+            "clockBestMonotonic", "clockBestWall", "smartDetectHeatmap", "smartDetectSnapshot",
+            "smartDetectSnapshotName", "smartDetectSnapshotType", "trackerID",
+        }  # fmt: skip
+        assert _is_int(snap["clockBestMonotonic"]) and _is_int(snap["clockBestWall"])
+        assert snap["smartDetectSnapshotType"] == "licensePlate"
+        assert snap["smartDetectSnapshot"] == f"{snap['trackerID']}.jpg"
+        # saveLicensePlateRecognition looks attrs up by str(snap.trackerID)
+        assert payload["lprAttrs"][str(snap["trackerID"])]["objectType"] == "licensePlate"
+        assert payload["lprAttrs"][str(snap["trackerID"])]["matchedName"] == snap["smartDetectSnapshotName"]
+
+
+def _jpeg(size: tuple[int, int] = (64, 32), color: tuple[int, int, int] = (240, 240, 240)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+def _plate(text: str, conf: float, vid: int | None, ts: int = 1_796_230_000_000) -> PlateDetection:
+    return PlateDetection(
+        text=text,
+        confidence=conf,
+        det_score=0.9,
+        box_norm=(0.4, 0.56, 0.6, 0.73),
+        box_1000=(400, 560, 200, 170),
+        candidates=[(text, conf), (text[:-1] + "8", 0.05)],
+        crop_jpeg=_jpeg(),
+        timestamp_ms=ts,
+        vehicle_tracker_id=vid,
+    )
+
+
+# ----------------------------------------------------------------------------------------------
+# Payload contract
+# ----------------------------------------------------------------------------------------------
+
+
+def test_build_lpr_inference_payload_matches_protect_schema():
+    plates = [_plate("ABC1234", 0.92, 12345), _plate("7TRJ921", 0.81, 777)]
+    payload, images = build_lpr_inference_payload(
+        "cam1",
+        "evt1",
+        plates,
+        infer_ms=45,
+        pre_process_ms=10,
+        vehicle_attrs={12345: {"color": {"val": "gray", "confidence": 75}}},
+    )
+    validate_lpr_inference_schema(payload)
+    assert payload["cameraId"] == "cam1" and payload["eventId"] == "evt1"
+    assert payload["timeElapsedMs"] == 55
+
+    # Both the existing vehicle trackers and the 920_000+ plate snapshot trackers are present
+    assert set(payload["lprAttrs"]) == {"12345", "777", "920001", "920002"}
+    veh = payload["lprAttrs"]["12345"]
+    assert veh["objectType"] == "vehicle" and veh["matchedName"] == "ABC1234"
+    assert veh["namesTopK"] == ["ABC1234", "0.920000", "ABC1238", "0.050000"]
+    assert veh["topKCandidate"][0] == {"name": "ABC1234", "confidence": 0.92}
+    assert veh["color"] == {"val": "gray", "confidence": 75}
+    assert "color" not in payload["lprAttrs"]["920001"]
+    assert payload["lprAttrs"]["920001"]["objectType"] == "licensePlate"
+    assert payload["lprAttrs"]["920002"]["matchedName"] == "7TRJ921"
+
+    # Multipart image keys == str(plate tracker) and never collide with face (910_000+) keys
+    assert [name for name, _ in images] == ["920001", "920002"]
+    assert all(int(name) > 910_000 + 9_999 for name, _ in images)
+    assert all(data.startswith(b"\xff\xd8") for _, data in images)
+    snaps = payload["lprSnapshots"]
+    assert [s["trackerID"] for s in snaps] == [920001, 920002]
+    assert snaps[0]["smartDetectSnapshotName"] == "ABC1234"
+    assert payload["eventTracks"][0]["descriptors"][0]["coord"] == [400, 560, 200, 170]
+    assert payload["eventTracks"][0]["descriptors"][0]["confidenceLevel"] == 92
+
+
+def test_build_lpr_payload_without_vehicle_tracker_and_empty():
+    payload, images = build_lpr_inference_payload("c", "e", [_plate("XYZ789", 0.7, None, ts=5)])
+    validate_lpr_inference_schema(payload)
+    assert set(payload["lprAttrs"]) == {"920001"}
+    assert payload["lprSnapshots"][0]["clockBestWall"] == 5
+    assert len(images) == 1
+    empty, no_images = build_lpr_inference_payload("c", "e", [])
+    assert empty["lprAttrs"] == {} and no_images == []
+
+
+def test_vehicle_attrs_from_vlm_maps_to_protect_values():
+    assert vehicle_attrs_from_vlm({"vehicle_color": "Silver", "vehicle_type": "SUV"}) == {
+        "color": {"val": "gray", "confidence": 75},
+        "vehicleType": {"val": "car", "confidence": 75},
+    }
+    assert vehicle_attrs_from_vlm({"vehicle_color": "chartreuse", "vehicle_type": ""}) == {}
+    assert vehicle_attrs_from_vlm(None) == {}
+
+
+# ----------------------------------------------------------------------------------------------
+# Text normalization + OCR decoding
+# ----------------------------------------------------------------------------------------------
+
+
+def test_normalize_plate_text_filters_noise():
+    assert normalize_plate_text(" abc-1234 ") == "ABC1234"
+    assert normalize_plate_text("7trj 921") == "7TRJ921"
+    assert normalize_plate_text("AB") == ""  # too short
+    assert normalize_plate_text("ABCDEFGHIJK") == ""  # too long
+    assert normalize_plate_text("1111111") == ""  # repeated single char noise
+    assert normalize_plate_text("ÄB C123") == "BC123"  # non-ASCII dropped
+    assert normalize_plate_text("AB", min_chars=2) == "AB"
+    assert normalize_plate_text("ABCDEFGH", max_chars=6) == ""
+
+
+def _slot_probs(text: str, conf: float = 0.98, alt: dict[int, tuple[str, float]] | None = None) -> np.ndarray:
+    """Per-slot softmax with ``conf`` on the intended char and the rest spread evenly."""
+    n = len(OCR_ALPHABET)
+    probs = np.zeros((10, n), dtype=np.float32)
+    for i, ch in enumerate(text.ljust(10, "_")):
+        alt_ch, alt_p = (alt or {}).get(i, ("", 0.0))
+        rest = max(0.0, 1.0 - conf - alt_p)
+        probs[i, :] = rest / (n - (2 if alt_ch else 1))
+        probs[i, OCR_ALPHABET.index(ch)] = conf
+        if alt_ch:
+            probs[i, OCR_ALPHABET.index(alt_ch)] = alt_p
+    return probs
+
+
+def test_decode_plate_slots_top_k_and_confidence():
+    cands = decode_plate_slots(_slot_probs("ABC1234", conf=0.98, alt={3: ("I", 0.015)}))
+    assert cands[0][0] == "ABC1234"
+    assert cands[0][1] == pytest.approx(0.98, abs=1e-3)  # geometric mean of slot probs
+    assert any(t == "ABCI234" for t, _ in cands[1:])
+    assert all(c1 >= c2 for (_, c1), (_, c2) in zip(cands, cands[1:], strict=False))
+    # All-pad output decodes to nothing
+    assert decode_plate_slots(_slot_probs("")) == []
+    with pytest.raises(ValueError):
+        decode_plate_slots(np.zeros((10, 5)))
+
+
+# ----------------------------------------------------------------------------------------------
+# SHA-256 verification (download + load)
+# ----------------------------------------------------------------------------------------------
+
+
+def _spec(payload: bytes, name: str = "m.onnx") -> lpr_mod.LprModelSpec:
+    return lpr_mod.LprModelSpec(
+        key="t", filename=name, url="https://example.invalid/m.onnx",
+        sha256=hashlib.sha256(payload).hexdigest(), size=len(payload), license="MIT", source="t",
+    )  # fmt: skip
+
+
+def test_ensure_lpr_model_atomic_download_and_hash_rejection(tmp_path: Path):
+    good = b"onnx-good-bytes"
+    spec = _spec(good)
+    seen_parts: list[Path] = []
+
+    def bad_download(url: str, dest: Path) -> None:
+        seen_parts.append(dest)
+        dest.write_bytes(b"tampered")
+
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        ensure_lpr_model(spec, tmp_path, auto_download=True, downloader=bad_download)
+    assert seen_parts[0].name == "m.onnx.part"
+    assert not (tmp_path / "m.onnx").exists() and not seen_parts[0].exists()
+
+    def good_download(url: str, dest: Path) -> None:
+        assert dest.suffix == ".part" and not (tmp_path / "m.onnx").exists()
+        dest.write_bytes(good)
+
+    path = ensure_lpr_model(spec, tmp_path, auto_download=True, downloader=good_download)
+    assert path.read_bytes() == good and not (tmp_path / "m.onnx.part").exists()
+
+    # Corrupted cached file is re-fetched; without auto_download it is refused.
+    path.write_bytes(b"corrupt")
+    with pytest.raises(FileNotFoundError):
+        ensure_lpr_model(spec, tmp_path, auto_download=False)
+    assert not path.exists()
+
+
+def test_recognizer_reverifies_sha256_before_session_load(tmp_path: Path, monkeypatch):
+    cfg = LprConfig(enabled=True, model_dir=str(tmp_path))
+    created: list[Path] = []
+    rec = LicensePlateRecognizer(cfg, session_factory=lambda p, t: created.append(p))
+    swapped = tmp_path / rec.detector_spec.filename
+    swapped.write_bytes(b"swapped after the download check")
+    monkeypatch.setattr(lpr_mod, "ensure_lpr_model", lambda spec, *a, **k: swapped)
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        rec._load_sync()
+    assert created == [] and not rec.ready
+
+
+def test_pinned_models_are_permissive_and_immutable():
+    for spec in [*lpr_mod.PLATE_DETECTORS.values(), *lpr_mod.PLATE_OCR_MODELS.values()]:
+        assert spec.license in {"MIT", "Apache-2.0", "BSD-3-Clause"}
+        assert len(spec.sha256) == 64 and int(spec.sha256, 16) >= 0
+        assert spec.url.startswith("https://")
+        if "huggingface.co" in spec.url:
+            assert "/resolve/main/" not in spec.url  # commit-pinned
+    assert "yolo-v9" not in json.dumps([s.url for s in lpr_mod.PLATE_DETECTORS.values()])
+
+
+# ----------------------------------------------------------------------------------------------
+# Recognizer pipeline with fake ONNX sessions (no model download)
+# ----------------------------------------------------------------------------------------------
+
+
+class _Arg:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _FakeDetSession:
+    """Decoded YOLOX output: one plate at the centre of whatever crop it is given."""
+
+    def __init__(self, score: float = 0.9) -> None:
+        self.score = score
+        self.calls = 0
+
+    def get_inputs(self):
+        return [_Arg("images")]
+
+    def run(self, _outs, feeds):
+        self.calls += 1
+        blob = feeds["images"]
+        assert blob.shape == (1, 3, 640, 640) and blob.dtype == np.float32
+        # Letterboxed content occupies the top-left; find its extent (pad value 114).
+        content = np.argwhere(blob[0, 0] != 114.0)
+        h, w = content.max(axis=0) + 1
+        out = np.zeros((1, 8400, 6), dtype=np.float32)
+        out[0, 0] = [w * 0.5, h * 0.7, w * 0.3, h * 0.15, 1.0, self.score]
+        return [out]
+
+
+class _FakeOcrSession:
+    def __init__(self, text: str = "ABC1234", conf: float = 0.98) -> None:
+        self.text = text
+        self.conf = conf
+
+    def get_inputs(self):
+        return [_Arg("input")]
+
+    def run(self, _outs, feeds):
+        batch = feeds["input"]
+        assert batch.dtype == np.uint8 and batch.shape[1:] == (64, 128, 3)
+        probs = np.stack([_slot_probs(self.text, self.conf) for _ in range(batch.shape[0])])
+        return [probs, np.zeros((batch.shape[0], 66), dtype=np.float32)]
+
+
+def _ready_recognizer(text: str = "ABC1234", conf: float = 0.98, **cfg_kw: Any) -> LicensePlateRecognizer:
+    rec = LicensePlateRecognizer(LprConfig(enabled=True, min_plate_px=8, **cfg_kw))
+    rec._det_session = _FakeDetSession()
+    rec._ocr_session = _FakeOcrSession(text, conf)
+    return rec
+
+
+def _frame(w: int = 1280, h: int = 720) -> bytes:
+    return _jpeg((w, h), (90, 100, 110))
+
+
+def test_detect_plates_maps_boxes_back_to_frame_and_reads_text():
+    rec = _ready_recognizer()
+    region = (0.25, 0.25, 0.75, 0.85)
+    dets = rec.detect_plates_in_frame_sync(
+        _frame(), [region], timestamp_ms=42, vehicle_tracker_ids=[1001]
+    )
+    assert len(dets) == 1
+    det = dets[0]
+    assert det.text == "ABC1234" and det.vehicle_tracker_id == 1001 and det.timestamp_ms == 42
+    # Plate centre is inside the vehicle region, mapped to full-frame coordinates
+    cx = (det.box_norm[0] + det.box_norm[2]) / 2
+    assert region[0] < cx < region[2]
+    x, y, w, h = det.box_1000
+    assert 0 <= x < 1000 and w > 0 and h > 0
+    assert det.crop_jpeg.startswith(b"\xff\xd8")
+    assert rec.status()["platesRecognized"] == 1
+
+    # Full-frame fallback (no vehicle regions) has no tracker
+    full = rec.detect_plates_in_frame_sync(_frame(), None)
+    assert full and full[0].vehicle_tracker_id is None
+
+
+def test_detect_plates_filters_low_ocr_confidence_and_det_score():
+    low_ocr = _ready_recognizer(conf=0.3, min_ocr_confidence=0.65)
+    assert low_ocr.detect_plates_in_frame_sync(_frame(), None) == []
+    low_det = _ready_recognizer(min_det_score=0.95)
+    assert low_det.detect_plates_in_frame_sync(_frame(), None) == []
+    tiny = _ready_recognizer()
+    tiny.config.min_plate_px = 400
+    assert tiny.detect_plates_in_frame_sync(_frame(), None) == []
+
+
+async def test_analyze_frames_votes_per_vehicle_and_locks():
+    rec = _ready_recognizer()
+    frames = [
+        (1000 + i, _frame(), [(55, (0.2, 0.2, 0.8, 0.9))]) for i in range(4)
+    ]
+    result = await rec.analyze_frames(frames)
+    assert isinstance(result, PlateEventResult)
+    assert [p.text for p in result.plates] == ["ABC1234"]
+    assert result.plates[0].vehicle_tracker_id == 55
+    # Locked after the first confident read -> remaining frames skipped
+    assert result.frames_scanned == 1 and rec._det_session.calls == 1
+    assert result.plates[0].candidates[0][0] == "ABC1234"
+
+
+async def test_analyze_frames_majority_vote_without_lock():
+    rec = _ready_recognizer(conf=0.8)
+    reads = iter(["ABC1234", "ABC1Z34", "ABC1234"])
+
+    class _Seq(_FakeOcrSession):
+        def run(self, outs, feeds):
+            self.text = next(reads)
+            return super().run(outs, feeds)
+
+    rec._ocr_session = _Seq(conf=0.8)
+    frames = [(i, _frame(), [(9, (0.2, 0.2, 0.8, 0.9))]) for i in range(3)]
+    result = rec.analyze_frames_sync(frames)
+    assert result.frames_scanned == 3
+    assert [p.text for p in result.plates] == ["ABC1234"]
+    assert result.plates[0].confidence < LPR_LOCK_CONFIDENCE
+
+
+def test_collect_vehicle_regions_and_timestamp_selection():
+    body = {
+        "vehicleMeta": [
+            {"ts": 100, "roi": [{"trackerId": 7, "coord": [100, 200, 300, 300], "confidence": 0.6}]},
+            {"ts": 200, "roi": [{"trackerId": 7, "coord": [100, 200, 400, 400], "confidence": 0.9}]},
+        ],
+        "thumbnailMeta": [
+            {"ts": 300, "roi": [{"trackerId": 8, "coord": [0, 0, 500, 500], "objectType": "vehicle", "confidence": 0.7}]},
+            {"ts": 300, "roi": [{"trackerId": 9, "coord": [0, 0, 100, 500], "objectType": "person", "confidence": 0.99}]},
+        ],
+    }
+    regions = collect_vehicle_regions(body, 0, 1000)
+    assert sorted(regions) == [100, 200, 300]
+    assert regions[200][0][0] == 7 and regions[200][0][1] == pytest.approx((0.1, 0.2, 0.5, 0.6))
+    assert [r[0] for r in regions[300]] == [8]  # person ROI excluded
+    assert select_lpr_timestamps(regions, 2) == [200, 300]  # best frame per tracker first
+    assert select_lpr_timestamps(regions, 6) == [100, 200, 300]
+
+
+# ----------------------------------------------------------------------------------------------
+# AI Key worker: recognizeKeyFrames -> one multipart POST with ram + lpr + plate JPEGs
+# ----------------------------------------------------------------------------------------------
+
+
+class _Store:
+    mac = "02AABBCCDDEE"
+
+
+class _Vocab:
+    def map_event_tags(self, **_: Any) -> list[dict]:
+        return []
+
+
+class _Notifier:
+    async def notify(self, **kwargs: Any) -> None:
+        return None
+
+
+class _Vision:
+    enabled = True
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    async def describe(self, images, **kwargs):
+        from keystone.vlm import VisionResult
+
+        self.calls.append(kwargs)
+        return VisionResult(
+            description="Colin's Tesla pulls into the driveway.",
+            tags=["car"],
+            attributes={"vehicle_color": "gray", "vehicle_type": "sedan"},
+        )
+
+
+class _Embedder:
+    async def embed_image_crops(self, image_bytes, regions):
+        return [[1.0] + [0.0] * 767 for _ in regions]
+
+    async def embed_text(self, text):
+        return [1.0] + [0.0] * 767
+
+
+class _FakeLpr:
+    ready = True
+    last_error = None
+
+    def __init__(self, plates: list[PlateDetection]) -> None:
+        self.plates = plates
+        self.frames: list[Any] = []
+
+    async def analyze_frames(self, frames):
+        self.frames = list(frames)
+        return PlateEventResult(plates=list(self.plates), frames_scanned=len(frames), infer_ms=40)
+
+    async def detect_plates_in_frame(self, image_bytes, vehicle_regions=None, **kw):
+        self.frames.append((kw, vehicle_regions))
+        return [
+            dataclasses.replace(p, vehicle_tracker_id=kw["vehicle_tracker_ids"][0]) for p in self.plates
+        ]
+
+
+def _vehicle_body(ram_type: str = "videoWithRecognition") -> dict[str, Any]:
+    return {
+        "camera": "gate",
+        "event": "evt-lpr-1",
+        "start": 1_000_000,
+        "end": 1_004_000,
+        "keyMoments": [1_001_000],
+        "ramType": ram_type,
+        "reqUrl": "/internal/aiprocessors/video/export?camera=x&start=1&end=2&format=ubv",
+        "vehicleMeta": [
+            {"ts": 1_001_000, "roi": [{"trackerId": 12345, "coord": [200, 250, 500, 600], "confidence": 0.9}]}
+        ],
+    }
+
+
+def _lpr_worker(tmp_path: Path, plates: list[PlateDetection], *, native: bool = True):
+    config = Config(state_dir=tmp_path / "state")
+    config.embeddings.enabled = False
+    config.lpr.enabled = True
+    config.lpr.native_protect = native
+    config.vehicles = {"ABC1234": "Colin's Tesla"}
+    config.resolve_defaults()
+    fake = _FakeLpr(plates)
+    vision = _Vision()
+    worker = WorkerService(
+        config, _Store(), vision, _Embedder(), _Vocab(), _Notifier(),  # type: ignore[arg-type]
+        client_ssl_context=None, media_fingerprint="", lpr=fake,  # type: ignore[arg-type]
+    )
+
+    async def fake_fetch(url):
+        return b"mp4"
+
+    async def fake_extract(mp4, offset, *, max_side=None):
+        return _jpeg((320, 180))
+
+    worker._fetch_bytes = fake_fetch  # type: ignore[method-assign]
+    worker._extract_frame = fake_extract  # type: ignore[method-assign]
+    return worker, fake, vision
+
+
+async def test_recognize_keyframes_uploads_ram_lpr_and_plate_crops_in_one_post(tmp_path: Path):
+    received: list[dict[str, Any]] = []
+
+    async def handler(request: web.Request) -> web.Response:
+        parts: dict[str, Any] = {}
+        reader = await request.multipart()
+        while (part := await reader.next()) is not None:
+            data = await part.read()
+            parts[part.name] = {
+                "filename": part.filename,
+                "type": part.headers.get("Content-Type"),
+                "data": bytes(data),
+            }
+        received.append({"path": request.path, "parts": parts})
+        return web.json_response({"ok": True})
+
+    app = web.Application()
+    app.router.add_post("/internal/aiprocessors/recognize-anything", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    worker, fake, vision = _lpr_worker(tmp_path, [_plate("ABC1234", 0.93, 12345)])
+    worker._session = aiohttp.ClientSession()
+    try:
+        url = f"http://127.0.0.1:{port}/internal/aiprocessors/recognize-anything"
+        job = _QueuedJob(2, 0, "recognizeKeyFrames", _vehicle_body(), url, 0.0, 1e12)
+        await worker._run_recognize_keyframes(job)
+    finally:
+        await worker._session.close()
+        await runner.cleanup()
+
+    assert len(received) == 1, "ram + lpr + crops must arrive in a single POST"
+    parts = received[0]["parts"]
+    assert set(parts) == {"ram", "lpr", "920001"}
+    assert parts["ram"]["filename"] == "description.json"
+    assert parts["lpr"]["filename"] == "lpr.json" and parts["lpr"]["type"] == "application/json"
+    assert parts["920001"]["type"] == "image/jpeg" and parts["920001"]["data"].startswith(b"\xff\xd8")
+    ram = json.loads(parts["ram"]["data"])
+    lpr = json.loads(parts["lpr"]["data"])
+    assert ram["eventId"] == lpr["eventId"] == "evt-lpr-1"
+    assert ram["cameraId"] == lpr["cameraId"] == "gate"
+    validate_lpr_inference_schema(lpr)
+    assert lpr["lprAttrs"]["12345"]["matchedName"] == "ABC1234"
+    assert lpr["lprAttrs"]["12345"]["objectType"] == "vehicle"
+    # Lone vehicle -> VLM colour/type attached to the vehicle tracker only
+    assert lpr["lprAttrs"]["12345"]["color"] == {"val": "gray", "confidence": 75}
+    assert lpr["lprAttrs"]["12345"]["vehicleType"] == {"val": "car", "confidence": 75}
+    assert lpr["lprAttrs"]["920001"]["objectType"] == "licensePlate"
+    # LPR scanned the vehicle region, and the known plate named the VLM subject
+    assert fake.frames[0][2] == [(12345, pytest.approx((0.2, 0.25, 0.7, 0.85)))]
+    assert vision.calls[0]["people"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
+    assert worker.status()["lprUploads"] == 1
+    assert worker.recent_events[0]["identities"][0] == {
+        "name": "Colin's Tesla", "source": "lpr", "kind": "vehicle", "plate": "ABC1234", "similarity": 0.93,
+    }  # fmt: skip
+
+
+async def test_lpr_part_omitted_without_plates_or_native_protect(tmp_path: Path):
+    calls: list[dict[str, Any]] = []
+
+    async def capture(url, payload, images=None, extra_json_parts=None):
+        calls.append({"payload": payload, "images": images, "extra": extra_json_parts})
+
+    # No plate recognized -> no lpr part
+    worker, _fake, _v = _lpr_worker(tmp_path / "a", [])
+    worker._post_ram_callback = capture  # type: ignore[method-assign]
+    await worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", _vehicle_body(), "u", 0.0, 1e12))
+    assert calls[-1]["extra"] is None and calls[-1]["images"] == []
+
+    # native_protect off -> plate still names the vehicle for captions, but no lpr part
+    worker, _fake, vision = _lpr_worker(tmp_path / "b", [_plate("ABC1234", 0.93, 12345)], native=False)
+    worker._post_ram_callback = capture  # type: ignore[method-assign]
+    await worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", _vehicle_body(), "u", 0.0, 1e12))
+    assert calls[-1]["extra"] is None
+    assert vision.calls[0]["people"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
+
+    # Plain "video" ramType with vehicleMeta still carries the lpr part
+    worker, _fake, _v = _lpr_worker(tmp_path / "c", [_plate("XYZ789", 0.9, 12345)])
+    worker._post_ram_callback = capture  # type: ignore[method-assign]
+    await worker._run_recognize_keyframes(
+        _QueuedJob(2, 0, "recognizeKeyFrames", _vehicle_body("video"), "u", 0.0, 1e12)
+    )
+    assert set(calls[-1]["extra"]) == {"lpr"}
+    assert [n for n, _ in calls[-1]["images"]] == ["920001"]
+
+
+# ----------------------------------------------------------------------------------------------
+# Feature flags + config
+# ----------------------------------------------------------------------------------------------
+
+
+def _control(cfg: Config, tmp_path: Path) -> ControlService:
+    async def handler(env):
+        return {"status": "queued"}
+
+    return ControlService(
+        cfg,
+        DeviceStateStore(tmp_path / "ctl"),
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=handler,
+        queue_status=lambda: {"queued": 0, "active": 0},
+    )
+
+
+def test_control_get_info_support_license_plate_recognition(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "s").resolve_defaults()
+    flags = _control(cfg, tmp_path).get_info()["featureFlags"]
+    assert flags["supportLicensePlateRecognition"] == {"enabled": False, "version": "v1"}
+    cfg.lpr.enabled = True
+    flags = _control(cfg, tmp_path).get_info()["featureFlags"]
+    assert flags["supportLicensePlateRecognition"] == {"enabled": True, "version": "v1"}
+    cfg.lpr.native_protect = False
+    flags = _control(cfg, tmp_path).get_info()["featureFlags"]
+    assert flags["supportLicensePlateRecognition"]["enabled"] is False
+
+
+def test_lpr_config_defaults_validation_and_env(tmp_path: Path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "s").resolve_defaults()
+    assert cfg.lpr.enabled is False and cfg.lpr.native_protect is True
+    assert cfg.lpr.model_dir == str(cfg.state_dir / "models" / "lpr")
+    assert (cfg.lpr.detector, cfg.lpr.ocr_model) == ("yolox_tiny", "cct_s_v2")
+    assert (cfg.lpr.min_det_score, cfg.lpr.min_ocr_confidence) == (0.45, 0.65)
+    assert (cfg.lpr.min_plate_chars, cfg.lpr.max_plate_chars, cfg.lpr.min_plate_px, cfg.lpr.max_frames) == (
+        3, 10, 24, 6,
+    )  # fmt: skip
+
+    for key, bad in (
+        ("threads", 0),
+        ("min_det_score", 1.5),
+        ("min_ocr_confidence", 0.0),
+        ("min_plate_chars", 11),
+        ("min_plate_px", 2),
+        ("max_frames", 0),
+        ("detector", "yolo-v9-t-384"),
+        ("ocr_model", "nope"),
+    ):
+        bad_cfg = Config(state_dir=tmp_path / "s")
+        setattr(bad_cfg.lpr, key, bad)
+        with pytest.raises(ValueError):
+            bad_cfg.resolve_defaults()
+
+    monkeypatch.setenv("KEYSTONE_STATE_DIR", str(tmp_path / "env"))
+    monkeypatch.setenv("KEYSTONE_LPR_ENABLED", "true")
+    monkeypatch.setenv("KEYSTONE_LPR_NATIVE_PROTECT", "0")
+    monkeypatch.setenv("KEYSTONE_LPR_DETECTOR", "YOLOX-S")
+    monkeypatch.setenv("KEYSTONE_LPR_OCR_MODEL", "cct_xs_v2")
+    monkeypatch.setenv("KEYSTONE_LPR_THREADS", "3")
+    monkeypatch.setenv("KEYSTONE_LPR_MIN_OCR_CONFIDENCE", "0.8")
+    monkeypatch.setenv("KEYSTONE_LPR_MAX_FRAMES", "4")
+    monkeypatch.setenv("KEYSTONE_LPR_MODEL_DIR", str(tmp_path / "m"))
+    env_cfg = load_config()
+    assert env_cfg.lpr.enabled is True and env_cfg.lpr.native_protect is False
+    assert env_cfg.lpr.detector == "yolox_s" and env_cfg.lpr.ocr_model == "cct_xs_v2"
+    assert env_cfg.lpr.threads == 3 and env_cfg.lpr.min_ocr_confidence == 0.8
+    assert env_cfg.lpr.max_frames == 4 and env_cfg.lpr.model_dir == str(tmp_path / "m")
+
+
+def test_lpr_config_from_yaml(tmp_path: Path, monkeypatch):
+    for key in list(__import__("os").environ):
+        if key.startswith("KEYSTONE_"):
+            monkeypatch.delenv(key, raising=False)
+    path = tmp_path / "c.yaml"
+    path.write_text(
+        f"state_dir: {tmp_path / 'y'}\nlpr:\n  enabled: true\n  min_plate_px: 30\n  detector: yolox_s\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(path)
+    assert cfg.lpr.enabled is True and cfg.lpr.min_plate_px == 30 and cfg.lpr.detector == "yolox_s"
+
+
+# ----------------------------------------------------------------------------------------------
+# AI Port: licensePlate feature, ChangeSmartDetectSettings, EventSmartDetect leave payload
+# ----------------------------------------------------------------------------------------------
+
+
+class _FakeDetector:
+    async def prepare(self) -> None:
+        return None
+
+    async def detect(self, image_bytes: bytes) -> list[Detection]:
+        return []
+
+
+def _aiport(tmp_path: Path, *, lpr: Any = None, enabled: bool = True, native: bool = True) -> AiPortService:
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.lpr.enabled = enabled
+    cfg.lpr.native_protect = native
+    cfg.resolve_defaults()
+    return AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector(), lpr=lpr)  # type: ignore[arg-type]
+
+
+def test_aiport_features_advertise_license_plate(tmp_path: Path):
+    shared = _FakeLpr([])
+    assert "licensePlate" in _aiport(tmp_path / "a", lpr=shared)._features_payload()["smartDetect"]
+    assert "licensePlate" not in _aiport(tmp_path / "b", lpr=None)._features_payload()["smartDetect"]
+    assert "licensePlate" not in _aiport(tmp_path / "c", lpr=shared, native=False)._features_payload()["smartDetect"]
+    assert "licensePlate" not in _aiport(tmp_path / "d", lpr=shared, enabled=False)._features_payload()["smartDetect"]
+    svc = _aiport(tmp_path / "e", lpr=shared)
+    assert svc.lpr is shared  # same instance as the AI Key worker: no duplicate model RAM
+
+
+def test_aiport_change_smart_detect_settings_keeps_license_plate(tmp_path: Path):
+    svc = _aiport(tmp_path, lpr=_FakeLpr([]))
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://127.0.0.1/s1")
+    assert cam.enabled_types == {"person", "vehicle", "animal"}
+    svc._cameras["CAM1"] = cam
+    cam.tracker = SmartDetectTracker(
+        device_id="CAM1", snapshots=SnapshotRingBuffer(), allowed_types=svc._tracker_types(cam)
+    )
+    assert not cam.tracker.lpr_enabled
+    svc._handle_smart_detect_settings(
+        {"deviceID": "CAM1", "objectTypes": ["person", "vehicle", "licensePlate", "bogus"]}
+    )
+    assert cam.enabled_types == {"person", "vehicle", "licensePlate"}
+    assert cam.tracker.lpr_enabled
+    # licensePlate alone still tracks vehicles (plates are read off vehicle tracks)
+    svc._handle_smart_detect_settings({"deviceID": "CAM1", "objectTypes": ["licensePlate"]})
+    assert cam.enabled_types == {"licensePlate"}
+    assert cam.tracker.allowed_types == {"licensePlate", "vehicle"}
+    svc._handle_smart_detect_settings({"deviceID": "CAM1", "objectTypes": ["vehicle"]})
+    assert not cam.tracker.lpr_enabled
+    # Without a shared recognizer, licensePlate is retained but does not force vehicle tracking
+    plain = _aiport(tmp_path / "plain", lpr=None)
+    cam2 = PairedCameraState(device_id="CAM2", stream_url="rtsp://127.0.0.1/s2", enabled_types={"licensePlate"})
+    assert plain._tracker_types(cam2) == {"licensePlate"}
+
+
+def _vehicle_det(x: float = 0.2) -> Detection:
+    return Detection(
+        object_type="vehicle",
+        confidence=0.9,
+        box_1000=(int(x * 1000), 200, 400, 500),
+        box_norm=(x, 0.2, x + 0.4, 0.7),
+        vehicle_type="car",
+    )
+
+
+def _frame_jpeg() -> bytes:
+    return _jpeg((320, 180), (120, 30, 30))
+
+
+async def test_aiport_lpr_attaches_plate_to_vehicle_leave_payload(tmp_path: Path):
+    plate = _plate("ARMSRNG", 0.91, None)
+    plate.candidates = [("ARMSRNG", 0.91), ("ARMSRN6", 0.04)]
+    fake = _FakeLpr([plate])
+    svc = _aiport(tmp_path, lpr=fake)
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://127.0.0.1/s1")
+    cam.enabled_types = {"person", "vehicle", "licensePlate"}
+    svc._cameras["CAM1"] = cam
+    cam.tracker = SmartDetectTracker(
+        device_id="CAM1", snapshots=SnapshotRingBuffer(), allowed_types=svc._tracker_types(cam), confirm_hits=1
+    )
+    frame = _frame_jpeg()
+
+    enter = cam.tracker.update([_vehicle_det()], frame, wall_ms=1000, stream_ms=0)
+    assert enter[0]["edgeType"] == "enter" and enter[0]["descriptors"][0]["name"] == ""
+    assert svc._lpr_ready_for(cam)
+    await svc._run_lpr(cam, frame, 1000)
+    assert cam.plates_recognized == 1
+    kw, regions = fake.frames[-1]
+    assert kw["vehicle_tracker_ids"] == [1000] and regions == [pytest.approx((0.2, 0.2, 0.6, 0.7))]
+
+    moving = cam.tracker.update([_vehicle_det(0.3)], frame, wall_ms=1600, stream_ms=600)
+    assert moving[0]["descriptors"][0]["name"] == "ARMSRNG"
+
+    # Locked (>= 0.88): no re-scan of this vehicle track
+    assert cam.tracker.lpr_candidates(1600, lock_conf=LPR_LOCK_CONFIDENCE) == []
+
+    leave = cam.tracker.update([], frame, wall_ms=9000, stream_ms=8000)[0]
+    assert leave["edgeType"] == "leave"
+    snap = leave["smartDetectSnapshots"][0]
+    assert snap["smartDetectSnapshotType"] == "vehicle"
+    assert snap["smartDetectSnapshotName"] == "ARMSRNG"
+    attrs = leave["trackerIDAttrMap"]["1000"]
+    assert attrs["trackerId"] == 1000 and attrs["objectType"] == "vehicle"
+    assert attrs["confidence"] == 90 and attrs["zone"] == [1]
+    assert attrs["matchedName"] == "ARMSRNG"
+    assert attrs["namesTopK"] == ["ARMSRNG", "0.910000", "ARMSRN6", "0.040000"]
+    assert all(type(v) is str for v in attrs["namesTopK"])
+    assert attrs["topKCandidate"] == [
+        {"name": "ARMSRNG", "confidence": 0.91},
+        {"name": "ARMSRN6", "confidence": 0.04},
+    ]
+    validate_attribute_schema({k: v for k, v in attrs.items() if k not in {"trackerId", "confidence", "zone"}})
+    assert leave["descriptors"][0]["name"] == "ARMSRNG"
+
+
+async def test_aiport_lpr_gated_by_settings_and_readiness(tmp_path: Path):
+    fake = _FakeLpr([_plate("ARMSRNG", 0.95, None)])
+    svc = _aiport(tmp_path, lpr=fake)
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://127.0.0.1/s1")
+    svc._cameras["CAM1"] = cam
+    cam.tracker = SmartDetectTracker(
+        device_id="CAM1", snapshots=SnapshotRingBuffer(), allowed_types=svc._tracker_types(cam), confirm_hits=1
+    )
+    # licensePlate not enabled by Protect -> no LPR, and no plate fields on leave
+    assert not svc._lpr_ready_for(cam)
+    cam.tracker.update([_vehicle_det()], _frame_jpeg(), wall_ms=1000, stream_ms=0)
+    assert cam.tracker.lpr_candidates(1000, lock_conf=LPR_LOCK_CONFIDENCE) == []
+    leave = cam.tracker.update([], _frame_jpeg(), wall_ms=9000, stream_ms=8000)[0]
+    assert "smartDetectSnapshotName" not in leave["smartDetectSnapshots"][0]
+    assert "matchedName" not in leave["trackerIDAttrMap"]["1000"]
+
+    cam.enabled_types = {"vehicle", "licensePlate"}
+    assert svc._lpr_ready_for(cam)
+    fake.ready = False
+    assert not svc._lpr_ready_for(cam)
+
+
+def test_tracker_set_plate_keeps_best_read():
+    tracker = SmartDetectTracker(
+        device_id="C", snapshots=SnapshotRingBuffer(), allowed_types={"vehicle", "licensePlate"}, confirm_hits=1
+    )
+    tracker.update([_vehicle_det()], _frame_jpeg(), wall_ms=1, stream_ms=0)
+    assert tracker.set_plate(1000, "ABC123", 0.7, [("ABC123", 0.7)])
+    assert not tracker.set_plate(1000, "ABC128", 0.6, [("ABC128", 0.6)])
+    assert tracker.set_plate(1000, "ABC123", 0.8, [("ABC123", 0.8)])
+    assert tracker._tracks[1000].plate_text == "ABC123" and tracker._tracks[1000].plate_conf == 0.8
+    assert not tracker.set_plate(4242, "ZZZ999", 0.99, [])
+    for _ in range(20):
+        tracker.note_lpr_attempt(1000)
+    assert tracker.lpr_candidates(1, lock_conf=0.99) == []  # attempt budget exhausted

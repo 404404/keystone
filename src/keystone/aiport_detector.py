@@ -18,6 +18,7 @@ import numpy as np
 from PIL import Image
 
 from .brand import USER_AGENT
+from .lpr import plate_recognition_attrs
 
 LOG = logging.getLogger(__name__)
 
@@ -738,6 +739,11 @@ class _Track:
     loitering: dict[int, int] = field(default_factory=dict)
     loiter_hit: set[int] = field(default_factory=set)
     idle_since_ms: int = 0
+    # License plate (vehicles only, AI Port LPR): best read so far + top-K alternates
+    plate_text: str = ""
+    plate_conf: float = 0.0
+    plate_candidates: list[tuple[str, float]] = field(default_factory=list)
+    lpr_attempts: int = 0
 
     def reset_geometry(self) -> None:
         self.line_side.clear()
@@ -792,6 +798,54 @@ class SmartDetectTracker:
     _line_level: dict[int, int] = field(default_factory=dict)
     _loiter_open: set[int] = field(default_factory=set)
     _loiter_level: dict[int, int] = field(default_factory=dict)
+
+    @property
+    def lpr_enabled(self) -> bool:
+        return "licensePlate" in self.allowed_types
+
+    def lpr_candidates(
+        self, wall_ms: int, *, lock_conf: float, max_attempts: int = 20
+    ) -> list[tuple[int, tuple[float, float, float, float]]]:
+        """Moving vehicle tracks seen in the frame at ``wall_ms`` that still need a plate read."""
+        if not self.lpr_enabled:
+            return []
+        return [
+            (tid, tr.box_norm)
+            for tid, tr in self._tracks.items()
+            if tr.object_type == "vehicle"
+            and tr.last_seen_ms == wall_ms
+            and not tr.stationary
+            and tr.plate_conf < lock_conf
+            and tr.lpr_attempts < max_attempts
+        ]
+
+    def note_lpr_attempt(self, tracker_id: int) -> None:
+        tr = self._tracks.get(tracker_id)
+        if tr is not None:
+            tr.lpr_attempts += 1
+
+    def set_plate(
+        self, tracker_id: int, text: str, confidence: float, candidates: list[tuple[str, float]]
+    ) -> bool:
+        """Attach a plate read to a vehicle track if it beats the current one."""
+        tr = self._tracks.get(tracker_id)
+        if tr is None or tr.object_type != "vehicle" or not text:
+            return False
+        if text == tr.plate_text:
+            # Same plate again: keep the best confidence, refresh alternates.
+            if confidence > tr.plate_conf:
+                tr.plate_conf = confidence
+                tr.plate_candidates = list(candidates) or [(text, confidence)]
+            return True
+        if confidence <= tr.plate_conf:
+            return False
+        tr.plate_text = text
+        tr.plate_conf = confidence
+        tr.plate_candidates = list(candidates) or [(text, confidence)]
+        return True
+
+    def _plate_for(self, tr: _Track) -> str:
+        return tr.plate_text if (self.lpr_enabled and tr.object_type == "vehicle") else ""
 
     def set_lines(self, lines: list[SmartLine]) -> None:
         """Replace tripwires; keep counts/side state only for lines whose geometry is unchanged."""
@@ -1328,7 +1382,7 @@ class SmartDetectTracker:
             "lines": line_ids,
             "loiterZones": loiter_ids,
             "matchedId": None,
-            "name": "",
+            "name": self._plate_for(tr),
             "objectType": tr.object_type,
             "speed": None,
             "stationary": False,
@@ -1402,19 +1456,22 @@ class SmartDetectTracker:
 
             conf_int = max(1, min(99, round(tr.best_conf * 100)))
             x, y, bw, bh = tr.best_box_1000
-            snaps.append(
-                {
-                    "trackerID": int(tr.tracker_id),
-                    "clockBestWall": tr.best_wall_ms,
-                    "clockBestMonotonic": tr.best_stream_ms,
-                    "smartDetectSnapshot": fname,
-                    "smartDetectSnapshotType": tr.object_type,
-                    "smartDetectSnapshotWidth": cw,
-                    "smartDetectSnapshotHeight": ch,
-                    "smartDetectHeatmap": "",
-                    "boundingBox": [int(x), int(y), int(bw), int(bh)],
-                }
-            )
+            plate = self._plate_for(tr)
+            snap: dict[str, Any] = {
+                "trackerID": int(tr.tracker_id),
+                "clockBestWall": tr.best_wall_ms,
+                "clockBestMonotonic": tr.best_stream_ms,
+                "smartDetectSnapshot": fname,
+                "smartDetectSnapshotType": tr.object_type,
+                "smartDetectSnapshotWidth": cw,
+                "smartDetectSnapshotHeight": ch,
+                "smartDetectHeatmap": "",
+                "boundingBox": [int(x), int(y), int(bw), int(bh)],
+            }
+            if plate:
+                # Protect's parseSnapshotSmartDetectTypes: vehicle snapshot + name -> licensePlate
+                snap["smartDetectSnapshotName"] = plate
+            snaps.append(snap)
             entry: dict[str, Any] = {
                 "objectType": tr.object_type,
                 "confidence": conf_int,
@@ -1423,6 +1480,9 @@ class SmartDetectTracker:
             }
             if tr.object_type == "vehicle" and tr.vehicle_type:
                 entry["vehicleType"] = {"confidence": conf_int, "val": tr.vehicle_type}
+            if plate:
+                # VehicleRecognizer: matchedName on a vehicle joins smartDetectObjectGroup vehicle_LPR-<PLATE>
+                entry.update(plate_recognition_attrs("vehicle", plate, tr.plate_candidates))
             attr_map[str(tr.tracker_id)] = entry
 
         return {

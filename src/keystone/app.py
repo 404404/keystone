@@ -16,6 +16,7 @@ from .discovery import DiscoveryService, DiscoveryTarget
 from .embedder import Embedder, create_embedder
 from .enhancer import FaceEnhancer
 from .face import FaceRecognizer
+from .lpr import LicensePlateRecognizer
 from .notifier import EventNotifier
 from .ram_tags import RamTagVocabulary
 from .search import SearchService
@@ -43,6 +44,7 @@ class KeystoneRuntime:
         embedder: Embedder | None = None,
         vision: VisionClient | None = None,
         stt: Transcriber | None = None,
+        lpr: LicensePlateRecognizer | None = None,
     ) -> None:
         self.config = config.resolve_defaults()
         self.store = DeviceStateStore(self.config.state_dir, self.config.device.mac)
@@ -58,6 +60,10 @@ class KeystoneRuntime:
         )
         self.stt: Transcriber | None = (
             (stt or create_transcriber(self.config.stt)) if self.config.stt.enabled else None
+        )
+        # One shared recognizer (one copy of the weights) for the AI Key worker and the AI Port.
+        self.lpr: LicensePlateRecognizer | None = (
+            (lpr or LicensePlateRecognizer(self.config.lpr)) if self.config.lpr.enabled else None
         )
 
         self.control: ControlService | None = None
@@ -101,6 +107,7 @@ class KeystoneRuntime:
             "faces": self.faces.status() if self.faces else {"enabled": False},
             "enhance": self.enhancer.status() if self.enhancer else {"enabled": False},
             "stt": self._stt_status(),
+            "lpr": self._lpr_status(),
             "embeddings": {
                 "enabled": self.config.embeddings.enabled,
                 "backend": self.config.embeddings.backend,
@@ -112,6 +119,17 @@ class KeystoneRuntime:
                 "retroactiveBatchDelayMs": self.config.embeddings.retroactive_batch_delay_ms,
                 **(self.embedder.status() if hasattr(self.embedder, "status") else {}),
             },
+        }
+
+    def _lpr_status(self) -> dict[str, Any]:
+        if self.lpr is None:
+            return {"enabled": False}
+        worker = self.worker.status() if self.worker else {}
+        return {
+            **self.lpr.status(),
+            "aiKeyEvents": worker.get("lprEvents", 0),
+            "aiKeyPlates": worker.get("lprPlates", 0),
+            "aiKeyUploads": worker.get("lprUploads", 0),
         }
 
     def _stt_status(self) -> dict[str, Any]:
@@ -197,6 +215,14 @@ class KeystoneRuntime:
             except Exception as exc:
                 LOG.error("Speech-to-text model not ready: %s", exc)
 
+        # License plate models. A failure leaves LPR off for the AI Port (which only runs a
+        # ready recognizer); AI Key jobs retry prepare() lazily on the next vehicle event.
+        if self.lpr is not None:
+            try:
+                await self.lpr.prepare()
+            except Exception as exc:
+                LOG.error("License plate recognition not ready: %s", exc)
+
         self.worker = WorkerService(
             self.config,
             self.store,
@@ -209,6 +235,7 @@ class KeystoneRuntime:
             faces=self.faces,
             enhancer=self.enhancer,
             stt=self.stt,
+            lpr=self.lpr,
         )
         self.search = SearchService(
             self.config,
@@ -279,6 +306,7 @@ class KeystoneRuntime:
             self.aiport = AiPortService(
                 self.config,
                 expected_fingerprint=control_fp,
+                lpr=self.lpr,
             )
             await self.aiport.start()
 

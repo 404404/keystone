@@ -202,18 +202,21 @@ class Identity:
     """An identity attached to an event (face, Protect-native, or propagated)."""
 
     name: str
-    source: str  # "face" | "protect" | "propagated"
+    source: str  # "face" | "protect" | "lpr" | "propagated"
     similarity: float = 0.0
     margin: float = 0.0
     faces: int = 0
     from_camera: str = ""
     seconds_ago: int | None = None
     kind: str = "person"  # "person" | "vehicle" (Protect LPR names)
+    plate: str = ""  # License plate read by local LPR (source "lpr")
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"name": self.name, "source": self.source}
         if self.kind != "person":
             out["kind"] = self.kind
+        if self.plate:
+            out["plate"] = self.plate
         if self.source != "protect":
             out["similarity"] = round(self.similarity, 4)
         if self.source == "face":
@@ -236,6 +239,11 @@ class Identity:
                 f"{self.name} (identified by face on {self.from_camera}{when}; "
                 "same person by appearance)"
             )
+        if self.source == "lpr":
+            plate = self.plate or self.name
+            if self.name != plate:
+                return f"{self.name} (vehicle identified by license plate {plate})"
+            return f"the vehicle with license plate {plate} (read by license plate recognition)"
         if self.source == "protect":
             if self.kind == "vehicle":
                 return f"{self.name} (vehicle identified by UniFi Protect license plate)"

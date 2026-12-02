@@ -213,7 +213,10 @@ class ControlService:
                 "version": "v1",
             },
             "supportFaceRecognition": {"enabled": False, "version": "v1"},
-            "supportLicensePlateRecognition": {"enabled": False, "version": "v1"},
+            "supportLicensePlateRecognition": {
+                "enabled": bool(self.config.lpr.enabled and self.config.lpr.native_protect),
+                "version": "v1",
+            },
             # Protect 7.3 mapped AI_FEATURE.SPEECH_TO_TEXT to "supportTts";
             # Protect 7.4 split "supportStt" out and defaults an omitted supportStt to enabled.
             "supportTts": {"enabled": bool(self.config.stt.enabled), "version": "v1"},
