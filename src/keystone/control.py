@@ -224,7 +224,7 @@ class ControlService:
             # Protect 7.4 split "supportStt" out and defaults an omitted supportStt to enabled.
             "supportTts": {"enabled": bool(self.config.stt.enabled), "version": "v1"},
             "supportStt": {"enabled": bool(self.config.stt.enabled), "version": "v1"},
-            "supportPersonReId": {"enabled": False, "version": "v1"},
+            "supportPersonReId": {"enabled": clip_on, "version": "v1"},
             "supportDeepMode": False,
             "supportVlm": False,
             "aiMode": "basic",

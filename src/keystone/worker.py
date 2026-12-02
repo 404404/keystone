@@ -19,7 +19,7 @@ from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
@@ -27,7 +27,7 @@ from PIL import Image
 
 from .config import Config
 from .control import CommandError, DeviceStateStore
-from .embedder import Embedder
+from .embedder import CLIP_DIM, Embedder
 from .enhancer import FaceEnhancer
 from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
 from .lpr import (
@@ -39,9 +39,14 @@ from .lpr import (
 from .native_face import build_face_inference_payload, deduplicate_event_faces
 from .notifier import EventNotifier
 from .ram_tags import RamTagVocabulary
+from .reid import REID_MODEL, project_to_reid_1024
 from .stt import Transcriber, build_stt_payload, clean_segments, extract_audio
 from .tls import PinnedTCPConnector
 from .vlm import VisionClient, VisionResult
+from .wildlife import WildlifeClassifier, WildlifeResult
+
+if TYPE_CHECKING:
+    from .aiport_detector import YoloxDetector
 
 LOG = logging.getLogger(__name__)
 
@@ -84,6 +89,13 @@ _CLASS_MENTION_PATTERNS: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     ),
 }
+
+
+def _add_wildlife_tags(tags: list[dict[str, Any]], result: WildlifeResult) -> None:
+    existing = {entry["tag"] for entry in tags}
+    for tag in result.ram_tags:
+        if tag not in existing:
+            tags.append({"tag": tag, "confScore": round(result.confidence, 4)})
 
 
 def _is_usable_context_region(region: tuple[float, float, float, float]) -> bool:
@@ -209,6 +221,7 @@ def _as_tracker_id(raw: Any) -> int | None:
 
 _PRIORITY_ORDER = {
     "on_demand": 0,
+    "segment": 0,
     "reverify": 1,
     "describeImage": 2,
     "recognizeKeyFrames": 2,
@@ -739,6 +752,7 @@ class WorkerService:
         enhancer: FaceEnhancer | None = None,
         stt: Transcriber | None = None,
         lpr: LicensePlateRecognizer | None = None,
+        detector: YoloxDetector | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -752,6 +766,8 @@ class WorkerService:
         self.enhancer = enhancer
         self.stt = stt
         self.lpr = lpr
+        self.detector = detector
+        self.wildlife = WildlifeClassifier(embedder, vocab)
 
         # Live jobs (recognizeKeyFrames, describeImage, on_demand, reverify) and retroactive
         # indexImages jobs use separate bounded queues: a retroactive burst can never take a
@@ -1445,6 +1461,12 @@ class WorkerService:
             inner = body.get("payload") or {}
             if target == ":7968/on_demand_inference":
                 op = "on_demand"
+            elif target in (":7445/segment-video", ":7445/segment-url"):
+                if not self.config.embeddings.enabled or self.config.embeddings.backend.lower() != "clip":
+                    raise ValueError("Segmentation requires CLIP embeddings")
+                if not body.get("resUrl") or not (inner.get("videoUrl") or inner.get("imageUrl")):
+                    raise ValueError("Segmentation requires a media URL and resUrl")
+                op = "segment"
             elif target == ":7788/v1/models/second_verifier_mlabel/inference":
                 if (
                     not self.config.embeddings.enabled
@@ -1937,10 +1959,47 @@ class WorkerService:
             await self._run_index_images(job)
         elif job.operation == "on_demand":
             await self._run_on_demand(job)
+        elif job.operation == "segment":
+            await self._run_segment(job)
         elif job.operation == "reverify":
             await self._run_reverify(job)
         elif job.operation == "speechToText":
             await self._run_speech_to_text(job)
+
+    async def _run_segment(self, job: _QueuedJob) -> None:
+        body = job.payload
+        video = body.get("videoUrl")
+        url = self._resolve_controller_url(video or body["imageUrl"])
+        if video:
+            params = dict(parse_qsl(urlsplit(url).query))
+            start = int(params.get("start", body.get("start", 0)))
+            offset_s = max(0, int(body.get("timestamp", start)) - start) / 1000
+            data = await self._fetch_bytes(rewrite_export_to_mp4(url))
+            frame = await self._extract_frame(data, offset_s)
+        else:
+            frame = await self._fetch_bytes(url)
+
+        objects = [("person", (0.0, 0.0, 1.0, 1.0))]
+        if self.detector is not None:
+            objects = [(d.object_type, d.box_norm) for d in await self.detector.detect(frame)
+                       if d.object_type in _SNAPSHOT_TYPES]
+        results = []
+        if objects:
+            vectors = await self.embedder.embed_image_crops(frame, [box for _, box in objects])
+            for (kind, box), vec in zip(objects, vectors, strict=True):
+                if len(vec) != CLIP_DIM:
+                    raise ValueError("Invalid CLIP segment embedding dimension")
+                x1, y1, x2, y2 = box
+                item = {
+                    "objectType": kind,
+                    "bbox": list(box),
+                    "contour": [[x1, y1], [x2, y1], [x2, y2], [x1, y2]],
+                    "embedding": [round(v, 6) for v in vec],
+                }
+                if kind == "person":
+                    item.update(reidEmbedding=project_to_reid_1024(vec), reidModel=REID_MODEL)
+                results.append(item)
+        await self._post_json_callback(job.res_url, {"results": results})
 
     async def _run_speech_to_text(self, job: _QueuedJob) -> None:
         """Protect speechToText: fetch audio-only MP4 export, transcribe, POST JSON segments.
@@ -2028,6 +2087,14 @@ class WorkerService:
             }
         )
 
+    async def _classify_animal(self, vector: list[float]) -> WildlifeResult | None:
+        try:
+            return await self.wildlife.classify(vector)
+        except Exception as exc:
+            # Text inference is optional; a failed prompt must not discard the RAM upload.
+            LOG.warning("Wildlife classification unavailable: %s", _format_exc(exc))
+            return None
+
     async def _run_recognize_keyframes(self, job: _QueuedJob) -> None:
         started = time.monotonic()
         body = job.payload
@@ -2079,6 +2146,8 @@ class WorkerService:
         by_ts: dict[int, list[tuple[int, tuple[float, float, float, float], str | None, str, float]]] = {}
         clip_vectors_by_ts: dict[int, list[list[float]]] = {}
         query_embeddings: list[tuple[str | None, list[float]]] = []
+        wildlife_by_crop: dict[tuple[int, int], WildlifeResult] = {}
+        scene_wildlife = None
         clip_embed_ms = 0
 
         if self.config.embeddings.enabled:
@@ -2086,25 +2155,45 @@ class WorkerService:
             for tracker, ts, region, kind, mode, conf in targets:
                 by_ts.setdefault(ts, []).append((tracker, region, kind, mode, conf))
 
-            if self.config.embeddings.backend == "clip":
+            if self.config.embeddings.backend.lower() == "clip":
                 t_clip_start = time.monotonic()
                 for ts, objs in sorted(by_ts.items()):
                     if ts not in frame_cache:
                         frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000.0)
                     vectors = await self.embedder.embed_image_crops(frame_cache[ts], [o[1] for o in objs])
                     clip_vectors_by_ts[ts] = vectors
-                    for (_tracker, region, kind, _mode, _conf), vec in zip(objs, vectors, strict=True):
+                    for (tracker, region, kind, _mode, _conf), vec in zip(objs, vectors, strict=True):
+                        if (kind or "").lower() == "animal" and len(vec) == CLIP_DIM:
+                            if match := await self._classify_animal(vec):
+                                wildlife_by_crop[tracker, ts] = match
                         if _is_usable_context_region(region):
                             query_embeddings.append((kind, vec))
-                if (
-                    not targets
-                    and not query_embeddings
-                    and self.config.vision.cross_camera_context_seconds > 0
-                    and vlm_frames
-                ):
+                # Indexing may select only person/vehicle thumbnails in a mixed event.
+                # Use the best remaining animal ROI, or the scene if Protect sent only a trigger.
+                fallback_animal = False
+                if not any((t[3] or "").lower() == "animal" for t in targets):
+                    animal_roi = max(
+                        (r for source in ("thumbnailMeta", "roiMeta")
+                         for r in extract_meta_regions(body.get(source))
+                         if (r[3] or "").lower() == "animal" and clip_start <= r[1] <= clip_end),
+                        key=lambda r: r[4], default=None,
+                    )
+                    if animal_roi:
+                        _, ts, coord, _, _ = animal_roi
+                        if ts not in frame_cache:
+                            frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000)
+                        [vec] = await self.embedder.embed_image_crops(frame_cache[ts], [_pad_xywh_1000(coord)])
+                        scene_wildlife = await self._classify_animal(vec)
+                    else:
+                        fallback_animal = "animal" in (body.get("smartDetectTypes") or [])
+                needs_context = not targets and self.config.vision.cross_camera_context_seconds > 0
+                if (needs_context or fallback_animal) and vlm_frames:
                     mid_frame = vlm_frames[len(vlm_frames) // 2]
                     [full_vec] = await self.embedder.embed_image_crops(mid_frame, [(0.0, 0.0, 1.0, 1.0)])
-                    query_embeddings.append((None, full_vec))
+                    if needs_context:
+                        query_embeddings.append((None, full_vec))
+                    if fallback_animal:
+                        scene_wildlife = await self._classify_animal(full_vec)
                 clip_embed_ms = round((time.monotonic() - t_clip_start) * 1000)
 
         # Local face recognition on full-resolution frames: Protect's best person thumbnails
@@ -2158,7 +2247,12 @@ class WorkerService:
         # events across cameras immediately see each other's completed descriptions.
         vlm_result = VisionResult(description="", tags=[], attributes={})
         t_vlm_start = time.monotonic()
+        wildlife_species = {w.species: w for w in wildlife_by_crop.values()}
         trigger_objects = extract_trigger_objects(body)
+        if scene_wildlife:
+            wildlife_species[scene_wildlife.species] = scene_wildlife
+            if "animal" not in trigger_objects:
+                trigger_objects.append("animal")
         if self.vision.enabled:
             async with self._vlm_sem:
                 hint = self._build_context_hint(
@@ -2167,6 +2261,10 @@ class WorkerService:
                     end_ms=end_ms,
                     queries=query_embeddings,
                 )
+                if wildlife_species:
+                    labels = [w.species + (" (predator)" if w.is_predator else " (non-predator)")
+                              for w in wildlife_species.values()]
+                    hint = f"{hint} Animal crop classifier suggests {', '.join(labels)}.".strip()
                 if not any(i.kind == "person" for i in identities):
                     propagated = self._find_identity_propagation(
                         camera_id=camera_id,
@@ -2206,6 +2304,9 @@ class WorkerService:
             description=vlm_result.description,
         )
 
+        for match in wildlife_species.values():
+            _add_wildlife_tags(scene_ram_tags, match)
+
         # Package detected object embeddings & snapshots for Find Anything
         t_tag_start = time.monotonic()
         thumbnail_tags: list[dict[str, Any]] = []
@@ -2217,6 +2318,8 @@ class WorkerService:
 
         if self.config.embeddings.enabled and targets:
             distinct_kinds = {t[3].lower() for t in targets if t[3]}
+            if wildlife_species:
+                distinct_kinds.add("animal")
             single_class_scene = len(distinct_kinds) <= 1
 
             for ts, objs in sorted(by_ts.items()):
@@ -2224,7 +2327,7 @@ class WorkerService:
                     frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000.0)
                 frame = frame_cache[ts]
 
-                if self.config.embeddings.backend == "clip":
+                if self.config.embeddings.backend.lower() == "clip":
                     vectors = clip_vectors_by_ts[ts]
                 else:
                     text_vec = await self.embedder.embed_text(
@@ -2242,6 +2345,8 @@ class WorkerService:
                         description=vlm_result.description if single_class_scene else "",
                         object_class=kind,
                     )
+                    if match := wildlife_by_crop.get((tracker, ts)):
+                        _add_wildlife_tags(obj_tags, match)
                     if mode == "existing":
                         thumbnail_tags.append(
                             {
@@ -2249,6 +2354,7 @@ class WorkerService:
                                 "tags": obj_tags,
                                 "trackerID": tracker,
                                 "imgEmbed": emb,
+                                **self._thumbnail_reid(kind, vec),
                             }
                         )
                     else:
@@ -2289,6 +2395,10 @@ class WorkerService:
 
         infer_tag_ms = clip_embed_ms + round((time.monotonic() - t_tag_start) * 1000)
         total_ms = round((time.monotonic() - started) * 1000)
+
+        for match in wildlife_species.values():
+            if not re.search(rf"\b{match.species}\b", vlm_result.description, re.I):
+                vlm_result.description = f"{vlm_result.description} Detected animal: {match.species}.".strip()
 
         ram_payload: dict[str, Any] = {
             "cameraId": camera_id,
@@ -2388,6 +2498,9 @@ class WorkerService:
             "indexedObjects": indexed_objects,
             "elapsedMs": total_ms,
         }
+        if wildlife_species:
+            event_record["wildlife"] = [{"species": w.species, "isPredator": w.is_predator}
+                                       for w in wildlife_species.values()]
         self.recent_events.appendleft(event_record)
         self.record_activity(
             {**event_record, "kind": "caption"},
@@ -2559,6 +2672,15 @@ class WorkerService:
                 out.append(None)
         return out
 
+    def _thumbnail_reid(self, kind: str | None, vec: list[float]) -> dict[str, list[float]]:
+        if (
+            kind == "person"
+            and self.config.embeddings.backend.lower() == "clip"
+            and len(vec) == CLIP_DIM
+        ):
+            return {"reidEmbed": project_to_reid_1024(vec)}
+        return {}
+
     async def _run_index_images(self, job: _QueuedJob) -> None:
         """Retroactive Find Anything indexing of one historical event (ramType=multipleImages).
 
@@ -2640,6 +2762,7 @@ class WorkerService:
                     "tags": tags,
                     "trackerID": tracker,
                     "imgEmbed": [round(v, 6) for v in vec],
+                    **self._thumbnail_reid(obj_class, vec),
                 }
             )
         infer_ms = round((time.monotonic() - t_infer) * 1000)

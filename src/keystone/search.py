@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 import contextlib
 import logging
 import re
@@ -26,48 +27,152 @@ LOG = logging.getLogger(__name__)
 MAX_SEARCH_IMAGE_BYTES = 6 * 1024 * 1024
 
 
+_MONTHS = {
+    name.lower(): i
+    for names in (calendar.month_name, calendar.month_abbr)
+    for i, name in enumerate(names)
+    if i
+}
+_WEEKDAYS = {name.lower(): i for i, name in enumerate(calendar.day_name)}
+_DAY = re.compile(
+    rf"\b(?:(?:on|from)\s+)?(?:(today|yesterday)|(?:(last)\s+)?({'|'.join(_WEEKDAYS)})|"
+    rf"({'|'.join(_MONTHS)})\s+(\d{{1,2}})|(\d{{1,2}})/(\d{{1,2}}))\b",
+    re.I,
+)
+_CLOCK = r"(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*[ap]m"
+_CLOCK_RANGE = rf"(?:between|from)\s+({_CLOCK})\s+(?:and|to)\s+({_CLOCK})"
+_FILLER = re.compile(r"\b(?:show\s+me|find|search\s+for|any|all|events?\s+of)\b", re.I)
+
+
+def _clock_on(day: datetime, clock: str) -> datetime:
+    hour, _, minute = clock[:-2].strip().partition(":")
+    return day.replace(hour=int(hour) % 12 + 12 * (clock[-2] == "p"), minute=int(minute or 0))
+
+
 def parse_time_window(query: str, now_epoch_ms: int, tz_name: str = "UTC") -> dict[str, Any]:
-    """Parse common relative English time phrases into Protect startTime/endTime ms."""
-    lowered = " ".join((query or "").lower().split())
+    """Return Protect's temporal filters plus the remaining visualQuery for local use."""
     try:
         tz = ZoneInfo(tz_name)
     except (ZoneInfoNotFoundError, ValueError):
         tz = ZoneInfo("UTC")
+    now = datetime.fromtimestamp(now_epoch_ms / 1000, tz)
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    visual = " ".join((query or "").split())
 
-    utc_now = datetime.fromtimestamp(now_epoch_ms / 1000, UTC)
-    local_now = utc_now.astimezone(tz)
-    midnight = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    def consume(match: re.Match[str]) -> None:
+        nonlocal visual
+        visual = visual[: match.start()] + " " + visual[match.end() :]
 
-    m_hours = re.search(r"\b(?:last|past)\s+(\d{1,2})\s+hours?\b", lowered)
-    if m_hours:
-        hrs = max(1, min(int(m_hours.group(1)), 72))
-        start, end, tag = utc_now - timedelta(hours=hrs), utc_now, f"last_{hrs}_hours"
-    elif re.search(r"\b(?:last|past)\s+hour\b", lowered):
-        start, end, tag = utc_now - timedelta(hours=1), utc_now, "last_hour"
-    elif re.search(r"\blast\s+night\b", lowered):
-        start, end, tag = (
-            (midnight - timedelta(days=1)).replace(hour=18),
-            midnight.replace(hour=6),
-            "last_night",
-        )
-    elif re.search(r"\bthis\s+morning\b", lowered):
-        start, end, tag = midnight.replace(hour=5), midnight.replace(hour=12), "this_morning"
-    elif re.search(r"\bthis\s+afternoon\b", lowered):
-        start, end, tag = midnight.replace(hour=12), midnight.replace(hour=18), "this_afternoon"
-    elif re.search(r"\b(?:this\s+evening|tonight)\b", lowered):
-        start, end, tag = midnight.replace(hour=18), midnight + timedelta(days=1), "this_evening"
-    elif re.search(r"\byesterday\b", lowered):
-        start, end, tag = midnight - timedelta(days=1), midnight, "yesterday"
-    elif re.search(r"\btoday\b", lowered):
-        start, end, tag = midnight, local_now, "today"
+    start, end = day, now
+    tag = ""
+    rolling = re.search(
+        r"\b(?:(?:in|over|during)\s+)?(?:the\s+)?(?:last|past)\s+"
+        r"(?:(\d{1,6})\s+)?(minutes?|hours?|days?)\b",
+        visual,
+        re.I,
+    )
+    week = re.search(
+        r"\b(?:(?:during|over|on)\s+)?(?:the\s+)?(this week|last week|(?:(?:this|last) )?weekend)\b",
+        visual,
+        re.I,
+    )
+    if rolling:
+        n = max(1, int(rolling[1] or 1))
+        unit = rolling[2].lower().rstrip("s")
+        utc_now = now.astimezone(UTC)
+        elapsed = timedelta(**{unit + "s": n})
+        start = utc_now - min(elapsed, utc_now - datetime.min.replace(tzinfo=UTC))
+        tag = f"last_{n}_{unit}s" if rolling[1] else f"last_{unit}"
+        consume(rolling)
+    elif week:
+        tag = week[1].lower().replace(" ", "_")
+        monday = day - timedelta(days=day.weekday())
+        if "weekend" in tag:
+            start = day - timedelta(days=(day.weekday() - 5) % 7)
+            if tag == "last_weekend" and day.weekday() >= 5:
+                start -= timedelta(days=7)
+            end = min(start + timedelta(days=2), now)
+        elif tag == "last_week":
+            start, end = monday - timedelta(days=7), monday
+        else:
+            start = monday
+        consume(week)
+    elif night := re.search(r"\blast night\b", visual, re.I):
+        start, end, tag = day - timedelta(hours=6), day + timedelta(hours=6), "last_night"
+        consume(night)
     else:
-        return {}
+        if date_match := _DAY.search(visual):
+            relative, last, weekday, month, date, numeric_month, numeric_day = date_match.groups()
+            if relative:
+                tag = relative.lower()
+                if tag == "yesterday":
+                    day -= timedelta(days=1)
+            elif weekday:
+                tag = weekday.lower()
+                delta = (day.weekday() - _WEEKDAYS[tag]) % 7
+                day -= timedelta(days=delta or (7 if last else 0))
+                if last:
+                    tag = "last_" + tag
+            else:
+                m = _MONTHS[month.lower()] if month else int(numeric_month)
+                d = int(date or numeric_day)
+                year = day.year - ((m, d) > (day.month, day.day))
+                # Search the most recent valid occurrence (including leap days).
+                for y in range(year, year - 8, -1):
+                    try:
+                        day = day.replace(year=y, month=m, day=d)
+                    except ValueError:
+                        continue
+                    tag = day.date().isoformat()
+                    break
+            if tag:
+                consume(date_match)
+                start, end = day, now if tag == "today" else day + timedelta(days=1)
 
-    return {
-        "startTime": int(start.timestamp() * 1000),
-        "endTime": int(end.timestamp() * 1000),
-        "timeTag": tag,
+        part = re.search(
+            r"\b(?:(?:in the|this)\s+)?(morning|afternoon|evening|night|tonight)\b", visual, re.I
+        )
+        if part:
+            name = part[1].lower()
+            lo, hi = {
+                "morning": (5, 12),
+                "afternoon": (12, 18),
+                "evening": (18, 24),
+                "night": (18, 24),
+                "tonight": (18, 24),
+            }[name]
+            start, end = day + timedelta(hours=lo), day + timedelta(hours=hi)
+            tag = (tag or "this") + "_" + ("evening" if name == "tonight" else name)
+            consume(part)
+        if clocks := re.search(rf"\b{_CLOCK_RANGE}\b", visual, re.I):
+            start, end = (_clock_on(day, clock.lower()) for clock in clocks.groups())
+            if end <= start:
+                end += timedelta(days=1)
+            tag = (tag + "_range").lstrip("_")
+            consume(clocks)
+        elif point := re.search(rf"\b(at|around|after|before)\s+({_CLOCK})\b", visual, re.I):
+            mode = point[1].lower()
+            clock = _clock_on(day, point[2].lower())
+            if mode == "after":
+                start, end = clock, day + timedelta(days=1)
+            elif mode == "before":
+                start, end = day, clock
+            else:
+                radius = timedelta(minutes=30 if mode == "around" else 5)
+                start, end = clock - radius, clock + radius
+            tag = (tag + "_" + mode).lstrip("_")
+            consume(point)
+
+    result: dict[str, Any] = {
+        "visualQuery": " ".join(_FILLER.sub(" ", visual).split()).strip(" ,.!?")
     }
+    if tag:
+        result.update(
+            startTime=int(start.timestamp() * 1000),
+            endTime=int(end.timestamp() * 1000),
+            timeTag=tag,
+        )
+    return result
 
 
 class SearchService:
@@ -220,10 +325,24 @@ class SearchService:
         if not query:
             raise ValueError("Empty querySentence")
 
-        vector = await self.embedder.embed_text(query)
-        key_tags = self.vocab.match_query_tags(query)
-        object_types = self.vocab.infer_object_types(query)
         time_filters = parse_time_window(query, int(time.time() * 1000), self.store.timezone)
+        visual = time_filters.pop("visualQuery")
+        vector = await self.embedder.embed_text(visual or query)
+        remaining = visual.casefold().replace("’", "'")
+        nickname_tags = []
+        for nickname in sorted(self.config.vehicles.values(), key=len, reverse=True):
+            name = nickname.casefold().replace("’", "'").strip()
+            if not name:
+                continue
+            remaining, matches = re.subn(rf"(?<!\w){re.escape(name)}(?!\w)", " ", remaining)
+            if matches:
+                nickname_tags.append(
+                    {"matchedWord": nickname, "tags": self.vocab.vehicle_tags(name)}
+                )
+        key_tags = nickname_tags + self.vocab.match_query_tags(remaining)
+        object_types = self.vocab.infer_object_types(remaining)
+        if nickname_tags and "vehicle" not in object_types:
+            object_types.append("vehicle")
 
         self.queries_served += 1
         LOG.info(
