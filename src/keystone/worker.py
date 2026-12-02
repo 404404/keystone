@@ -6,6 +6,7 @@ Portions adapted from Olli0103/unifi-protect-local-ai (Apache-2.0); modified for
 from __future__ import annotations
 
 import asyncio
+import base64
 import itertools
 import json
 import logging
@@ -219,6 +220,75 @@ ENHANCE_RES_PATH = "/internal/aiprocessors/image/enhanced"
 _ENHANCE_BUDGET_SECONDS = 90.0
 _STT_BUDGET_SECONDS = 120.0
 _STT_REQUIRED_FIELDS = ("camera", "event", "reqUrl")
+
+ACTIVITY_MAX_ITEMS = 60
+ACTIVITY_MAX_THUMB_ITEMS = 20
+ACTIVITY_MAX_THUMB_BYTES = 12 * 1024  # Strict 12 KB cap per thumbnail (20 * 12 KB <= 240 KB)
+
+
+def encode_activity_thumbnail(
+    image_bytes: bytes | None,
+    *,
+    max_side: int = 96,
+    max_bytes: int = ACTIVITY_MAX_THUMB_BYTES,
+) -> str | None:
+    """Re-encode an image crop to a tiny JPEG data URI capped at ``max_bytes``."""
+    if not image_bytes or max_bytes <= 64:
+        return None
+    try:
+        src = Image.open(BytesIO(image_bytes)).convert("RGB")
+    except Exception:
+        return None
+    sides = [s for s in (max_side, 64, 48) if s <= max_side] or [max_side]
+    for side in sides:
+        thumb = src.copy()
+        thumb.thumbnail((side, side))
+        for quality in (72, 58, 44, 30):
+            buf = BytesIO()
+            try:
+                thumb.save(buf, format="JPEG", quality=quality, optimize=True)
+            except Exception:
+                buf = BytesIO()
+                thumb.save(buf, format="JPEG", quality=quality)
+            raw = buf.getvalue()
+            if len(raw) > max_bytes:
+                continue
+            data_uri = "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
+            if len(data_uri.encode("ascii")) <= max_bytes:
+                return data_uri
+    return None
+
+
+def append_activity(
+    ring: deque[dict[str, Any]],
+    entry: dict[str, Any],
+    *,
+    thumb_jpeg: bytes | None = None,
+    max_thumb_items: int = ACTIVITY_MAX_THUMB_ITEMS,
+    max_thumb_bytes: int = ACTIVITY_MAX_THUMB_BYTES,
+) -> dict[str, Any]:
+    """Prepend a diagnostic activity item to ``ring``, enforcing strict thumbnail bounds."""
+    item = dict(entry)
+    item.setdefault("timestamp", int(time.time() * 1000))
+    if thumb_jpeg is not None:
+        encoded = encode_activity_thumbnail(thumb_jpeg, max_bytes=max_thumb_bytes)
+        if encoded:
+            item["thumbnail"] = encoded
+        else:
+            item.pop("thumbnail", None)
+    elif "thumbnail" in item:
+        raw_thumb = item["thumbnail"]
+        if (
+            not isinstance(raw_thumb, str)
+            or not raw_thumb.startswith(("data:image/jpeg;base64,", "data:image/png;base64,", "data:image/webp;base64,"))
+            or len(raw_thumb.encode("utf-8")) > max_thumb_bytes
+        ):
+            item.pop("thumbnail", None)
+    ring.appendleft(item)
+    for idx, existing in enumerate(ring):
+        if idx >= max_thumb_items and "thumbnail" in existing:
+            existing.pop("thumbnail", None)
+    return item
 
 
 def _job_category(operation: str) -> str:
@@ -724,15 +794,59 @@ class WorkerService:
         self.lpr_events = 0
         self.lpr_plates = 0
         self.lpr_uploads = 0
+        self.caption_count = 0
+        self.caption_total_ms = 0
+        self.last_caption_ms = 0
         self.recent_events: deque[dict[str, Any]] = deque(maxlen=100)
+        self.recent_activity: deque[dict[str, Any]] = deque(maxlen=ACTIVITY_MAX_ITEMS)
         self._recent_sightings: deque[_RecentSighting] = deque(maxlen=64)
         self._event_identities: OrderedDict[str, list[Identity]] = OrderedDict()
 
-    def _camera_label(self, camera_id: str) -> str:
+    def _lookup_camera_config(self, camera_id: str) -> Any:
         cam = self.config.cameras.get(camera_id)
+        if cam is not None:
+            return cam
+        norm = camera_id.replace(":", "").replace("-", "").strip().upper()
+        for key, entry in self.config.cameras.items():
+            if key.replace(":", "").replace("-", "").strip().upper() == norm:
+                return entry
+        return None
+
+    def _camera_label(self, camera_id: str) -> str:
+        cam = self._lookup_camera_config(camera_id)
         if cam and cam.name:
             return cam.name
         return camera_id
+
+    def record_activity(
+        self, entry: dict[str, Any], *, thumb_jpeg: bytes | None = None
+    ) -> dict[str, Any]:
+        item = dict(entry)
+        cam_id = str(item.get("cameraId") or "")
+        if cam_id and not item.get("cameraName"):
+            item["cameraName"] = self._camera_label(cam_id)
+        return append_activity(self.recent_activity, item, thumb_jpeg=thumb_jpeg)
+
+    @staticmethod
+    def _pick_activity_thumb(
+        face_result: FaceEventResult | None,
+        plate_result: PlateEventResult | None,
+    ) -> bytes | None:
+        if face_result is not None and face_result.faces:
+            matched = [f for f in face_result.faces if f.match is not None]
+            best = max(
+                matched or face_result.faces,
+                key=lambda f: f.match.similarity if f.match is not None else f.quality_score,
+            )
+            try:
+                return best.crop_jpeg(max_side=128)
+            except Exception:
+                pass
+        if plate_result is not None and plate_result.plates:
+            best_plate = plate_result.best
+            if best_plate is not None and best_plate.crop_jpeg:
+                return best_plate.crop_jpeg
+        return None
 
     def _camera_hint(self, camera_id: str) -> str:
         cam = self.config.cameras.get(camera_id)
@@ -1256,6 +1370,10 @@ class WorkerService:
             "lprEvents": self.lpr_events,
             "lprPlates": self.lpr_plates,
             "lprUploads": self.lpr_uploads,
+            "avgLatencyMs": round(self.caption_total_ms / self.caption_count)
+            if self.caption_count
+            else 0,
+            "lastLatencyMs": self.last_caption_ms,
         }
 
     async def start(self) -> None:
@@ -1783,15 +1901,29 @@ class WorkerService:
             self.enhance_failed += 1
             raise
         self.enhance_completed += 1
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        cam_id = str(body.get("camera") or "")
         LOG.info(
             "Enhanced face (camera=%s object=%s image=%s backend=%s %d->%d bytes) in %.2fs",
-            body.get("camera") or "?",
+            cam_id or "?",
             body["smartDetectObject"],
             body.get("imageId") or "?",
             self.enhancer.last_backend,
             len(src),
             len(jpeg),
-            time.monotonic() - started,
+            elapsed_ms / 1000.0,
+        )
+        self.record_activity(
+            {
+                "kind": "enhance",
+                "cameraId": cam_id,
+                "cameraName": self._camera_label(cam_id) if cam_id else "",
+                "smartDetectObject": str(body["smartDetectObject"]),
+                "backend": self.enhancer.last_backend,
+                "description": f"Enhanced face crop via {self.enhancer.last_backend}",
+                "elapsedMs": elapsed_ms,
+            },
+            thumb_jpeg=jpeg,
         )
 
     async def _execute(self, job: _QueuedJob) -> None:
@@ -1874,16 +2006,25 @@ class WorkerService:
             elapsed_ms,
         )
         transcript = " ".join(seg["text"] for seg in segments)[:500]
-        self.recent_events.appendleft(
+        now_ms = int(time.time() * 1000)
+        cam_name = self._camera_label(camera_id)
+        stt_record = {
+            "timestamp": now_ms,
+            "cameraId": camera_id,
+            "cameraName": cam_name,
+            "eventId": event_id,
+            "type": "speechToText",
+            "description": f"Speech: {transcript}" if transcript else "Speech: (none)",
+            "transcript": transcript,
+            "sttSegments": len(segments),
+            "elapsedMs": elapsed_ms,
+        }
+        self.recent_events.appendleft(stt_record)
+        self.record_activity(
             {
-                "timestamp": int(time.time() * 1000),
-                "cameraId": camera_id,
-                "eventId": event_id,
-                "type": "speechToText",
-                "description": f"Speech: {transcript}" if transcript else "Speech: (none)",
-                "transcript": transcript,
-                "sttSegments": len(segments),
-                "elapsedMs": elapsed_ms,
+                **stt_record,
+                "kind": "stt",
+                "audioSeconds": round(audio_seconds, 1),
             }
         )
 
@@ -2228,20 +2369,29 @@ class WorkerService:
             indexed_objects,
             f" identities={[f'{i.name}({i.source})' for i in identities]}" if identities else "",
         )
-        self.recent_events.appendleft(
-            {
-                "timestamp": int(time.time() * 1000),
-                "cameraId": camera_id,
-                "eventId": event_id,
-                "description": vlm_result.description,
-                "tags": tag_names,
-                "attributes": vlm_result.attributes,
-                "identities": identity_dicts,
-                "faces": face_result.to_dict() if face_result else None,
-                "plates": plate_result.to_dict() if plate_result else None,
-                "indexedObjects": indexed_objects,
-                "elapsedMs": total_ms,
-            }
+        self.caption_count += 1
+        self.caption_total_ms += total_ms
+        self.last_caption_ms = total_ms
+        now_ms = int(time.time() * 1000)
+        cam_name = self._camera_label(camera_id)
+        event_record: dict[str, Any] = {
+            "timestamp": now_ms,
+            "cameraId": camera_id,
+            "cameraName": cam_name,
+            "eventId": event_id,
+            "description": vlm_result.description,
+            "tags": tag_names,
+            "attributes": vlm_result.attributes,
+            "identities": identity_dicts,
+            "faces": face_result.to_dict() if face_result else None,
+            "plates": plate_result.to_dict() if plate_result else None,
+            "indexedObjects": indexed_objects,
+            "elapsedMs": total_ms,
+        }
+        self.recent_events.appendleft(event_record)
+        self.record_activity(
+            {**event_record, "kind": "caption"},
+            thumb_jpeg=self._pick_activity_thumb(face_result, plate_result),
         )
         await self.notifier.notify(
             camera_id=camera_id,
@@ -2326,6 +2476,24 @@ class WorkerService:
             "timeElapsedMs": elapsed_ms,
         }
         await self._post_ram_callback(job.res_url, payload)
+        self.caption_count += 1
+        self.caption_total_ms += elapsed_ms
+        self.last_caption_ms = elapsed_ms
+        self.record_activity(
+            {
+                "kind": "caption",
+                "subtype": "image",
+                "cameraId": camera_id,
+                "cameraName": self._camera_label(camera_id),
+                "eventId": event_id,
+                "description": vlm_result.description,
+                "tags": [t["tag"] for t in ram_tags],
+                "identities": [i.to_dict() for i in identities],
+                "faces": face_result.to_dict() if face_result else None,
+                "elapsedMs": elapsed_ms,
+            },
+            thumb_jpeg=self._pick_activity_thumb(face_result, None),
+        )
         LOG.info(
             "Described image event=%s cam=%s in %.1fs: %r",
             event_id,
@@ -2593,6 +2761,23 @@ class WorkerService:
             vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
         await self._post_json_callback(job.res_url, {"description": vlm_result.description})
         elapsed_ms = round((time.monotonic() - started) * 1000)
+        self.caption_count += 1
+        self.caption_total_ms += elapsed_ms
+        self.last_caption_ms = elapsed_ms
+        self.record_activity(
+            {
+                "kind": "caption",
+                "subtype": "on_demand",
+                "cameraId": cam_id,
+                "cameraName": self._camera_label(cam_id) if cam_id else "",
+                "eventId": evt_id,
+                "description": vlm_result.description,
+                "identities": [i.to_dict() for i in identities],
+                "faces": face_result.to_dict() if face_result else None,
+                "elapsedMs": elapsed_ms,
+            },
+            thumb_jpeg=self._pick_activity_thumb(face_result, None),
+        )
         LOG.info(
             "On-demand AI Summary event=%s cam=%s in %.1fs: %r%s",
             evt_id,
