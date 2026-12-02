@@ -221,11 +221,18 @@ class AiPortService:
 
     def _features_payload(self, *, has_audio: bool = True) -> dict[str, Any]:
         return {
-            "smartDetect": ["person", "vehicle", "animal"],
+            "smartDetect": [
+                "person",
+                "vehicle",
+                "animal",
+                "lineCrossing",
+                "lineCrossingCounting",
+            ],
             "motionDetect": ["enhanced", "stable"],
             "smartDetectZones": True,
             "smartDetectLines": True,
             "smartDetectLoiterZones": True,
+            "excludeZone": {"maxZones": 16, "rectangleOnly": False},
             "squareEventThumbnail": True,
             "audio": ["aac"] if has_audio else [],
             "audioCodecs": ["aac"] if has_audio else [],

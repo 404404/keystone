@@ -378,7 +378,13 @@ async def test_aiport_adopt_pair_and_snapshot_upload(tmp_path: Path):
         assert responses[201]["payload"]["status"] == "started"
         assert responses[201]["payload"]["usedPoints"] == 3
         assert flags_payloads[0]["deviceID"] == "AABBCCDDEEFF"
-        assert flags_payloads[0]["smartDetect"] == ["person", "vehicle", "animal"]
+        assert flags_payloads[0]["smartDetect"] == [
+            "person",
+            "vehicle",
+            "animal",
+            "lineCrossing",
+            "lineCrossingCounting",
+        ]
         assert flags_payloads[0]["audio"] == []
 
         # GetStreamList now lists the paired camera, and ResetAIPortStreams clears it

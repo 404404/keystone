@@ -407,6 +407,11 @@ def test_features_advertise_lines_and_loiter(tmp_path: Path):
     assert feats["smartDetectLines"] is True
     assert feats["smartDetectLoiterZones"] is True
     assert feats["smartDetectZones"] is True
+    # Protect 7.3.74 maps hasLineCrossing/hasLineCrossingCounting from smartDetect tokens
+    # and excludeZones from the singular excludeZone capability dict.
+    assert "lineCrossing" in feats["smartDetect"]
+    assert "lineCrossingCounting" in feats["smartDetect"]
+    assert feats["excludeZone"] == {"maxZones": 16, "rectangleOnly": False}
 
 
 async def test_smart_detect_settings_wire_lines_and_loiter(tmp_path: Path):
