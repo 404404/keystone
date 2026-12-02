@@ -272,6 +272,19 @@ class AiPortConfig:
     audio_vad_min_speech_ms: int = 600
     audio_vad_hangover_ms: int = 2000
     audio_vad_max_event_seconds: float = 90.0
+    # Smart Audio alarm classification (the other 8 Protect alrm* types) via Apache-2.0 YAMNet ONNX.
+    # Lazy-loaded only when Protect enables at least one non-speech audio alarm on an audio camera.
+    audio_alarms_enabled: bool = True
+    audio_alarms_model_dir: str = ""  # Defaults to <state_dir>/models/yamnet
+    audio_alarms_auto_download: bool = True
+    audio_alarms_threads: int = 1
+    audio_alarms_threshold: float = 0.35
+    audio_alarms_hop_ms: int = 480
+    audio_alarms_hangover_ms: int = 3500
+    audio_alarms_cooldown_ms: int = 5000
+    audio_alarms_max_event_seconds: float = 90.0
+    # Initial FLV audio header wait before falling back to video-only (retried on later reconnects).
+    flv_audio_header_timeout: float = 15.0
 
 
 @dataclass
@@ -311,6 +324,8 @@ class Config:
             self.aiport.detector_model_dir = str(self.state_dir / "models" / "yolox")
         if not self.aiport.audio_vad_model_dir:
             self.aiport.audio_vad_model_dir = str(self.state_dir / "models" / "silero-vad")
+        if not self.aiport.audio_alarms_model_dir:
+            self.aiport.audio_alarms_model_dir = str(self.state_dir / "models" / "yamnet")
         if not self.embeddings.model_dir:
             self.embeddings.model_dir = str(self.state_dir / "models" / "clip-vit-l-14")
         if not self.faces.gallery_dir:
@@ -417,9 +432,14 @@ class Config:
         self.validate_enhance()
 
     def validate_aiport_audio(self) -> None:
-        """Normalize and validate aiport.audio_vad_* (raises ValueError)."""
+        """Normalize and validate aiport.audio_vad_*, audio_alarms_*, and flv_audio_header_timeout."""
         ap = self.aiport
-        for key in ("audio_vad_enabled", "audio_vad_auto_download"):
+        for key in (
+            "audio_vad_enabled",
+            "audio_vad_auto_download",
+            "audio_alarms_enabled",
+            "audio_alarms_auto_download",
+        ):
             if isinstance(getattr(ap, key), str):
                 setattr(ap, key, _as_bool(getattr(ap, key)))
         ap.audio_vad_threads = int(ap.audio_vad_threads)
@@ -437,6 +457,27 @@ class Config:
         ap.audio_vad_max_event_seconds = float(ap.audio_vad_max_event_seconds)
         if not 5.0 <= ap.audio_vad_max_event_seconds <= 3600.0:
             raise ValueError("aiport.audio_vad_max_event_seconds must be between 5 and 3600")
+        ap.audio_alarms_threads = int(ap.audio_alarms_threads)
+        if not 1 <= ap.audio_alarms_threads <= 16:
+            raise ValueError("aiport.audio_alarms_threads must be between 1 and 16")
+        ap.audio_alarms_threshold = float(ap.audio_alarms_threshold)
+        if not 0.05 <= ap.audio_alarms_threshold <= 0.99:
+            raise ValueError("aiport.audio_alarms_threshold must be between 0.05 and 0.99")
+        ap.audio_alarms_hop_ms = int(ap.audio_alarms_hop_ms)
+        if not 100 <= ap.audio_alarms_hop_ms <= 2000:
+            raise ValueError("aiport.audio_alarms_hop_ms must be between 100 and 2000")
+        ap.audio_alarms_hangover_ms = int(ap.audio_alarms_hangover_ms)
+        if not 100 <= ap.audio_alarms_hangover_ms <= 60_000:
+            raise ValueError("aiport.audio_alarms_hangover_ms must be between 100 and 60000")
+        ap.audio_alarms_cooldown_ms = int(ap.audio_alarms_cooldown_ms)
+        if not 0 <= ap.audio_alarms_cooldown_ms <= 300_000:
+            raise ValueError("aiport.audio_alarms_cooldown_ms must be between 0 and 300000")
+        ap.audio_alarms_max_event_seconds = float(ap.audio_alarms_max_event_seconds)
+        if not 5.0 <= ap.audio_alarms_max_event_seconds <= 3600.0:
+            raise ValueError("aiport.audio_alarms_max_event_seconds must be between 5 and 3600")
+        ap.flv_audio_header_timeout = float(ap.flv_audio_header_timeout)
+        if not 2.0 <= ap.flv_audio_header_timeout <= 120.0:
+            raise ValueError("aiport.flv_audio_header_timeout must be between 2 and 120")
 
     def validate_enhance(self) -> None:
         """Normalize and validate enhance.* (raises ValueError)."""
@@ -581,6 +622,21 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("AIPORT_AUDIO_VAD_MIN_SPEECH_MS", cfg.aiport, "audio_vad_min_speech_ms", int),
         ("AIPORT_AUDIO_VAD_HANGOVER_MS", cfg.aiport, "audio_vad_hangover_ms", int),
         ("AIPORT_AUDIO_VAD_MAX_EVENT_SECONDS", cfg.aiport, "audio_vad_max_event_seconds", float),
+        ("AIPORT_AUDIO_ALARMS_ENABLED", cfg.aiport, "audio_alarms_enabled", _as_bool),
+        ("AIPORT_AUDIO_ALARMS_MODEL_DIR", cfg.aiport, "audio_alarms_model_dir", str),
+        ("AIPORT_AUDIO_ALARMS_AUTO_DOWNLOAD", cfg.aiport, "audio_alarms_auto_download", _as_bool),
+        ("AIPORT_AUDIO_ALARMS_THREADS", cfg.aiport, "audio_alarms_threads", int),
+        ("AIPORT_AUDIO_ALARMS_THRESHOLD", cfg.aiport, "audio_alarms_threshold", float),
+        ("AIPORT_AUDIO_ALARMS_HOP_MS", cfg.aiport, "audio_alarms_hop_ms", int),
+        ("AIPORT_AUDIO_ALARMS_HANGOVER_MS", cfg.aiport, "audio_alarms_hangover_ms", int),
+        ("AIPORT_AUDIO_ALARMS_COOLDOWN_MS", cfg.aiport, "audio_alarms_cooldown_ms", int),
+        (
+            "AIPORT_AUDIO_ALARMS_MAX_EVENT_SECONDS",
+            cfg.aiport,
+            "audio_alarms_max_event_seconds",
+            float,
+        ),
+        ("AIPORT_FLV_AUDIO_HEADER_TIMEOUT", cfg.aiport, "flv_audio_header_timeout", float),
         ("VISION_PROVIDER", cfg.vision, "provider", str),
         ("VISION_BASE_URL", cfg.vision, "base_url", str),
         ("VISION_MODEL", cfg.vision, "model", str),
