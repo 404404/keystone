@@ -13,6 +13,8 @@ import ssl
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import aiohttp
 import numpy as np
@@ -442,6 +444,62 @@ def test_log_mel_front_end_shapes():
 # ---------------------------------------------------------------------------------------------
 
 
+def test_camera_audio_filters_before_gain_and_keeps_clip_time():
+    sr = stt_mod.SAMPLE_RATE
+    seconds = np.arange(sr, dtype=np.float32) / sr
+
+    def tone(hz, level):
+        return level * np.sin(2 * np.pi * hz * seconds)
+
+    # Constant mic bias plus quiet 15 Hz rumble is too weak after filtering to decode.
+    wind = tone(15, 0.004) + 0.12
+    assert not stt_mod._prepare_audio(wind)[0].size
+    assert not stt_mod._prepare_audio(np.full(sr, 0.4, np.float32))[0].size
+
+    voice = tone(440, 0.025)
+    clip = np.pad(voice, (sr, 2 * sr)) + 0.12
+    filtered, offset = stt_mod._prepare_audio(clip)
+    assert offset == 3 * sr // 4
+    assert 1.50 * sr <= filtered.size <= 1.52 * sr
+    boosted = stt_mod._normalize_window(filtered)
+    assert boosted.dtype == np.float32
+    assert np.max(np.abs(boosted)) > np.max(np.abs(filtered))
+    loud = stt_mod._normalize_window(voice * 60)
+    assert np.max(np.abs(loud)) < 0.95
+
+
+def test_onnx_transcript_preserves_trim_offset_and_drops_noise_segments(monkeypatch):
+    t = WhisperOnnxTranscriber(SttConfig(language="en"))
+    t._n_mels = 80
+    t._encoder = Mock()
+    t._encoder.run.return_value = [np.zeros(1)]
+    monkeypatch.setattr(t, "_decode_window", lambda *_: ([], -0.2, 0.75))
+
+    def split(tokens, offset, samples):
+        start = round(offset * 1000)
+        phrases = ["Thank you.", "Leave it at the gate.", "Bye."]
+        return [SttSegment(start, start + 250, text) for text in phrases], None, None
+
+    monkeypatch.setattr(t, "_split_segments", split)
+    silence = np.full(16000, 0.2, dtype=np.float32)
+    assert t._transcribe_sync(silence) == []
+    t._encoder.run.assert_not_called()
+    tone = np.sin(np.arange(16000, dtype=np.float32) * 0.2)
+    segs = t._transcribe_sync(np.pad(tone, (16000, 16000)))
+    assert segs == [SttSegment(750, 1000, "Leave it at the gate.")]
+
+
+@pytest.mark.parametrize(("text", "uncertain", "reject"), [
+    ("Thanks for watching!", False, True), ("Bye.", True, True), ("Thank you.", True, True),
+    ("Bye.", False, False), ("Thank you.", False, False), ("UPS", True, False),
+    ("Hello", True, False), ("Leave it at the gate", True, False),
+    ("Thank you for the package.", True, False), ("Go, go!", False, False),
+    ("Please wait! Please wait! Please wait! Please wait!", False, True),
+])
+def test_hallucination_guard(text, uncertain, reject):
+    assert stt_mod._hallucinated_text(text, uncertain) is reject
+
+
 def test_clean_segments_clamps_and_strips():
     raw = [
         SttSegment(2500, 4000, "  second   line "),
@@ -587,11 +645,94 @@ def test_whisper_pins_are_immutable_and_complete():
         assert re.fullmatch(r"[0-9a-f]{40}", spec.revision), name
         for rel, digest in spec.sha256.items():
             assert re.fullmatch(r"[0-9a-f]{64}", digest), (name, rel)
-        for quant in ("int8", "fp32"):
+        assert stt_mod.normalize_stt_model(name) == name
+        for quant in ("int8", "fp32", "fp16", "q4"):
             enc, dec = stt_mod.whisper_model_files(quant)
             assert enc in spec.sha256 and dec in spec.sha256
         assert {"tokenizer.json", "generation_config.json"} <= set(spec.sha256)
     assert WHISPER_MODELS["whisper-base"].revision == "27a07b4b52b3a4c5886134bb4320e93e1a4bbc7c"
+
+
+@pytest.mark.parametrize(("model", "forced", "expected"), [
+    ("whisper-small", [[1, None], [2, 50359]], [50258, 50261, 50359]),
+    ("whisper-small.en", [[1, 50362]], [50257]),
+    ("whisper-base.en", [[1, 50362]], [50257]),
+    ("distil-whisper-small.en", None, [50257]),
+])
+def test_timestamped_decoder_prefix_from_pinned_configs(monkeypatch, model, forced, expected):
+    t = WhisperOnnxTranscriber(SttConfig(model=model))
+    multilingual = model == "whisper-small"
+    sot = 50258 if multilingual else 50257
+    ids = {"<|startoftranscript|>": sot, "<|endoftext|>": sot - 1,
+           "<|notimestamps|>": sot + 105, "<|0.00|>": sot + 106,
+           "<|nocaptions|>": sot + 104}
+    t._tokenizer = Mock()
+    t._tokenizer.token_to_id.side_effect = ids.get
+    t._encoder = Mock()
+    t._encoder.get_inputs.return_value = [SimpleNamespace(shape=[1, 80, 3000])]
+    t._decoder = Mock()
+    t._decoder.get_inputs.return_value = [
+        SimpleNamespace(name="past_key_values.0.decoder.key", shape=[1, 8, 0, 64])
+    ]
+    t._decoder.get_outputs.return_value = [SimpleNamespace(shape=[1, 1, 51865])]
+    gen = {"forced_decoder_ids": forced}
+    if multilingual:
+        gen["lang_to_id"] = {"<|en|>": 50259, "<|de|>": 50261}
+    t._init_vocab(gen)
+    assert t.no_timestamps in t.suppress_ids and t.timestamp_begin not in t.suppress_ids
+    if not multilingual:
+        assert t._detect_language(np.empty(0)) == "en"
+    run = Mock(return_value=(np.zeros((1, len(expected), 51865)), {}))
+    monkeypatch.setattr(t, "_run_decoder", run)
+    monkeypatch.setattr(stt_mod, "MAX_TOKENS_PER_WINDOW", 0)
+    hidden = np.empty(0)
+    t._decode_window(hidden, "de", 16000)
+    run.assert_called_once_with(expected, hidden, None)
+
+
+def test_openvino_int8_encoder_failure_keeps_cpu_fallback(tmp_path, monkeypatch, caplog):
+    import onnxruntime as ort
+    from tokenizers import Tokenizer
+
+    t = WhisperOnnxTranscriber(SttConfig(model_dir=str(tmp_path), quantization="int8"))
+    (tmp_path / "generation_config.json").write_text("{}")
+    monkeypatch.setattr(t, "_ensure_files_sync", lambda: None)
+    monkeypatch.setattr(Tokenizer, "from_file", lambda _: None)
+    monkeypatch.setattr(t, "_init_vocab", lambda _: None)
+    monkeypatch.setattr(ort, "get_available_providers", lambda: [stt_mod.OPENVINO_EP, stt_mod.CPU_EP])
+    cpu = Mock()
+    cpu.get_providers.return_value = [stt_mod.CPU_EP]
+    create = Mock(side_effect=[RuntimeError("the graph is not acyclic"), cpu, cpu])
+    monkeypatch.setattr(ort, "InferenceSession", create)
+    t._load_sync()
+    assert t.status()["encoderProvider"] == t.status()["decoderProvider"] == stt_mod.CPU_EP
+    assert "the graph is not acyclic" in caplog.text
+    assert "set stt.quantization to fp16 or fp32" in caplog.text
+
+
+def test_rejected_fp16_decoder_retries_only_decoder(tmp_path, monkeypatch):
+    from tokenizers import Tokenizer
+
+    t = WhisperOnnxTranscriber(SttConfig(model_dir=str(tmp_path), quantization="fp16"))
+    (tmp_path / "generation_config.json").write_text("{}")
+    monkeypatch.setattr(t, "_ensure_files_sync", lambda: None)
+    monkeypatch.setattr(t, "_ensure_file", lambda rel: tmp_path / rel)
+    monkeypatch.setattr(Tokenizer, "from_file", lambda _: None)
+    monkeypatch.setattr(t, "_init_vocab", lambda _: None)
+    create = Mock(side_effect=[
+        (Mock(), "OpenVINOExecutionProvider(GPU)"),
+        RuntimeError("Subgraph output (logits) is an outer scope value being returned directly."),
+        (Mock(), "CPUExecutionProvider"),
+    ])
+    monkeypatch.setattr(stt_mod, "create_onnx_session", create)
+    t._load_sync()
+    assert [(c.args[0].name, c.kwargs["allow_openvino"]) for c in create.call_args_list] == [
+        ("encoder_model_fp16.onnx", True),
+        ("decoder_model_merged_fp16.onnx", False),
+        ("decoder_model_merged_int8.onnx", False),
+    ]
+    assert t.status()["decoderQuantization"] == "int8"
+    assert t.status()["encoderProvider"] == "OpenVINOExecutionProvider(GPU)"
 
 
 def test_whisper_download_uses_pinned_revision_and_sha(tmp_path, monkeypatch):
