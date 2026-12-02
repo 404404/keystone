@@ -1136,14 +1136,21 @@ _NATIVE_NAME_KEYS = ("matchedName", "faceName", "groupName", "licensePlateName",
 _NATIVE_META_KEYS = ("faceMeta", "personMeta", "vehicleMeta", "roiMeta", "thumbnailMeta")
 
 
-def extract_native_identities(payload: dict[str, Any]) -> list[Identity]:
+def normalize_plate(raw: str) -> str:
+    """Normalize a license plate string for lookup (uppercase alphanumeric only)."""
+    return "".join(ch for ch in raw.upper() if ch.isalnum())
+
+
+def extract_native_identities(
+    payload: dict[str, Any],
+    *,
+    known_vehicles: dict[str, str] | None = None,
+) -> list[Identity]:
     """Carry through any identity names Protect attaches to recognizeKeyFrames metadata.
 
-    Protect 7.3.x validates frame-selection metadata with strict schemas
-    (``{name, coord, trackerId, confidence, objectType, attributes.objectType}``), and
-    ``name`` there is the object class, so today no person/plate names are forwarded and this
-    returns ``[]``. It is kept so native G6 face / LPR names flow through automatically if a
-    future Protect release (or Phase 2 face groups) includes them.
+    Maps recognized vehicle license plates through ``known_vehicles`` when configured
+    (e.g. ``{"ABC1234": "Alice's white sedan"}``) because Protect 7.3 forwards raw plate
+    strings without the console's friendly vehicle label.
     """
     seen: dict[str, Identity] = {}
     for key in _NATIVE_META_KEYS:
@@ -1168,6 +1175,10 @@ def extract_native_identities(payload: dict[str, Any]) -> list[Identity]:
                                 is_vehicle = (
                                     key == "vehicleMeta" or "plate" in nk.lower() or obj == "vehicle"
                                 )
+                                if is_vehicle and known_vehicles:
+                                    mapped = known_vehicles.get(normalize_plate(name))
+                                    if mapped:
+                                        name = mapped
                                 seen.setdefault(
                                     name,
                                     Identity(name, "protect", kind="vehicle" if is_vehicle else "person"),

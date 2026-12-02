@@ -674,3 +674,28 @@ def test_inbox_motion_gate_blocks_static_ir_false_positives():
         [real_person], person_frame, wall_ms=3000, stream_ms=3000, box_motion_fn=gate.box_has_motion
     )
     assert [e["edgeType"] for e in ev_move] == ["moving"]
+
+
+async def test_aiport_send_msg_handles_closing_transport_and_terminate_process(tmp_path: Path):
+    import sys
+
+    from keystone.aiport_flv import terminate_process
+
+    # _send_msg must swallow ClientConnectionResetError cleanly when transport closes mid-RPC
+    class _ClosingWS:
+        closed = False
+
+        async def send_str(self, _data: str) -> None:
+            raise aiohttp.ClientConnectionResetError("Cannot write to closing transport")
+
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    svc._ws = _ClosingWS()  # type: ignore[assignment]
+    assert await svc._send_msg("GetStreamList", {"list": []}) == 0
+
+    # terminate_process must reap a subprocess cleanly without leaving zombies
+    proc = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time; time.sleep(30)")
+    await terminate_process(proc, timeout=0.5)
+    assert proc.returncode is not None

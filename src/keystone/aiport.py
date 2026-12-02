@@ -30,7 +30,7 @@ from .aiport_detector import (
     YoloxDetector,
     parse_protect_zones,
 )
-from .aiport_flv import FlvStreamRelay, redact_credentials
+from .aiport_flv import FlvStreamRelay, redact_credentials, terminate_process
 from .config import Config
 from .control import DeviceStateStore
 from .tls import (
@@ -106,6 +106,7 @@ class AiPortService:
 
         self._started_at = time.monotonic()
         self._lock = asyncio.Lock()
+        self._cameras_lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._msg_id = 1
         self._clock_offset_ms = 0
@@ -570,7 +571,11 @@ class AiPortService:
             "inResponseTo": in_response_to,
             "timeStamp": ts_iso,
         }
-        await ws.send_str(json.dumps(frame, separators=(",", ":")))
+        try:
+            await ws.send_str(json.dumps(frame, separators=(",", ":")))
+        except (aiohttp.ClientError, ConnectionError, RuntimeError) as exc:
+            LOG.debug("Skipping avclient send %s on closing transport: %s", function_name, exc)
+            return 0
         return mid
 
     async def _connect_once(self) -> None:
@@ -742,17 +747,21 @@ class AiPortService:
             }
 
         if fn == "ResetAIPortStreams":
-            for cam in list(self._cameras.values()):
-                await self._stop_camera_pipelines(cam)
-            self._cameras.clear()
+            async with self._cameras_lock:
+                old_cams = list(self._cameras.values())
+                self._cameras.clear()
+                for cam in old_cams:
+                    await self._stop_camera_pipelines(cam)
             LOG.info("ResetAIPortStreams cleared all active AI Port camera pipelines")
             return {"status": "ok"}
 
         if fn == "OnvifStreamControl":
-            return await self._handle_onvif_stream_control(payload)
+            async with self._cameras_lock:
+                return await self._handle_onvif_stream_control(payload)
 
         if fn == "ChangeVideoSettings":
-            return await self._handle_change_video_settings(payload)
+            async with self._cameras_lock:
+                return await self._handle_change_video_settings(payload)
 
         if fn == "GetRequest":
             return await self._handle_get_request(payload)
@@ -1136,7 +1145,7 @@ class AiPortService:
         baseline_seeded = False
         assert cam.tracker is not None
 
-        while cam.device_id in self._cameras:
+        while self._cameras.get(cam.device_id) is cam:
             proc: asyncio.subprocess.Process | None = None
             try:
                 args = [
@@ -1172,7 +1181,7 @@ class AiPortService:
                 buf = bytearray()
                 last_forced_infer = 0.0
 
-                while cam.device_id in self._cameras:
+                while self._cameras.get(cam.device_id) is cam:
                     chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=30.0)
                     if not chunk:
                         break
@@ -1256,13 +1265,6 @@ class AiPortService:
                 )
                 backoff = min(15.0, backoff * 2)
             finally:
-                if proc is not None and proc.returncode is None:
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.terminate()
-                    with contextlib.suppress(asyncio.TimeoutError):
-                        await asyncio.wait_for(proc.wait(), timeout=3.0)
-                    if proc.returncode is None:
-                        with contextlib.suppress(ProcessLookupError):
-                            proc.kill()
-            if cam.device_id in self._cameras:
+                await terminate_process(proc)
+            if self._cameras.get(cam.device_id) is cam:
                 await asyncio.sleep(backoff)

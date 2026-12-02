@@ -34,6 +34,25 @@ _FLV_VIDEO = 0x09
 _FLV_SCRIPT = 0x12
 
 
+async def terminate_process(
+    proc: asyncio.subprocess.Process | None, *, timeout: float = 2.0
+) -> None:
+    """Reliably terminate and reap an async subprocess even during task cancellation."""
+    if proc is None or proc.returncode is not None:
+        return
+    with contextlib.suppress(ProcessLookupError):
+        proc.terminate()
+    try:
+        await asyncio.shield(asyncio.wait_for(proc.wait(), timeout=timeout))
+    except (TimeoutError, asyncio.CancelledError):
+        pass
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(TimeoutError, asyncio.CancelledError, ProcessLookupError):
+            await asyncio.shield(asyncio.wait_for(proc.wait(), timeout=2.0))
+
+
 def _amf0_key(name: str) -> bytes:
     raw = name.encode("utf-8")
     return struct.pack(">H", len(raw)) + raw
@@ -246,14 +265,17 @@ class FlvStreamRelay:
 
     async def stop(self) -> None:
         self._stopped = True
-        if self._proc is not None and self._proc.returncode is None:
+        proc = self._proc
+        if proc is not None and proc.returncode is None:
             with contextlib.suppress(ProcessLookupError):
-                self._proc.terminate()
+                proc.terminate()
         if self._task is not None:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
+        await terminate_process(proc)
+        self._proc = None
         self.running = False
 
     async def _run_loop(self) -> None:
@@ -458,14 +480,7 @@ class FlvStreamRelay:
             stderr_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await stderr_task
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.terminate()
-                with contextlib.suppress(asyncio.TimeoutError):
-                    await asyncio.wait_for(proc.wait(), timeout=3.0)
-                if proc.returncode is None:
-                    with contextlib.suppress(ProcessLookupError):
-                        proc.kill()
+            await terminate_process(proc)
             self._proc = None
             writer.close()
             with contextlib.suppress(Exception):

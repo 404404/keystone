@@ -491,3 +491,38 @@ async def test_resolve_caption_moments_and_404_video_retry(tmp_path):
     finally:
         await worker._session.close()
         await runner.cleanup()
+
+
+def test_known_vehicles_plate_mapping(tmp_path):
+    from keystone.config import load_config
+    from keystone.face import extract_native_identities
+
+    cfg_file = tmp_path / "vehicles.yaml"
+    cfg_file.write_text(
+        "vehicles:\n"
+        "  'abc-1234': \"Alice's white sedan\"\n"
+        "  'xyz 999': \"Bob's truck\"\n",
+        encoding="utf-8",
+    )
+    loaded = load_config(cfg_file)
+    assert loaded.vehicles == {
+        "ABC1234": "Alice's white sedan",
+        "XYZ999": "Bob's truck",
+    }
+
+    payload = {
+        "thumbnailMeta": [
+            {
+                "ts": 1000,
+                "roi": [
+                    {"objectType": "vehicle", "matchedName": "ABC1234"},
+                    {"objectType": "vehicle", "matchedName": "70457Z2"},
+                ],
+            }
+        ]
+    }
+    ids = extract_native_identities(payload, known_vehicles=loaded.vehicles)
+    assert [(i.name, i.kind, i.source) for i in ids] == [
+        ("Alice's white sedan", "vehicle", "protect"),
+        ("70457Z2", "vehicle", "protect"),
+    ]

@@ -29,7 +29,8 @@ aiport:
   detector_threads: 2
   detect_fps: 1.0
   analyze_max_width: 960            # Analyzer frame width cap (never upscales, min 320); 640 saves CPU on small hosts
-  confidence_threshold: 0.45
+  confidence_threshold: 0.55        # Minimum YOLOX score (0.55 reduces IR-night foliage/shadow false positives)
+  stationary_timeout_seconds: 12.0  # Suppress parked/stationary objects after this many motionless seconds
 
 vision:
   provider: ollama                  # ollama | openai | openai-compatible | anthropic | disabled
@@ -43,7 +44,7 @@ vision:
   max_frames: 3
   max_concurrency: 1
   cross_camera_context_seconds: 90  # Share CLIP-verified captions across cameras within this window (0 disables)
-  cross_camera_min_similarity: 0.65 # Minimum CLIP cosine similarity required to share context across cameras
+  cross_camera_min_similarity: 0.62 # Minimum CLIP cosine similarity required to share context across cameras
 
 # Optional per-camera spatial hints (keyed by UniFi Protect camera ID).
 # Helps the vision model tell entering vs. exiting, toward vs. away from the house, or passing street traffic.
@@ -55,6 +56,11 @@ vision:
 #   cam_front_yard:
 #     name: Front Yard
 #     hint: "House is on the left/foreground; uphill driveway at top-center leads away from the house toward the gate."
+
+# Optional known vehicle license-plate mapping (normalized uppercase plate -> friendly description).
+# Protect LPR forwards raw plate strings without console vehicle names; mapped plates appear naturally in captions.
+# vehicles:
+#   ABC1234: "Alice's white sedan"
 
 embeddings:
   enabled: true

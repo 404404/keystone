@@ -1303,7 +1303,7 @@ class WorkerService:
             priority_ts=[*person_target_ts, *chosen],
         )
         self._log_face_result(event_id, camera_id, face_result)
-        native_identities = extract_native_identities(body)
+        native_identities = extract_native_identities(body, known_vehicles=self.config.vehicles)
         direct_identities = self._merge_identities(
             native_identities, face_result.identities if face_result else []
         )
@@ -1480,7 +1480,7 @@ class WorkerService:
             vlm_result.description,
             tag_names[:8],
             len(thumbnail_tags) + len(snapshot_images),
-            f" people={[f'{i.name}({i.source})' for i in identities]}" if identities else "",
+            f" identities={[f'{i.name}({i.source})' for i in identities]}" if identities else "",
         )
         self.recent_events.appendleft(
             {
@@ -1526,7 +1526,8 @@ class WorkerService:
         )
         self._log_face_result(event_id, camera_id, face_result)
         identities = self._merge_identities(
-            extract_native_identities(body), face_result.identities if face_result else []
+            extract_native_identities(body, known_vehicles=self.config.vehicles),
+            face_result.identities if face_result else [],
         )
         self._remember_event_identities(event_id, identities)
         vlm_result = VisionResult(description="", tags=[], attributes={})
@@ -1707,7 +1708,7 @@ class WorkerService:
             cam_id or "?",
             elapsed_ms / 1000.0,
             vlm_result.description,
-            f" people={[i.name for i in identities]}" if identities else "",
+            f" identities={[i.name for i in identities]}" if identities else "",
         )
 
     async def _run_reverify(self, job: _QueuedJob) -> None:

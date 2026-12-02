@@ -87,7 +87,7 @@ class VisionConfig:
     max_concurrency: int = 1
     custom_prompt: str = ""
     cross_camera_context_seconds: int = 90  # 0 disables cross-camera context sharing
-    cross_camera_min_similarity: float = 0.65
+    cross_camera_min_similarity: float = 0.62
 
 
 @dataclass
@@ -204,6 +204,7 @@ class Config:
     notifier: NotifierConfig = field(default_factory=NotifierConfig)
     web: WebConfig = field(default_factory=WebConfig)
     cameras: dict[str, CameraContextConfig] = field(default_factory=dict)
+    vehicles: dict[str, str] = field(default_factory=dict)
     max_video_duration_ms: int = 120_000
     caption_window_ms: int = 15_000
     max_queue_size: int = 64
@@ -270,12 +271,24 @@ def _parse_cameras(raw: dict[str, Any]) -> dict[str, CameraContextConfig]:
     return parsed
 
 
+def _parse_vehicles(raw: dict[str, Any]) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for plate, label in raw.items():
+        norm = "".join(ch for ch in str(plate).upper() if ch.isalnum())
+        val = " ".join(str(label or "").split())[:80]
+        if norm and val:
+            parsed[norm] = val
+    return parsed
+
+
 def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
     for key, value in data.items():
         if hasattr(obj, key) and value is not None:
             current = getattr(obj, key)
             if isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
                 setattr(obj, key, _parse_cameras(value))
+            elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
+                setattr(obj, key, _parse_vehicles(value))
             elif isinstance(current, Path):
                 setattr(obj, key, Path(value))
             elif hasattr(current, "__dataclass_fields__") and isinstance(value, dict):
