@@ -74,6 +74,7 @@ class PairedCameraState:
     destination: str = ""
     stream_name: str = ""
     relay_channel: str = "video1"
+    channels: dict[str, tuple[str, str]] = field(default_factory=dict)
     enabled_types: set[str] = field(default_factory=lambda: {"person", "vehicle", "animal"})
     zones: list[SmartZone] | None = None
     exclude_zones: list[SmartZone] = field(default_factory=list)
@@ -259,6 +260,7 @@ class AiPortService:
                     "fps": cam.fps,
                     "streamName": cam.stream_name,
                     "relayRunning": bool(cam.relay and cam.relay.running),
+                    "channels": cam.relay.channel_status() if cam.relay else {},
                     "bytesSent": cam.relay.bytes_sent if cam.relay else 0,
                     "framesAnalyzed": cam.frames_analyzed,
                     "eventsEmitted": cam.events_emitted,
@@ -982,19 +984,21 @@ class AiPortService:
         if url_changed:
             # Close any open speech event on the old stream; _sync_audio_vad restarts below.
             await self._stop_audio_vad(cam)
-            if cam.relay is not None and cam.destination:
+            if cam.relay is not None:
                 await cam.relay.stop()
+                cam.relay = None
+            if cam.channels:
                 cam.relay = FlvStreamRelay(
                     ffmpeg_path=self.config.ffmpeg_path,
                     device_id=dev_id,
                     rtsp_url=cam.stream_url,
-                    destination=cam.destination,
-                    stream_name=cam.stream_name or f"{dev_id}_0",
                     include_audio=cam.audio,
                     client_ssl_context=self._client_ssl,
                     expected_fingerprint=self.expected_fingerprint,
                     clock_offset_ms=lambda: self._clock_offset_ms,
                 )
+                for ch_key, (ch_dest, ch_stream) in cam.channels.items():
+                    cam.relay.set_channel(ch_key, ch_dest, ch_stream)
                 cam.relay.start()
             if cam.analyzer_task is not None and not cam.analyzer_task.done():
                 cam.analyzer_task.cancel()
@@ -1062,14 +1066,11 @@ class AiPortService:
         cam = self._cameras.get(dev_id) if dev_id else None
 
         if cam is not None:
-            # Prefer video1 (primary stream); never let a disabled secondary channel stop an active primary relay.
-            channel_order = [cam.relay_channel] + [
-                k for k in ("video1", "video2", "video3") if k != cam.relay_channel
-            ]
-            selected_key: str | None = None
-            selected_dest: str = ""
-            selected_stream: str = cam.stream_name or f"{dev_id}_0"
-            for ch_key in channel_order:
+            # Protect opens video1 (High/recording), video2 (Medium/live grid) and video3 (Low)
+            # via separate ChangeVideoSettings RPCs. Maintain all active channel sinks concurrently
+            # on one shared RTSP -> FLV fan-out relay so live view and recording never kill each
+            # other.
+            for ch_key in ("video1", "video2", "video3"):
                 ch_cfg = video.get(ch_key)
                 if not isinstance(ch_cfg, dict):
                     continue
@@ -1079,47 +1080,51 @@ class AiPortService:
                 if not dests:
                     continue
                 dest = str(dests[0])
-                stream_name = str(params.get("streamName") or cam.stream_name or f"{dev_id}_0")
-                if not dest.startswith("file:///dev/null"):
-                    selected_key = ch_key
-                    selected_dest = dest
-                    selected_stream = stream_name
-                    break
-                if ch_key == cam.relay_channel and selected_key is None:
-                    selected_key = ch_key
-                    selected_dest = dest
-                    selected_stream = stream_name
+                ordinal = {"video1": 0, "video2": 1, "video3": 2}[ch_key]
+                prev_stream = cam.channels[ch_key][1] if ch_key in cam.channels else f"{dev_id}_{ordinal}"
+                stream_name = str(params.get("streamName") or prev_stream)
 
-            if selected_key is not None:
-                if selected_dest.startswith("file:///dev/null"):
+                if dest.startswith("file:///dev/null"):
+                    cam.channels.pop(ch_key, None)
                     if cam.relay is not None:
-                        await cam.relay.stop()
-                        cam.relay = None
-                    cam.destination = ""
-                elif (
-                    selected_dest != cam.destination
-                    or selected_stream != cam.stream_name
-                    or cam.relay is None
-                    or cam.relay.rtsp_url != cam.stream_url
-                ):
-                    if cam.relay is not None:
-                        await cam.relay.stop()
-                    cam.relay_channel = selected_key
-                    cam.destination = selected_dest
-                    cam.stream_name = selected_stream
-                    cam.relay = FlvStreamRelay(
-                        ffmpeg_path=self.config.ffmpeg_path,
-                        device_id=dev_id,
-                        rtsp_url=cam.stream_url,
-                        destination=selected_dest,
-                        stream_name=selected_stream,
-                        include_audio=cam.audio,
-                        client_ssl_context=self._client_ssl,
-                        expected_fingerprint=self.expected_fingerprint,
-                        clock_offset_ms=lambda: self._clock_offset_ms,
-                    )
-                    cam.relay.start()
+                        cam.relay.remove_channel(ch_key)
+                else:
+                    cam.channels[ch_key] = (dest, stream_name)
+                    if cam.relay is None or cam.relay.rtsp_url != cam.stream_url:
+                        if cam.relay is not None:
+                            await cam.relay.stop()
+                        cam.relay = FlvStreamRelay(
+                            ffmpeg_path=self.config.ffmpeg_path,
+                            device_id=dev_id,
+                            rtsp_url=cam.stream_url,
+                            include_audio=cam.audio,
+                            client_ssl_context=self._client_ssl,
+                            expected_fingerprint=self.expected_fingerprint,
+                            clock_offset_ms=lambda: self._clock_offset_ms,
+                        )
+                        for existing_ch, (ex_dest, ex_stream) in cam.channels.items():
+                            cam.relay.set_channel(existing_ch, ex_dest, ex_stream)
+                        cam.relay.start()
+                    else:
+                        cam.relay.set_channel(ch_key, dest, stream_name)
+                        cam.relay.start()
 
+            if not cam.channels and cam.relay is not None:
+                await cam.relay.stop()
+                cam.relay = None
+
+            # Keep legacy primary fields aligned with video1 (or first active channel) for status()
+            primary_key = "video1" if "video1" in cam.channels else next(iter(cam.channels), "")
+            if primary_key:
+                cam.relay_channel = primary_key
+                cam.destination, cam.stream_name = cam.channels[primary_key]
+            else:
+                cam.destination = ""
+                cam.stream_name = ""
+
+            v1_dest, v1_stream = cam.channels.get("video1", ("", f"{dev_id}_0"))
+            v2_dest, v2_stream = cam.channels.get("video2", ("", f"{dev_id}_1"))
+            v3_dest, v3_stream = cam.channels.get("video3", ("", f"{dev_id}_2"))
             return {
                 "audio": self._audio_settings_payload(enabled=cam.audio),
                 "video": {
@@ -1131,8 +1136,30 @@ class AiPortService:
                         max_bitrate=6000000,
                         stream_id=1,
                         stream_ordinal=0,
-                        destination=cam.destination,
-                        stream_name=cam.stream_name,
+                        destination=v1_dest,
+                        stream_name=v1_stream,
+                    ),
+                    "video2": self._video_channel_payload(
+                        name="video2",
+                        width=min(1280, cam.width),
+                        height=min(720, cam.height),
+                        fps=cam.fps,
+                        max_bitrate=2500000,
+                        stream_id=2,
+                        stream_ordinal=1,
+                        destination=v2_dest,
+                        stream_name=v2_stream,
+                    ),
+                    "video3": self._video_channel_payload(
+                        name="video3",
+                        width=min(640, cam.width),
+                        height=min(360, cam.height),
+                        fps=cam.fps,
+                        max_bitrate=1000000,
+                        stream_id=3,
+                        stream_ordinal=2,
+                        destination=v3_dest,
+                        stream_name=v3_stream,
                     ),
                 },
                 "deviceID": dev_id,

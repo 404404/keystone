@@ -214,8 +214,10 @@ class ControlService:
             },
             "supportFaceRecognition": {"enabled": False, "version": "v1"},
             "supportLicensePlateRecognition": {"enabled": False, "version": "v1"},
-            # Protect maps AI_FEATURE.SPEECH_TO_TEXT to the "supportTts" feature flag.
+            # Protect 7.3 mapped AI_FEATURE.SPEECH_TO_TEXT to "supportTts";
+            # Protect 7.4 split "supportStt" out and defaults an omitted supportStt to enabled.
             "supportTts": {"enabled": bool(self.config.stt.enabled), "version": "v1"},
+            "supportStt": {"enabled": bool(self.config.stt.enabled), "version": "v1"},
             "supportPersonReId": {"enabled": False, "version": "v1"},
             "supportDeepMode": False,
             "supportVlm": False,

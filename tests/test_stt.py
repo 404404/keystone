@@ -273,9 +273,13 @@ def test_get_info_support_tts_flag(tmp_path):
     cfg.device.advertise_ip = "127.0.0.1"
     cfg.resolve_defaults()
     ctl = _control(cfg, tmp_path)
-    assert ctl.get_info()["featureFlags"]["supportTts"] == {"enabled": False, "version": "v1"}
+    ff_off = ctl.get_info()["featureFlags"]
+    assert ff_off["supportTts"] == {"enabled": False, "version": "v1"}
+    assert ff_off["supportStt"] == {"enabled": False, "version": "v1"}
     cfg.stt.enabled = True
-    assert ctl.get_info()["featureFlags"]["supportTts"] == {"enabled": True, "version": "v1"}
+    ff_on = ctl.get_info()["featureFlags"]
+    assert ff_on["supportTts"] == {"enabled": True, "version": "v1"}
+    assert ff_on["supportStt"] == {"enabled": True, "version": "v1"}
 
 
 async def test_task_queue_info_reports_ui_auto_stt(tmp_path):

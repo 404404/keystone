@@ -705,3 +705,277 @@ async def test_aiport_send_msg_handles_closing_transport_and_terminate_process(t
     proc = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time; time.sleep(30)")
     await terminate_process(proc, timeout=0.5)
     assert proc.returncode is not None
+
+
+def test_rewrite_metadata_stream_name_handles_arbitrary_lengths():
+    import struct
+
+    from keystone.aiport_flv import (
+        _STREAM_NAME_PLACEHOLDER,
+        _amf0_string,
+        _rewrite_metadata_stream_name,
+        encode_amf0_object,
+    )
+
+    # Simulate ffmpeg's lowercase "streamname" key in onMetaData alongside other keys
+    orig = _amf0_string("onMetaData") + encode_amf0_object(
+        {"width": 1920.0, "streamname": _STREAM_NAME_PLACEHOLDER, "height": 1080.0}
+    )
+    for target in ("short", "kZMQtniKeq7jKYtq", "a_much_longer_stream_name_than_placeholder_12345"):
+        rewritten = _rewrite_metadata_stream_name(orig, target)
+        expected_entry = b"\x00\x0astreamName\x02" + struct.pack(">H", len(target)) + target.encode()
+        assert expected_entry in rewritten
+        assert b"streamname" not in rewritten
+        assert b"width" in rewritten and b"height" in rewritten
+
+    # Fallback when no streamName key exists in metadata
+    bare = _amf0_string("onMetaData") + encode_amf0_object({"width": 1920.0})
+    fallback = _rewrite_metadata_stream_name(bare, "NEW_STREAM")
+    assert b"\x00\x0astreamName\x02\x00\x0aNEW_STREAM" in fallback
+
+
+async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path):
+    """One ffmpeg RTSP reader fans out to video1 + mid-stream video2 without restarting."""
+    import stat
+    import struct
+    import sys
+
+    from keystone.aiport_flv import (
+        FlvStreamRelay,
+        _amf0_string,
+        build_flv_tag,
+        encode_amf0_object,
+    )
+
+    # Tiny fake ffmpeg script emitting a valid FLV stream on stdout
+    avc_seq = bytes.fromhex(
+        "170000000001640028ffe100046764002801000468ee06e0"
+    )
+    aac_seq = bytes.fromhex("af001190")
+    keyframe = b"\x17\x01\x00\x00\x00\x00\x00\x00\x04\x65\x88\x84\x21"
+    pframe = b"\x27\x01\x00\x00\x00\x00\x00\x00\x04\x41\x9a\x22\x10"
+    audio_pkt = b"\xaf\x01\xde\xad\xbe\xef"
+    meta_body = _amf0_string("onMetaData") + encode_amf0_object(
+        {"width": 1920.0, "streamname": "__KEYSTONE_STREAM__"}
+    )
+
+    fake_ffmpeg = tmp_path / "fake_ffmpeg.py"
+    fake_ffmpeg.write_text(
+        "\n".join(
+            [
+                f"#!{sys.executable}",
+                "import sys, time",
+                f"meta = {build_flv_tag(0x12, meta_body, 0, extended=False)!r}",
+                f"avc = {build_flv_tag(0x09, avc_seq, 0, extended=False)!r}",
+                f"aac = {build_flv_tag(0x08, aac_seq, 0, extended=False)!r}",
+                f"kf = {keyframe!r}",
+                f"pf = {pframe!r}",
+                f"au = {audio_pkt!r}",
+                "def tag(t, payload, ts):",
+                "    sz = len(payload)",
+                "    hdr = bytes([t, (sz>>16)&255, (sz>>8)&255, sz&255, (ts>>16)&255, (ts>>8)&255, ts&255, (ts>>24)&255, 0, 0, 0])",
+                "    return hdr + payload + (11 + sz).to_bytes(4, 'big')",
+                "out = sys.stdout.buffer",
+                "out.write(b'FLV\\x01\\x05\\x00\\x00\\x00\\x09\\x00\\x00\\x00\\x00')",
+                "out.write(meta + avc + aac)",
+                "out.flush()",
+                "ts = 0",
+                "for i in range(400):",
+                "    out.write(tag(0x09, kf if i % 20 == 0 else pf, ts))",
+                "    out.write(tag(0x08, au, ts + 10))",
+                "    out.flush()",
+                "    ts += 40",
+                "    time.sleep(0.02)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    fake_ffmpeg.chmod(fake_ffmpeg.stat().st_mode | stat.S_IXUSR)
+
+    received: list[bytearray] = []
+    writers: list[asyncio.StreamWriter] = []
+    closed_flags: list[asyncio.Event] = []
+
+    async def handle_ingest(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        buf = bytearray()
+        done = asyncio.Event()
+        received.append(buf)
+        writers.append(writer)
+        closed_flags.append(done)
+        try:
+            while True:
+                chunk = await reader.read(8192)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+        finally:
+            done.set()
+            writer.close()
+
+    server = await asyncio.start_server(handle_ingest, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    dest = f"tcp://127.0.0.1:{port}?retryInterval=1"
+
+    relay = FlvStreamRelay(
+        ffmpeg_path=str(fake_ffmpeg),
+        device_id="025219A24DD8",
+        rtsp_url="rtsp://127.0.0.1/mock",
+        destination=dest,
+        stream_name="HIGH_REC_001",
+        channel="video1",
+        include_audio=True,
+    )
+    try:
+        relay.start()
+        for _ in range(80):
+            if received and len(received[0]) > 200:
+                break
+            await asyncio.sleep(0.05)
+        assert len(received) == 1
+        assert bytes(received[0][:4]) == b"FLV\x01"
+        assert received[0][4] & 0x02  # Protect extendedFormat bit
+        assert b"HIGH_REC_001" in received[0]
+        assert b"onClockSync" in received[0]
+        assert avc_seq in received[0]
+        assert aac_seq in received[0]
+        assert keyframe in received[0]
+
+        # Mid-stream: Protect opens video2 (live view) while video1 is recording!
+        v1_bytes_before = len(received[0])
+        assert relay.set_channel("video2", dest, "MED_LIVE_002_LONGER") is True
+        # Identical set_channel is a no-op
+        assert relay.set_channel("video2", dest, "MED_LIVE_002_LONGER") is False
+
+        for _ in range(80):
+            if len(received) >= 2 and len(received[1]) > 200:
+                break
+            await asyncio.sleep(0.05)
+
+        assert len(received) == 2
+        assert relay.restarts == 0  # ffmpeg was NEVER restarted!
+        assert not closed_flags[0].is_set()  # video1 NEVER disconnected!
+        assert len(received[0]) > v1_bytes_before  # video1 kept streaming!
+        # video2 received its own streamName, extended header, seq headers, clock sync & IDR GOP
+        assert bytes(received[1][:4]) == b"FLV\x01"
+        assert received[1][4] & 0x02
+        assert b"MED_LIVE_002_LONGER" in received[1]
+        assert b"HIGH_REC_001" not in received[1]
+        assert b"onClockSync" in received[1]
+        assert avc_seq in received[1]
+        assert aac_seq in received[1]
+        assert keyframe in received[1]
+        # Verify 16-byte extendedFlv trailer structure is present on tags
+        assert struct.pack(">II", 1000, 0) in received[1]
+
+        # Closing video2 must NOT disrupt video1
+        assert relay.remove_channel("video2") is True
+        await asyncio.wait_for(closed_flags[1].wait(), timeout=2.0)
+        assert not closed_flags[0].is_set()
+        v1_after_remove = len(received[0])
+        await asyncio.sleep(0.15)
+        assert len(received[0]) > v1_after_remove
+        assert relay.restarts == 0
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+
+
+async def test_aiport_change_video_settings_keeps_multichannel_sinks_alive(tmp_path: Path):
+    """Separate ChangeVideoSettings RPCs for video1/video2/video3 share one relay without thrashing."""
+    from keystone.aiport import PairedCameraState
+
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="CAM_NEST", stream_url="rtsp://127.0.0.1/nest")
+    svc._cameras["CAM_NEST"] = cam
+
+    try:
+        # 1. Protect opens video1 (High / recording)
+        await svc._handle_change_video_settings(
+            {
+                "deviceID": "CAM_NEST",
+                "video": {
+                    "video1": {
+                        "avSerializer": {
+                            "destinations": ["tcp://127.0.0.1:7550"],
+                            "parameters": {"streamName": "stream_high"},
+                        }
+                    }
+                },
+            }
+        )
+        relay_obj = cam.relay
+        assert relay_obj is not None
+        assert cam.channels == {"video1": ("tcp://127.0.0.1:7550", "stream_high")}
+        assert relay_obj.active_channels == ["video1"]
+
+        # 2. Protect opens video2 (Medium / live grid) in a separate RPC -> must NOT replace relay or drop video1
+        res2 = await svc._handle_change_video_settings(
+            {
+                "deviceID": "CAM_NEST",
+                "video": {
+                    "video2": {
+                        "avSerializer": {
+                            "destinations": ["tcp://127.0.0.1:7550"],
+                            "parameters": {"streamName": "stream_med"},
+                        }
+                    }
+                },
+            }
+        )
+        assert cam.relay is relay_obj
+        assert set(relay_obj.active_channels) == {"video1", "video2"}
+        assert res2["video"]["video1"]["avSerializer"]["parameters"]["streamName"] == "stream_high"
+        assert res2["video"]["video2"]["avSerializer"]["parameters"]["streamName"] == "stream_med"
+
+        # 3. Protect opens video3 (Low) -> all 3 channels live concurrently on the same relay
+        await svc._handle_change_video_settings(
+            {
+                "deviceID": "CAM_NEST",
+                "video": {
+                    "video3": {
+                        "avSerializer": {
+                            "destinations": ["tcp://127.0.0.1:7550"],
+                            "parameters": {"streamName": "stream_low"},
+                        }
+                    }
+                },
+            }
+        )
+        assert cam.relay is relay_obj
+        assert set(relay_obj.active_channels) == {"video1", "video2", "video3"}
+
+        # 4. Protect closes video2 -> video1 and video3 remain untouched on the same relay
+        await svc._handle_change_video_settings(
+            {
+                "deviceID": "CAM_NEST",
+                "video": {
+                    "video2": {
+                        "avSerializer": {
+                            "destinations": ["file:///dev/null"],
+                            "parameters": {"streamName": "stream_med"},
+                        }
+                    }
+                },
+            }
+        )
+        assert cam.relay is relay_obj
+        assert set(relay_obj.active_channels) == {"video1", "video3"}
+
+        # 5. Closing all remaining channels stops and clears the relay
+        await svc._handle_change_video_settings(
+            {
+                "deviceID": "CAM_NEST",
+                "video": {
+                    "video1": {"avSerializer": {"destinations": ["file:///dev/null"]}},
+                    "video3": {"avSerializer": {"destinations": ["file:///dev/null"]}},
+                },
+            }
+        )
+        assert cam.channels == {}
+        assert cam.relay is None
+    finally:
+        await svc._stop_camera_pipelines(cam)
