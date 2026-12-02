@@ -161,7 +161,26 @@ The `gfpgan` backend runs GFPGAN v1.4 (Apache-2.0) on onnxruntime. It takes abou
 - **Face recognition (optional)**: `scrfd_2.5g` + `w600k_r50` add ~0.3–0.5 GiB RAM and ~0.1–0.3s CPU per scanned frame; budget ~8 GiB for the container with CLIP + YOLOX + faces.
 - **Speech-to-text (optional)**: `whisper-base` int8 adds ~0.3 GiB RAM and transcribes a 30s clip in well under a second on a modern x86 core; `whisper-tiny` is lighter but less accurate, `whisper-small` more accurate (~1 GiB).
 - **License plate recognition (optional)**: `yolox_tiny` + `cct_s_v2` add ~0.15 GiB RAM and ~50 ms CPU per scanned frame (measured on Apple silicon, 2 threads) (one shared model set for the AI Key and AI Port). The AI Port reads plates at most every 1.5s per camera, only while a vehicle is moving and until a read ≥ 0.88 is locked.
-- **Vision model (Ollama or API)**: Can run on the same machine or on a separate GPU/iGPU box (`vision.base_url`). With `qwen3.5:9b` at 3 frames (`960px`), warm captions take ~24s on an iGPU/NPU host or ~2–5s on a discrete GPU. Set `vision.max_image_side: 640` for ~35–40% faster prompt evaluation.
+- **Vision model (Ollama or API)**: Can run on the same machine or on a separate GPU/iGPU box (`vision.base_url`). With `qwen3.5:9b` at 3 frames (`960px`), warm captions take ~24s on an iGPU/NPU host or ~2–5s on a discrete GPU. Set `vision.frame_layout: hybrid` (labeled motion strip + full-res keyframe) or `strip` (single labeled horizontal strip) to cut multi-frame VLM latency ~2x while keeping motion context, or lower `vision.max_image_side: 640`.
+
+### Hardware acceleration (Intel OpenVINO & VA-API)
+
+Keystone defaults to CPU-only `onnxruntime` and software FFmpeg decode so it works everywhere without extra drivers. On hosts with an Intel iGPU/NPU (Core Ultra, Arc, N100, etc.), you can accelerate ONNX models (CLIP, YOLOX, face recognition, LPR, GFPGAN, Whisper encoder) via OpenVINO and AI Port RTSP decode via VA-API:
+
+```bash
+pip install -e ".[openvino]"
+```
+
+```yaml
+acceleration:
+  provider: auto                  # auto | cpu | openvino (env: KEYSTONE_ACCEL_PROVIDER)
+  openvino_device: "AUTO:GPU,CPU" # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU
+  openvino_precision: FP16        # FP16 | FP32 | ACCURACY (applied on GPU/NPU only)
+  ffmpeg_hwaccel: auto            # none | auto | vaapi (AI Port analyzer decode only)
+  ffmpeg_device: /dev/dri/renderD128
+```
+
+Compiled OpenVINO blobs are cached in `<state_dir>/ov_cache` across restarts (`acceleration.openvino_cache_dir`). If OpenVINO fails to initialize any model or VA-API fails to decode a camera stream, Keystone logs a warning and falls back to CPU/software decode automatically. Active providers are reported under `acceleration` in `/api/status`.
 
 ### Resource tuning (2–4 GiB hosts: Raspberry Pi, N100 mini-PCs, small LXCs/VMs)
 

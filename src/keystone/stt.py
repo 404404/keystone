@@ -39,7 +39,8 @@ from typing import Any, Protocol
 import aiohttp
 import numpy as np
 
-from .config import SttConfig
+from .config import AccelerationConfig, SttConfig
+from .ort_runtime import create_onnx_session
 
 LOG = logging.getLogger(__name__)
 
@@ -407,12 +408,18 @@ def _download_pinned(url: str, dest: Path, expected_sha256: str | None) -> None:
 
 
 class WhisperOnnxTranscriber:
-    """Local Whisper (encoder + merged KV-cache decoder) on onnxruntime CPU."""
+    """Local Whisper (encoder + merged KV-cache decoder) on onnxruntime (CPU or OpenVINO encoder)."""
 
     name = "onnx"
 
-    def __init__(self, config: SttConfig) -> None:
+    def __init__(
+        self,
+        config: SttConfig,
+        *,
+        acceleration: AccelerationConfig | None = None,
+    ) -> None:
         self.config = config
+        self.acceleration = acceleration
         self.model = normalize_stt_model(config.model)
         self.quantization = normalize_stt_quantization(config.quantization)
         self.spec = WHISPER_MODELS[self.model]
@@ -423,6 +430,8 @@ class WhisperOnnxTranscriber:
         self._ready = False
         self._prepare_lock = asyncio.Lock()
         self._run_lock = threading.Lock()
+        self.encoder_provider: str = "unloaded"
+        self.decoder_provider: str = "unloaded"
         self.last_error: str | None = None
         self.transcriptions = 0
         self.last_elapsed_ms = 0
@@ -445,17 +454,26 @@ class WhisperOnnxTranscriber:
 
     def _load_sync(self) -> None:
         self._ensure_files_sync()
-        import onnxruntime as ort
         from tokenizers import Tokenizer
 
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = max(1, int(self.config.threads))
-        opts.inter_op_num_threads = 1
-        opts.log_severity_level = 3
         enc_path, dec_path = (self.model_dir / f for f in whisper_model_files(self.quantization))
-        providers = ["CPUExecutionProvider"]
-        self._encoder = ort.InferenceSession(str(enc_path), sess_options=opts, providers=providers)
-        self._decoder = ort.InferenceSession(str(dec_path), sess_options=opts, providers=providers)
+        threads = max(1, int(self.config.threads))
+        # Static-shape encoder may use OpenVINO with automatic CPU fallback; merged KV-cache
+        # decoder has dynamic past-length axes and stays on CPUExecutionProvider.
+        self._encoder, self.encoder_provider = create_onnx_session(
+            enc_path,
+            threads=threads,
+            acceleration=self.acceleration,
+            allow_openvino=True,
+            label=f"stt:{self.model}:encoder",
+        )
+        self._decoder, self.decoder_provider = create_onnx_session(
+            dec_path,
+            threads=threads,
+            acceleration=self.acceleration,
+            allow_openvino=False,
+            label=f"stt:{self.model}:decoder",
+        )
         self._tokenizer = Tokenizer.from_file(str(self.model_dir / "tokenizer.json"))
         gen = json.loads((self.model_dir / "generation_config.json").read_text(encoding="utf-8"))
         self._init_vocab(gen)
@@ -511,9 +529,11 @@ class WhisperOnnxTranscriber:
                 await asyncio.to_thread(self._load_sync)
                 self.last_error = None
                 LOG.info(
-                    "Whisper STT ready (%s %s, %d threads)",
+                    "Whisper STT ready (%s %s, encoder=%s, decoder=%s, %d threads)",
                     self.model,
                     self.quantization,
+                    self.encoder_provider,
+                    self.decoder_provider,
                     self.config.threads,
                 )
             except Exception as exc:
@@ -528,6 +548,8 @@ class WhisperOnnxTranscriber:
             "repo": self.spec.repo,
             "revision": self.spec.revision,
             "ready": self._ready,
+            "encoderProvider": self.encoder_provider,
+            "decoderProvider": self.decoder_provider,
             "lastError": self.last_error,
             "transcriptions": self.transcriptions,
             "lastElapsedMs": self.last_elapsed_ms,
@@ -537,6 +559,8 @@ class WhisperOnnxTranscriber:
         self._encoder = None
         self._decoder = None
         self._ready = False
+        self.encoder_provider = "unloaded"
+        self.decoder_provider = "unloaded"
 
     # ---- inference -----------------------------------------------------------------------
     async def transcribe(self, audio: np.ndarray) -> list[SttSegment]:
@@ -862,10 +886,12 @@ def parse_openai_segments(data: Any, duration_s: float) -> list[SttSegment]:
     return out
 
 
-def create_transcriber(config: SttConfig) -> Transcriber:
+def create_transcriber(
+    config: SttConfig, *, acceleration: AccelerationConfig | None = None
+) -> Transcriber:
     backend = (config.backend or "onnx").strip().lower()
     if backend == "onnx":
-        return WhisperOnnxTranscriber(config)
+        return WhisperOnnxTranscriber(config, acceleration=acceleration)
     if backend == "openai":
         return OpenAICompatibleTranscriber(config)
     raise ValueError(f"stt.backend must be one of {STT_BACKENDS} (got {config.backend!r})")

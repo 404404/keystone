@@ -1,0 +1,818 @@
+"""Tests for shared ONNX Runtime / OpenVINO acceleration and AI Port VA-API fallback."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sys
+import types
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from PIL import Image
+
+import keystone.aiport as aiport_mod
+from keystone.aiport import (
+    AiPortService,
+    PairedCameraState,
+    build_analyzer_ffmpeg_args,
+    probe_vaapi_device,
+)
+from keystone.aiport_detector import SmartDetectTracker, SnapshotRingBuffer, YoloxDetector
+from keystone.app import KeystoneRuntime
+from keystone.config import (
+    AccelerationConfig,
+    Config,
+    EmbeddingsConfig,
+    EnhanceConfig,
+    FacesConfig,
+    LprConfig,
+    SttConfig,
+    load_config,
+)
+from keystone.embedder import CLIP_DIM, ClipOnnxEmbedder, clip_model_files
+from keystone.enhancer import GFPGAN_SIZE, FaceEnhancer
+from keystone.face import DETECTOR_MODELS, RECOGNIZER_MODELS, FaceRecognizer
+from keystone.lpr import PLATE_DETECTORS, PLATE_OCR_MODELS, LicensePlateRecognizer
+from keystone.ort_runtime import (
+    CPU_EP,
+    OPENVINO_EP,
+    build_openvino_provider_options,
+    create_onnx_session,
+    extract_openvino_device,
+    openvino_available,
+)
+from keystone.stt import WhisperOnnxTranscriber, whisper_model_files
+
+
+class _FakeOrtEnv:
+    """Fake onnxruntime module recording SessionOptions, providers, and provider_options."""
+
+    def __init__(
+        self,
+        *,
+        available_providers: list[str] | None = None,
+        fail_openvino: bool = False,
+        silent_cpu_fallback: bool = False,
+        session_factory: Any = None,
+    ) -> None:
+        self.available_providers = list(
+            available_providers if available_providers is not None else [OPENVINO_EP, CPU_EP]
+        )
+        self.fail_openvino = fail_openvino
+        self.silent_cpu_fallback = silent_cpu_fallback
+        self.session_factory = session_factory
+        self.calls: list[dict[str, Any]] = []
+        env = self
+
+        class GraphOptimizationLevel:
+            ORT_ENABLE_ALL = 99
+
+        class SessionOptions:
+            def __init__(self) -> None:
+                self.intra_op_num_threads = 0
+                self.inter_op_num_threads = 0
+                self.log_severity_level = 0
+                self.graph_optimization_level = None
+
+        class InferenceSession:
+            def __init__(
+                self,
+                path: str,
+                sess_options: Any = None,
+                providers: list[str] | None = None,
+                provider_options: list[dict[str, Any]] | None = None,
+            ) -> None:
+                env.calls.append(
+                    {
+                        "path": path,
+                        "opts": sess_options,
+                        "providers": list(providers or []),
+                        "provider_options": provider_options,
+                    }
+                )
+                if env.fail_openvino and providers and OPENVINO_EP in providers:
+                    raise RuntimeError("OpenVINO GPU compile failed")
+                self.path = path
+                self._requested_providers = list(providers or [CPU_EP])
+                self._delegate = env.session_factory(path) if env.session_factory else None
+
+            def get_providers(self) -> list[str]:
+                if env.silent_cpu_fallback:
+                    return [CPU_EP]
+                return list(self._requested_providers)
+
+            def get_inputs(self) -> list[Any]:
+                if self._delegate is not None:
+                    return self._delegate.get_inputs()
+                return [types.SimpleNamespace(name="input", shape=[1, 3, 224, 224])]
+
+            def get_outputs(self) -> list[Any]:
+                if self._delegate is not None:
+                    return self._delegate.get_outputs()
+                return [types.SimpleNamespace(name="output", shape=[1, 10])]
+
+            def run(self, outputs: Any, feeds: dict[str, Any]) -> Any:
+                if self._delegate is not None:
+                    return self._delegate.run(outputs, feeds)
+                return [np.zeros((1, 10), dtype=np.float32)]
+
+        self.module = types.SimpleNamespace(
+            GraphOptimizationLevel=GraphOptimizationLevel,
+            SessionOptions=SessionOptions,
+            InferenceSession=InferenceSession,
+            get_available_providers=lambda: list(env.available_providers),
+        )
+
+
+def _install_fake_ort(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> _FakeOrtEnv:
+    env = _FakeOrtEnv(**kwargs)
+    monkeypatch.setitem(sys.modules, "onnxruntime", env.module)
+    return env
+
+
+def _make_jpeg(size: tuple[int, int] = (64, 48), color: tuple[int, int, int] = (40, 120, 200)) -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", size, color).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# AccelerationConfig defaults, YAML, env vars, validation
+# ---------------------------------------------------------------------------
+
+
+def test_acceleration_config_defaults_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    cfg = Config(state_dir=tmp_path).resolve_defaults()
+    assert cfg.acceleration.provider == "auto"
+    assert cfg.acceleration.openvino_device == "AUTO:GPU,CPU"
+    assert cfg.acceleration.openvino_cache_dir == str(tmp_path.resolve() / "ov_cache")
+    assert cfg.acceleration.openvino_precision == "FP16"
+    assert cfg.acceleration.ffmpeg_hwaccel == "none"
+    assert cfg.acceleration.ffmpeg_device == "/dev/dri/renderD128"
+
+    yml = tmp_path / "cfg.yaml"
+    yml.write_text(
+        f"state_dir: {tmp_path}\n"
+        "device:\n  advertise_ip: 127.0.0.1\n"
+        "acceleration:\n"
+        "  provider: openvino\n"
+        "  openvino_device: NPU\n"
+        "  openvino_precision: FP32\n"
+        "  ffmpeg_hwaccel: auto\n"
+        "  ffmpeg_device: /dev/dri/renderD129\n",
+        encoding="utf-8",
+    )
+    loaded = load_config(yml)
+    assert loaded.acceleration.provider == "openvino"
+    assert loaded.acceleration.openvino_device == "NPU"
+    assert loaded.acceleration.openvino_precision == "FP32"
+    assert loaded.acceleration.ffmpeg_hwaccel == "auto"
+    assert loaded.acceleration.ffmpeg_device == "/dev/dri/renderD129"
+
+    monkeypatch.setenv("KEYSTONE_ACCEL_PROVIDER", "cpu")
+    monkeypatch.setenv("KEYSTONE_ACCEL_OPENVINO_DEVICE", "AUTO:NPU,GPU,CPU")
+    monkeypatch.setenv("KEYSTONE_ACCEL_OPENVINO_CACHE_DIR", str(tmp_path / "custom_ov"))
+    monkeypatch.setenv("KEYSTONE_ACCEL_PRECISION", "ACCURACY")
+    monkeypatch.setenv("KEYSTONE_ACCEL_FFMPEG_HWACCEL", "vaapi")
+    monkeypatch.setenv("KEYSTONE_ACCEL_FFMPEG_DEVICE", "/dev/dri/renderD130")
+    overridden = load_config(yml)
+    assert overridden.acceleration.provider == "cpu"
+    assert overridden.acceleration.openvino_device == "AUTO:NPU,GPU,CPU"
+    assert overridden.acceleration.openvino_cache_dir == str(tmp_path / "custom_ov")
+    assert overridden.acceleration.openvino_precision == "ACCURACY"
+    assert overridden.acceleration.ffmpeg_hwaccel == "vaapi"
+    assert overridden.acceleration.ffmpeg_device == "/dev/dri/renderD130"
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("provider", "tensorrt"),
+        ("openvino_precision", "BF16"),
+        ("ffmpeg_hwaccel", "nvdec"),
+    ],
+)
+def test_acceleration_config_rejects_invalid_values(tmp_path: Path, field: str, bad_value: str):
+    cfg = Config(state_dir=tmp_path)
+    setattr(cfg.acceleration, field, bad_value)
+    with pytest.raises(ValueError):
+        cfg.resolve_defaults()
+
+
+# ---------------------------------------------------------------------------
+# create_onnx_session — OpenVINO selection, options, and safe CPU fallback
+# ---------------------------------------------------------------------------
+
+
+def test_create_onnx_session_openvino_auto_and_cache_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    env = _install_fake_ort(monkeypatch, available_providers=[OPENVINO_EP, CPU_EP])
+    cache_dir = tmp_path / "ov_cache"
+    accel = AccelerationConfig(
+        provider="auto",
+        openvino_device="AUTO:GPU,CPU",
+        openvino_cache_dir=str(cache_dir),
+        openvino_precision="FP16",
+    )
+    sess, label = create_onnx_session(
+        tmp_path / "model.onnx", threads=4, acceleration=accel, label="test:model"
+    )
+    assert openvino_available() is True
+    assert cache_dir.is_dir()
+    assert label == "OpenVINOExecutionProvider(AUTO:GPU,CPU)"
+    assert extract_openvino_device(label) == "AUTO:GPU,CPU"
+    assert len(env.calls) == 1
+    call = env.calls[0]
+    assert call["providers"] == [OPENVINO_EP, CPU_EP]
+    assert call["provider_options"] == [
+        {
+            "device_type": "AUTO:GPU,CPU",
+            "num_of_threads": "4",
+            "cache_dir": str(cache_dir),
+            "precision": "FP16",
+        },
+        {},
+    ]
+    assert call["opts"].intra_op_num_threads == 4
+    assert call["opts"].inter_op_num_threads == 1
+    assert call["opts"].graph_optimization_level == 99
+    assert sess.get_providers() == [OPENVINO_EP, CPU_EP]
+
+
+def test_openvino_cpu_device_omits_precision(tmp_path: Path):
+    opts = build_openvino_provider_options(
+        device="CPU", cache_dir=str(tmp_path / "ov"), precision="FP16", threads=3
+    )
+    assert opts["device_type"] == "CPU"
+    assert opts["num_of_threads"] == "3"
+    assert "precision" not in opts
+
+    gpu_opts = build_openvino_provider_options(
+        device="GPU", cache_dir="", precision="FP16", threads=2
+    )
+    assert gpu_opts["precision"] == "FP16"
+    assert "cache_dir" not in gpu_opts
+
+
+def test_create_onnx_session_cpu_override_and_allow_openvino_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    env = _install_fake_ort(monkeypatch, available_providers=[OPENVINO_EP, CPU_EP])
+    accel_cpu = AccelerationConfig(provider="cpu", openvino_device="GPU")
+    _, label_cpu = create_onnx_session(tmp_path / "a.onnx", threads=2, acceleration=accel_cpu)
+    assert label_cpu == CPU_EP
+    assert env.calls[-1]["providers"] == [CPU_EP]
+    assert env.calls[-1]["provider_options"] is None
+
+    accel_ov = AccelerationConfig(provider="openvino", openvino_device="GPU")
+    _, label_disallowed = create_onnx_session(
+        tmp_path / "b.onnx", threads=2, acceleration=accel_ov, allow_openvino=False
+    )
+    assert label_disallowed == CPU_EP
+    assert env.calls[-1]["providers"] == [CPU_EP]
+
+
+def test_create_onnx_session_openvino_failure_falls_back_to_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    env = _install_fake_ort(
+        monkeypatch, available_providers=[OPENVINO_EP, CPU_EP], fail_openvino=True
+    )
+    accel = AccelerationConfig(
+        provider="openvino",
+        openvino_device="GPU",
+        openvino_cache_dir=str(tmp_path / "ov"),
+    )
+    with caplog.at_level(logging.WARNING):
+        sess, label = create_onnx_session(
+            tmp_path / "broken.onnx", threads=2, acceleration=accel, label="yolox"
+        )
+    assert label == CPU_EP
+    assert sess.get_providers() == [CPU_EP]
+    assert len(env.calls) == 2
+    assert env.calls[0]["providers"] == [OPENVINO_EP, CPU_EP]
+    assert env.calls[1]["providers"] == [CPU_EP]
+    assert env.calls[1]["provider_options"] is None
+    assert "falling back to CPUExecutionProvider" in caplog.text
+
+
+def test_create_onnx_session_openvino_missing_warns_when_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    _install_fake_ort(monkeypatch, available_providers=[CPU_EP])
+    assert openvino_available() is False
+    accel = AccelerationConfig(provider="openvino", openvino_device="GPU")
+    with caplog.at_level(logging.WARNING):
+        _, label = create_onnx_session(tmp_path / "m.onnx", threads=2, acceleration=accel)
+    assert label == CPU_EP
+    assert "unavailable" in caplog.text
+
+
+def test_create_onnx_session_silent_cpu_fallback_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _install_fake_ort(
+        monkeypatch, available_providers=[OPENVINO_EP, CPU_EP], silent_cpu_fallback=True
+    )
+    accel = AccelerationConfig(provider="auto", openvino_device="GPU")
+    _, label = create_onnx_session(tmp_path / "m.onnx", threads=2, acceleration=accel)
+    assert label == CPU_EP
+
+
+# ---------------------------------------------------------------------------
+# Subsystem wiring: CLIP, YOLOX, Face, LPR, Enhancer, Whisper STT, App status
+# ---------------------------------------------------------------------------
+
+
+async def test_clip_embedder_openvino_status_and_unload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    class _FakeTok:
+        @classmethod
+        def from_file(cls, _path: str) -> _FakeTok:
+            return cls()
+
+        def no_padding(self) -> None:
+            pass
+
+        def enable_truncation(self, _n: int) -> None:
+            pass
+
+        def encode(self, _text: str) -> Any:
+            return types.SimpleNamespace(ids=[1, 2, 3])
+
+    def _clip_delegate(path: str) -> Any:
+        is_text = Path(path).name.startswith("text_model")
+
+        class _Del:
+            def get_inputs(self) -> list[Any]:
+                return (
+                    [types.SimpleNamespace(name="input_ids")]
+                    if is_text
+                    else [types.SimpleNamespace(name="pixel_values")]
+                )
+
+            def run(self, _outputs: Any, feeds: dict[str, Any]) -> list[np.ndarray]:
+                if is_text:
+                    vec = np.ones((1, CLIP_DIM), dtype=np.float32)
+                    return [vec]
+                n = feeds["pixel_values"].shape[0]
+                return [np.ones((n, CLIP_DIM), dtype=np.float32)]
+
+        return _Del()
+
+    _install_fake_ort(
+        monkeypatch,
+        available_providers=[OPENVINO_EP, CPU_EP],
+        session_factory=_clip_delegate,
+    )
+    monkeypatch.setitem(sys.modules, "tokenizers", types.SimpleNamespace(Tokenizer=_FakeTok))
+
+    model_dir = tmp_path / "clip"
+    for rel in clip_model_files("fp32"):
+        p = model_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"stub")
+
+    accel = AccelerationConfig(
+        provider="auto",
+        openvino_device="AUTO:GPU,CPU",
+        openvino_cache_dir=str(tmp_path / "ov"),
+    )
+    emb = ClipOnnxEmbedder(
+        EmbeddingsConfig(model_dir=str(model_dir), lazy_text_model=True),
+        acceleration=accel,
+    )
+    await emb.prepare()
+    st = emb.status()
+    assert st["provider"] == "OpenVINOExecutionProvider(AUTO:GPU,CPU)"
+    assert st["openvinoDevice"] == "AUTO:GPU,CPU"
+    assert st["textProvider"] == "unloaded"
+
+    await emb.embed_text("red car")
+    assert emb.status()["textProvider"] == "OpenVINOExecutionProvider(AUTO:GPU,CPU)"
+    await emb.close()
+    assert emb.status()["provider"] == "unloaded"
+    assert emb.status()["openvinoDevice"] is None
+
+
+async def test_yolox_and_stt_and_subsystems_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # 1. YOLOX uses OpenVINO when available
+    env = _install_fake_ort(monkeypatch, available_providers=[OPENVINO_EP, CPU_EP])
+    yolox_dir = tmp_path / "yolox"
+    yolox_dir.mkdir()
+    (yolox_dir / "yolox_tiny.onnx").write_bytes(b"stub")
+    accel = AccelerationConfig(
+        provider="auto", openvino_device="GPU", openvino_cache_dir=str(tmp_path / "ov")
+    )
+    det = YoloxDetector(
+        model_dir=yolox_dir,
+        variant="yolox_tiny",
+        auto_download=False,
+        acceleration=accel,
+    )
+    await det.prepare()
+    assert det.active_provider == "OpenVINOExecutionProvider(GPU)"
+    assert env.calls[-1]["providers"] == [OPENVINO_EP, CPU_EP]
+
+    # 2. Whisper STT uses OpenVINO on static encoder, CPU-only on dynamic KV-cache decoder
+    class _FakeWhisperTok:
+        _vocab = {
+            "<|endoftext|>": 50257,
+            "<|startoftranscript|>": 50258,
+            "<|transcribe|>": 50359,
+            "<|translate|>": 50358,
+            "<|notimestamps|>": 50363,
+            "<|0.00|>": 50364,
+            "<|nospeech|>": 50362,
+            "<|startofprev|>": 50361,
+            "<|startoflm|>": 50360,
+        }
+
+        @classmethod
+        def from_file(cls, _path: str) -> _FakeWhisperTok:
+            return cls()
+
+        def token_to_id(self, text: str) -> int | None:
+            return self._vocab.get(text)
+
+    def _stt_delegate(path: str) -> Any:
+        is_dec = "decoder" in Path(path).name
+
+        class _Del:
+            def get_inputs(self) -> list[Any]:
+                if is_dec:
+                    return [
+                        types.SimpleNamespace(name="input_ids", shape=[1, 1]),
+                        types.SimpleNamespace(
+                            name="past_key_values.0.decoder.key", shape=[1, 6, 0, 64]
+                        ),
+                    ]
+                return [types.SimpleNamespace(name="input_features", shape=[1, 80, 3000])]
+
+            def get_outputs(self) -> list[Any]:
+                return [types.SimpleNamespace(name="logits", shape=[1, 1, 51865])]
+
+        return _Del()
+
+    stt_env = _install_fake_ort(
+        monkeypatch, available_providers=[OPENVINO_EP, CPU_EP], session_factory=_stt_delegate
+    )
+    monkeypatch.setitem(sys.modules, "tokenizers", types.SimpleNamespace(Tokenizer=_FakeWhisperTok))
+    stt_dir = tmp_path / "whisper"
+    enc_rel, dec_rel = whisper_model_files("int8")
+    for rel in (enc_rel, dec_rel, "tokenizer.json"):
+        p = stt_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"{}")
+    (stt_dir / "generation_config.json").write_text(
+        json.dumps({"lang_to_id": {"<|en|>": 50259}}), encoding="utf-8"
+    )
+    stt = WhisperOnnxTranscriber(
+        SttConfig(enabled=True, model_dir=str(stt_dir), auto_download=False),
+        acceleration=accel,
+    )
+    await stt.prepare()
+    assert stt.encoder_provider == "OpenVINOExecutionProvider(GPU)"
+    assert stt.decoder_provider == CPU_EP
+    assert stt.status()["encoderProvider"] == "OpenVINOExecutionProvider(GPU)"
+    assert stt.status()["decoderProvider"] == CPU_EP
+    assert stt_env.calls[0]["providers"] == [OPENVINO_EP, CPU_EP]
+    assert stt_env.calls[1]["providers"] == [CPU_EP]
+
+    # 3. FaceRecognizer & FaceEnhancer & LPR status report active providers
+    def _face_delegate(path: str) -> Any:
+        is_det = "det_" in Path(path).name
+
+        class _Del:
+            def get_inputs(self) -> list[Any]:
+                return [
+                    types.SimpleNamespace(
+                        name="input",
+                        shape=[1, 3, 640, 640] if is_det else [1, 3, 112, 112],
+                    )
+                ]
+
+            def get_outputs(self) -> list[Any]:
+                n = 9 if is_det else 1
+                return [types.SimpleNamespace(name=f"out{i}", shape=[1, 512]) for i in range(n)]
+
+        return _Del()
+
+    _install_fake_ort(
+        monkeypatch, available_providers=[OPENVINO_EP, CPU_EP], session_factory=_face_delegate
+    )
+    monkeypatch.setattr(
+        "keystone.face.ensure_face_model",
+        lambda spec, model_dir, *, auto_download: model_dir / spec.filename,
+    )
+    face_rec = FaceRecognizer(
+        FacesConfig(
+            enabled=True,
+            model_dir=str(tmp_path / "face_models"),
+            gallery_dir=str(tmp_path / "gallery"),
+            detector=next(iter(DETECTOR_MODELS)),
+            recognizer=next(iter(RECOGNIZER_MODELS)),
+        ),
+        acceleration=accel,
+    )
+    await face_rec.prepare()
+    assert face_rec.status()["detectorProvider"] == "OpenVINOExecutionProvider(GPU)"
+    assert face_rec.status()["recognizerProvider"] == "OpenVINOExecutionProvider(GPU)"
+
+    # FaceEnhancer
+    def _enh_delegate(_path: str) -> Any:
+        class _Del:
+            def get_inputs(self) -> list[Any]:
+                return [types.SimpleNamespace(name="input", shape=[1, 3, GFPGAN_SIZE, GFPGAN_SIZE])]
+
+            def get_outputs(self) -> list[Any]:
+                return [types.SimpleNamespace(name="out", shape=[1, 3, GFPGAN_SIZE, GFPGAN_SIZE])]
+
+        return _Del()
+
+    _install_fake_ort(
+        monkeypatch, available_providers=[OPENVINO_EP, CPU_EP], session_factory=_enh_delegate
+    )
+    monkeypatch.setattr(
+        "keystone.enhancer.ensure_enhance_model",
+        lambda spec, model_dir, *, auto_download: model_dir / spec.filename,
+    )
+    enh = FaceEnhancer(
+        EnhanceConfig(enabled=True, backend="gfpgan", model_dir=str(tmp_path / "gfpgan")),
+        acceleration=accel,
+    )
+    await enh.prepare()
+    assert enh.status()["provider"] == "OpenVINOExecutionProvider(GPU)"
+    enh.unload()
+    assert enh.status()["provider"] == "unloaded"
+
+    # LicensePlateRecognizer
+    _install_fake_ort(monkeypatch, available_providers=[OPENVINO_EP, CPU_EP])
+    det_spec = PLATE_DETECTORS["yolox_tiny"]
+    ocr_spec = PLATE_OCR_MODELS["cct_s_v2"]
+    monkeypatch.setattr(
+        "keystone.lpr.ensure_lpr_model",
+        lambda spec, model_dir, *, auto_download, downloader=None: model_dir / spec.filename,
+    )
+    monkeypatch.setattr(
+        "keystone.lpr._sha256_file",
+        lambda p: det_spec.sha256 if p.name == det_spec.filename else ocr_spec.sha256,
+    )
+    lpr = LicensePlateRecognizer(
+        LprConfig(enabled=True, model_dir=str(tmp_path / "lpr")),
+        acceleration=accel,
+    )
+    await lpr.prepare()
+    assert lpr.status()["detectorProvider"] == "OpenVINOExecutionProvider(GPU)"
+    assert lpr.status()["ocrProvider"] == "OpenVINOExecutionProvider(GPU)"
+
+
+def test_runtime_status_includes_acceleration_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _install_fake_ort(monkeypatch, available_providers=[OPENVINO_EP, CPU_EP])
+    cfg = Config(state_dir=tmp_path)
+    cfg.device.advertise_ip = "127.0.0.1"
+    cfg.acceleration.provider = "auto"
+    cfg.acceleration.openvino_device = "AUTO:NPU,GPU,CPU"
+    cfg.acceleration.openvino_precision = "FP16"
+    cfg.acceleration.ffmpeg_hwaccel = "auto"
+    cfg.faces.enabled = True
+    cfg.lpr.enabled = True
+    cfg.enhance.enabled = True
+    cfg.stt.enabled = True
+    runtime = KeystoneRuntime(cfg)
+    status = runtime.get_status()
+    acc = status["acceleration"]
+    assert acc["provider"] == "auto"
+    assert acc["openvinoAvailable"] is True
+    assert acc["openvinoDevice"] == "AUTO:NPU,GPU,CPU"
+    assert acc["cacheDir"] == str(tmp_path.resolve() / "ov_cache")
+    assert acc["precision"] == "FP16"
+    assert acc["ffmpegHwaccel"] == "auto"
+    assert acc["ffmpegDevice"] == "/dev/dri/renderD128"
+    assert set(acc["activeProviders"]) >= {
+        "embeddingsVision",
+        "embeddingsText",
+        "faceDetector",
+        "faceRecognizer",
+        "lprDetector",
+        "lprOcr",
+        "faceEnhancer",
+        "sttEncoder",
+        "sttDecoder",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Part 2: AI Port FFmpeg VA-API args & per-camera fallback
+# ---------------------------------------------------------------------------
+
+
+def test_probe_vaapi_device(tmp_path: Path):
+    node = tmp_path / "renderD128"
+    assert probe_vaapi_device(str(node)) is False
+    assert probe_vaapi_device("") is False
+    node.write_bytes(b"")
+    assert probe_vaapi_device(str(node)) is True
+
+
+def test_build_analyzer_ffmpeg_args_with_and_without_vaapi():
+    sw = build_analyzer_ffmpeg_args(
+        ffmpeg_path="/usr/bin/ffmpeg",
+        stream_url="rtsp://127.0.0.1/stream",
+        detect_fps=1.0,
+        analyze_max_width=960,
+        vaapi_device=None,
+    )
+    assert "-hwaccel" not in sw
+    assert "-hwaccel_device" not in sw
+
+    hw = build_analyzer_ffmpeg_args(
+        ffmpeg_path="/usr/bin/ffmpeg",
+        stream_url="rtsp://127.0.0.1/stream",
+        detect_fps=1.0,
+        analyze_max_width=960,
+        vaapi_device="/dev/dri/renderD128",
+    )
+    i_idx = hw.index("-i")
+    assert hw[i_idx - 4 : i_idx] == [
+        "-hwaccel",
+        "vaapi",
+        "-hwaccel_device",
+        "/dev/dri/renderD128",
+    ]
+
+
+class _FakeDetector:
+    active_provider = "CPUExecutionProvider"
+
+    async def prepare(self) -> None:
+        return None
+
+    async def detect(self, _image_bytes: bytes) -> list[Any]:
+        return []
+
+
+class _FakeStdout:
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = list(chunks)
+
+    async def read(self, _n: int = 65536) -> bytes:
+        if self._chunks:
+            return self._chunks.pop(0)
+        return b""
+
+
+class _FakeProc:
+    def __init__(self, chunks: list[bytes], returncode: int = 0) -> None:
+        self.stdout = _FakeStdout(chunks)
+        self.returncode: int | None = returncode
+
+    def terminate(self) -> None:
+        pass
+
+    def kill(self) -> None:
+        pass
+
+    async def wait(self) -> int:
+        return self.returncode or 0
+
+
+async def test_aiport_vaapi_auto_probing_and_zero_frame_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.device.advertise_ip = "127.0.0.1"
+    cfg.aiport.enabled = True
+    cfg.acceleration.ffmpeg_hwaccel = "auto"
+    cfg.acceleration.ffmpeg_device = "/dev/dri/renderD128"
+    cfg.resolve_defaults()
+
+    monkeypatch.setattr(aiport_mod, "probe_vaapi_device", lambda dev: dev == "/dev/dri/renderD128")
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="CAM_VAAPI", stream_url="rtsp://127.0.0.1/s1")
+    cam.tracker = SmartDetectTracker(device_id="CAM_VAAPI", snapshots=SnapshotRingBuffer())
+    svc._cameras["CAM_VAAPI"] = cam
+
+    captured_cmds: list[tuple[str, ...]] = []
+    frame = _make_jpeg()
+
+    async def fake_exec(*args: str, **_kwargs: Any) -> _FakeProc:
+        captured_cmds.append(args)
+        if len(captured_cmds) == 1:
+            # First attempt (with VA-API) exits immediately with 0 frames decoded
+            return _FakeProc([], returncode=1)
+        # Second attempt (software fallback) produces 1 valid JPEG frame, then stops the loop
+        svc._cameras.pop("CAM_VAAPI", None)
+        return _FakeProc([frame], returncode=0)
+
+    monkeypatch.setattr("keystone.aiport.asyncio.create_subprocess_exec", fake_exec)
+    with caplog.at_level(logging.WARNING):
+        await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=5)
+
+    assert len(captured_cmds) == 2
+    assert "-hwaccel" in captured_cmds[0]
+    assert captured_cmds[0][captured_cmds[0].index("-hwaccel") + 1] == "vaapi"
+    assert captured_cmds[0].index("-hwaccel") < captured_cmds[0].index("-i")
+    assert "-hwaccel" not in captured_cmds[1]
+    assert cam.vaapi_disabled is True
+    assert cam.vaapi_active is False
+    assert "disabling VA-API" in caplog.text
+
+
+async def test_aiport_vaapi_stays_disabled_when_probe_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.device.advertise_ip = "127.0.0.1"
+    cfg.aiport.enabled = True
+    cfg.acceleration.ffmpeg_hwaccel = "auto"
+    cfg.resolve_defaults()
+
+    monkeypatch.setattr(aiport_mod, "probe_vaapi_device", lambda _dev: False)
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="CAM_NO_DRI", stream_url="rtsp://127.0.0.1/s1")
+    assert svc._should_use_vaapi(cam) is False
+
+
+async def test_aiport_vaapi_preserved_after_successful_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.device.advertise_ip = "127.0.0.1"
+    cfg.aiport.enabled = True
+    cfg.acceleration.ffmpeg_hwaccel = "vaapi"
+    cfg.resolve_defaults()
+
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="CAM_OK", stream_url="rtsp://127.0.0.1/s1")
+    cam.tracker = SmartDetectTracker(device_id="CAM_OK", snapshots=SnapshotRingBuffer())
+    svc._cameras["CAM_OK"] = cam
+
+    captured_cmds: list[tuple[str, ...]] = []
+    frame = _make_jpeg()
+
+    async def fake_exec(*args: str, **_kwargs: Any) -> _FakeProc:
+        captured_cmds.append(args)
+        if len(captured_cmds) == 1:
+            return _FakeProc([frame], returncode=0)
+        svc._cameras.pop("CAM_OK", None)
+        return _FakeProc([frame], returncode=0)
+
+    async def fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("keystone.aiport.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("keystone.aiport.asyncio.sleep", fast_sleep)
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=5)
+
+    assert len(captured_cmds) == 2
+    assert "-hwaccel" in captured_cmds[0]
+    assert "-hwaccel" in captured_cmds[1]
+    assert cam.vaapi_disabled is False
+    assert cam.frames_analyzed == 1
+
+
+async def test_aiport_vaapi_exception_with_zero_frames_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.device.advertise_ip = "127.0.0.1"
+    cfg.aiport.enabled = True
+    cfg.acceleration.ffmpeg_hwaccel = "vaapi"
+    cfg.resolve_defaults()
+
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="CAM_EXC", stream_url="rtsp://127.0.0.1/s1")
+    cam.tracker = SmartDetectTracker(device_id="CAM_EXC", snapshots=SnapshotRingBuffer())
+    svc._cameras["CAM_EXC"] = cam
+
+    captured_cmds: list[tuple[str, ...]] = []
+    frame = _make_jpeg()
+
+    async def fake_exec(*args: str, **_kwargs: Any) -> _FakeProc:
+        captured_cmds.append(args)
+        if len(captured_cmds) == 1:
+            raise OSError("vaapi init failed")
+        svc._cameras.pop("CAM_EXC", None)
+        return _FakeProc([frame], returncode=0)
+
+    monkeypatch.setattr("keystone.aiport.asyncio.create_subprocess_exec", fake_exec)
+    with caplog.at_level(logging.WARNING):
+        await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=5)
+
+    assert len(captured_cmds) == 2
+    assert "-hwaccel" in captured_cmds[0]
+    assert "-hwaccel" not in captured_cmds[1]
+    assert cam.vaapi_disabled is True
+    assert "disabling VA-API" in caplog.text

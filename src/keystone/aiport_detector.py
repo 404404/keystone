@@ -18,9 +18,11 @@ import numpy as np
 from PIL import Image
 
 from .brand import USER_AGENT
+from .config import AccelerationConfig
 from .face import DetectedFace
 from .lpr import plate_recognition_attrs
 from .native_face import build_face_track_attributes, face_mask, link_person_tracker
+from .ort_runtime import create_onnx_session
 
 LOG = logging.getLogger(__name__)
 
@@ -162,7 +164,7 @@ def _build_yolox_grids(input_size: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 class YoloxDetector:
-    """Thread-safe Apache-2.0 YOLOX ONNX detector running on onnxruntime CPU."""
+    """Thread-safe Apache-2.0 YOLOX ONNX detector running on onnxruntime (CPU or OpenVINO)."""
 
     def __init__(
         self,
@@ -173,6 +175,7 @@ class YoloxDetector:
         threads: int = 2,
         confidence_threshold: float = 0.45,
         nms_threshold: float = 0.45,
+        acceleration: AccelerationConfig | None = None,
     ) -> None:
         if variant not in YOLOX_URLS:
             raise ValueError(f"Unsupported YOLOX variant {variant!r}; expected {sorted(YOLOX_URLS)}")
@@ -183,9 +186,11 @@ class YoloxDetector:
         self.threads = max(1, threads)
         self.confidence_threshold = confidence_threshold
         self.nms_threshold = nms_threshold
+        self.acceleration = acceleration
 
         self._session: Any = None
         self._input_name: str = "images"
+        self.active_provider: str = "unloaded"
         self._grids, self._strides = _build_yolox_grids(self.input_size)
         self._lock = asyncio.Lock()
 
@@ -200,8 +205,6 @@ class YoloxDetector:
             await asyncio.to_thread(self._load_sync)
 
     def _load_sync(self) -> None:
-        import onnxruntime as ort
-
         self.model_dir.mkdir(parents=True, exist_ok=True)
         if not self.model_path.is_file():
             if not self.auto_download:
@@ -209,19 +212,21 @@ class YoloxDetector:
             LOG.info("Downloading Apache-2.0 %s ONNX model -> %s", self.variant, self.model_path)
             _download_verified(self.url, self.model_path, YOLOX_SHA256[self.variant])
 
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = self.threads
-        opts.inter_op_num_threads = 1
-        self._session = ort.InferenceSession(
-            str(self.model_path), sess_options=opts, providers=["CPUExecutionProvider"]
+        self._session, self.active_provider = create_onnx_session(
+            self.model_path,
+            threads=self.threads,
+            acceleration=self.acceleration,
+            allow_openvino=True,
+            label=f"aiport:{self.variant}",
         )
         self._input_name = self._session.get_inputs()[0].name
         LOG.info(
-            "Loaded %s ONNX detector from %s (input=%dx%d, threads=%d)",
+            "Loaded %s ONNX detector from %s (input=%dx%d, provider=%s, threads=%d)",
             self.variant,
             self.model_path,
             self.input_size,
             self.input_size,
+            self.active_provider,
             self.threads,
         )
 

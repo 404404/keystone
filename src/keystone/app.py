@@ -18,6 +18,7 @@ from .enhancer import FaceEnhancer
 from .face import FaceRecognizer
 from .lpr import LicensePlateRecognizer
 from .notifier import EventNotifier
+from .ort_runtime import openvino_available
 from .ram_tags import RamTagVocabulary
 from .search import SearchService
 from .stt import Transcriber, create_transcriber
@@ -50,20 +51,29 @@ class KeystoneRuntime:
         self.store = DeviceStateStore(self.config.state_dir, self.config.device.mac)
         self.vocab = RamTagVocabulary()
         self.vision = vision or VisionClient(self.config.vision)
-        self.embedder = embedder or create_embedder(self.config.embeddings)
+        accel = self.config.acceleration
+        self.embedder = embedder or create_embedder(self.config.embeddings, acceleration=accel)
         self.notifier = EventNotifier(self.config.notifier)
         self.faces: FaceRecognizer | None = (
-            FaceRecognizer(self.config.faces) if self.config.faces.enabled else None
+            FaceRecognizer(self.config.faces, acceleration=accel)
+            if self.config.faces.enabled
+            else None
         )
         self.enhancer: FaceEnhancer | None = (
-            FaceEnhancer(self.config.enhance) if self.config.enhance.enabled else None
+            FaceEnhancer(self.config.enhance, acceleration=accel)
+            if self.config.enhance.enabled
+            else None
         )
         self.stt: Transcriber | None = (
-            (stt or create_transcriber(self.config.stt)) if self.config.stt.enabled else None
+            (stt or create_transcriber(self.config.stt, acceleration=accel))
+            if self.config.stt.enabled
+            else None
         )
         # One shared recognizer (one copy of the weights) for the AI Key worker and the AI Port.
         self.lpr: LicensePlateRecognizer | None = (
-            (lpr or LicensePlateRecognizer(self.config.lpr)) if self.config.lpr.enabled else None
+            (lpr or LicensePlateRecognizer(self.config.lpr, acceleration=accel))
+            if self.config.lpr.enabled
+            else None
         )
 
         self.control: ControlService | None = None
@@ -103,7 +113,9 @@ class KeystoneRuntime:
                 "provider": self.config.vision.provider,
                 "model": self.config.vision.model,
                 "baseUrl": self.config.vision.base_url,
+                "frameLayout": self.config.vision.frame_layout,
             },
+            "acceleration": self._acceleration_status(),
             "faces": self.faces.status() if self.faces else {"enabled": False},
             "enhance": self.enhancer.status() if self.enhancer else {"enabled": False},
             "stt": self._stt_status(),
@@ -119,6 +131,48 @@ class KeystoneRuntime:
                 "retroactiveBatchDelayMs": self.config.embeddings.retroactive_batch_delay_ms,
                 **(self.embedder.status() if hasattr(self.embedder, "status") else {}),
             },
+        }
+
+    def _acceleration_status(self) -> dict[str, Any]:
+        accel = self.config.acceleration
+        active: dict[str, str] = {}
+        if self.config.embeddings.enabled:
+            active["embeddingsVision"] = str(getattr(self.embedder, "active_provider", "unloaded"))
+            text_prov = getattr(self.embedder, "text_active_provider", None)
+            if text_prov is not None:
+                active["embeddingsText"] = str(text_prov)
+        if self.aiport is not None:
+            active["aiportDetector"] = str(
+                getattr(self.aiport.detector, "active_provider", "unloaded")
+            )
+        if self.faces is not None:
+            active["faceDetector"] = str(
+                getattr(self.faces.analyzer, "detector_provider", "unloaded")
+            )
+            active["faceRecognizer"] = str(
+                getattr(self.faces.analyzer, "recognizer_provider", "unloaded")
+            )
+        if self.lpr is not None:
+            active["lprDetector"] = str(getattr(self.lpr, "detector_provider", "unloaded"))
+            active["lprOcr"] = str(getattr(self.lpr, "ocr_provider", "unloaded"))
+        if self.enhancer is not None:
+            active["faceEnhancer"] = str(getattr(self.enhancer, "active_provider", "unloaded"))
+        if self.stt is not None:
+            enc_prov = getattr(self.stt, "encoder_provider", None)
+            dec_prov = getattr(self.stt, "decoder_provider", None)
+            if enc_prov is not None:
+                active["sttEncoder"] = str(enc_prov)
+            if dec_prov is not None:
+                active["sttDecoder"] = str(dec_prov)
+        return {
+            "provider": accel.provider,
+            "openvinoAvailable": openvino_available(),
+            "openvinoDevice": accel.openvino_device,
+            "cacheDir": accel.openvino_cache_dir,
+            "precision": accel.openvino_precision,
+            "ffmpegHwaccel": accel.ffmpeg_hwaccel,
+            "ffmpegDevice": accel.ffmpeg_device,
+            "activeProviders": active,
         }
 
     def _lpr_status(self) -> dict[str, Any]:

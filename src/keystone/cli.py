@@ -190,7 +190,7 @@ def _cmd_faces(args: argparse.Namespace) -> int:
 
     cfg = load_config(args.config)
     _setup_logging("WARNING" if args.faces_cmd == "test" and args.json else cfg.log_level)
-    recognizer = FaceRecognizer(cfg.faces)
+    recognizer = FaceRecognizer(cfg.faces, acceleration=cfg.acceleration)
     recognizer.analyzer.prepare_sync()
     if args.faces_cmd in ("list", "sync"):
         recognizer.gallery.sync(force=bool(getattr(args, "force", False)))

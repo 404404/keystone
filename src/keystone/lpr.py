@@ -37,7 +37,9 @@ import numpy as np
 from PIL import Image
 
 if TYPE_CHECKING:
-    from .config import LprConfig
+    from .config import AccelerationConfig, LprConfig
+
+from .ort_runtime import create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
 
@@ -420,10 +422,12 @@ class LicensePlateRecognizer:
         self,
         config: LprConfig,
         *,
+        acceleration: AccelerationConfig | None = None,
         session_factory: Callable[[Path, int], Any] | None = None,
         downloader: Callable[[str, Path], None] | None = None,
     ) -> None:
         self.config = config
+        self.acceleration = acceleration
         self.detector_spec = PLATE_DETECTORS[normalize_detector(getattr(config, "detector", DEFAULT_DETECTOR))]
         self.ocr_spec = PLATE_OCR_MODELS[normalize_ocr_model(getattr(config, "ocr_model", DEFAULT_OCR_MODEL))]
         self.model_dir = Path(config.model_dir) if config.model_dir else Path("./state/models/lpr")
@@ -437,6 +441,8 @@ class LicensePlateRecognizer:
         self._strides: np.ndarray | None = None
         self._prepare_lock = asyncio.Lock()
         self._infer_sem = asyncio.Semaphore(1)  # bound CPU: one LPR inference at a time
+        self.detector_provider: str = "unloaded"
+        self.ocr_provider: str = "unloaded"
         self.last_error: str | None = None
         self.frames_scanned = 0
         self.plates_detected = 0
@@ -450,19 +456,20 @@ class LicensePlateRecognizer:
     def ready(self) -> bool:
         return self._det_session is not None and self._ocr_session is not None
 
-    def _create_session(self, path: Path) -> Any:
+    def _create_session(self, path: Path, *, label: str = "lpr") -> tuple[Any, str]:
         threads = max(1, int(self.config.threads))
         if self._session_factory is not None:
-            return self._session_factory(path, threads)
-        import onnxruntime as ort
+            sess = self._session_factory(path, threads)
+            return sess, session_provider_label(sess)
+        return create_onnx_session(
+            path,
+            threads=threads,
+            acceleration=self.acceleration,
+            allow_openvino=True,
+            label=label,
+        )
 
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = threads
-        opts.inter_op_num_threads = 1
-        opts.log_severity_level = 3
-        return ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
-
-    def _load_verified(self, spec: LprModelSpec) -> Any:
+    def _load_verified(self, spec: LprModelSpec, *, label: str = "lpr") -> tuple[Any, str]:
         path = ensure_lpr_model(
             spec, self.model_dir, auto_download=bool(self.config.auto_download), downloader=self._downloader
         )
@@ -470,11 +477,15 @@ class LicensePlateRecognizer:
         digest = _sha256_file(path)
         if digest != spec.sha256:
             raise RuntimeError(f"SHA-256 mismatch for {path}: got {digest}, expected {spec.sha256}")
-        return self._create_session(path)
+        return self._create_session(path, label=label)
 
     def _load_sync(self) -> None:
-        det = self._load_verified(self.detector_spec)
-        ocr = self._load_verified(self.ocr_spec)
+        det, det_provider = self._load_verified(
+            self.detector_spec, label=f"lpr:det:{self.detector_spec.key}"
+        )
+        ocr, ocr_provider = self._load_verified(
+            self.ocr_spec, label=f"lpr:ocr:{self.ocr_spec.key}"
+        )
         det_inputs = det.get_inputs()
         ocr_inputs = ocr.get_inputs()
         if len(det_inputs) != 1 or len(ocr_inputs) != 1:
@@ -487,6 +498,8 @@ class LicensePlateRecognizer:
             self._grids, self._strides = _build_yolox_grids(self.detector_spec.input_size)
         self._det_session = det
         self._ocr_session = ocr
+        self.detector_provider = det_provider
+        self.ocr_provider = ocr_provider
 
     async def prepare(self) -> None:
         async with self._prepare_lock:
@@ -496,9 +509,11 @@ class LicensePlateRecognizer:
                 await asyncio.to_thread(self._load_sync)
                 self.last_error = None
                 LOG.info(
-                    "License plate recognition ready (detector=%s, ocr=%s, %d threads)",
+                    "License plate recognition ready (detector=%s [%s], ocr=%s [%s], %d threads)",
                     self.detector_spec.key,
+                    self.detector_provider,
                     self.ocr_spec.key,
+                    self.ocr_provider,
                     max(1, int(self.config.threads)),
                 )
             except Exception as exc:
@@ -740,6 +755,8 @@ class LicensePlateRecognizer:
             "nativeProtect": bool(self.config.native_protect),
             "detector": f"{self.detector_spec.key} ({self.detector_spec.source}, {self.detector_spec.license})",
             "ocr": f"{self.ocr_spec.key} ({self.ocr_spec.source}, {self.ocr_spec.license})",
+            "detectorProvider": self.detector_provider,
+            "ocrProvider": self.ocr_provider,
             "framesScanned": self.frames_scanned,
             "platesDetected": self.plates_detected,
             "platesRecognized": self.plates_recognized,
