@@ -8,6 +8,7 @@ import logging
 import math
 import time
 import urllib.request
+from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Protocol
@@ -109,6 +110,14 @@ class BatchImageEmbedder(Protocol):
     """
 
     async def embed_images_batch(self, images: list[bytes]) -> list[list[float] | None]: ...
+
+
+class BatchTextEmbedder(Protocol):
+    """Optional extension: batched text embeddings in a single forward pass."""
+
+    async def embed_texts_batch(
+        self, texts: Sequence[str], *, batch_size: int = 128
+    ) -> list[list[float]]: ...
 
 
 def l2_normalize(values: Any, expected_dim: int = CLIP_DIM) -> list[float]:
@@ -416,14 +425,45 @@ class ClipOnnxEmbedder:
             LOG.info("Unloaded idle CLIP text encoder after %.0fs without text queries", idle)
 
     def _encode_text_sync(self, text: str, sess: Any = None) -> list[float]:
+        return self._encode_texts_sync([text], sess=sess, batch_size=1)[0]
+
+    def _encode_texts_sync(
+        self, texts: Sequence[str], *, sess: Any = None, batch_size: int = 128
+    ) -> list[list[float]]:
+        if not texts:
+            return []
         sess = sess if sess is not None else self._text_sess
-        ids = np.array([self._tokenizer.encode(text.lower()).ids], dtype=np.int64)
-        inputs = {"input_ids": ids}
         input_names = {inp.name for inp in sess.get_inputs()}
-        if "attention_mask" in input_names:
-            inputs["attention_mask"] = np.ones_like(ids, dtype=np.int64)
-        out = sess.run(["text_embeds"], inputs)[0][0]
-        return l2_normalize(out.tolist(), CLIP_DIM)
+        token_to_id = getattr(self._tokenizer, "token_to_id", None)
+        eos_id = token_to_id("<|endoftext|>") if callable(token_to_id) else None
+        if eos_id is None:
+            eos_id = 49407
+        encode_batch = getattr(self._tokenizer, "encode_batch", None)
+        step = max(1, int(batch_size))
+        results: list[list[float]] = []
+        for start in range(0, len(texts), step):
+            chunk = [str(t).lower() for t in texts[start : start + step]]
+            encodings = (
+                encode_batch(chunk)
+                if callable(encode_batch)
+                else [self._tokenizer.encode(t) for t in chunk]
+            )
+            max_len = max(max(len(enc.ids) for enc in encodings), 1)
+            ids = np.full((len(chunk), max_len), eos_id, dtype=np.int64)
+            mask = np.zeros((len(chunk), max_len), dtype=np.int64)
+            for row_idx, enc in enumerate(encodings):
+                seq = enc.ids
+                n = len(seq)
+                if n:
+                    ids[row_idx, :n] = seq
+                    mask[row_idx, :n] = 1
+            inputs: dict[str, Any] = {"input_ids": ids}
+            if "attention_mask" in input_names:
+                inputs["attention_mask"] = mask
+            embeds = sess.run(["text_embeds"], inputs)[0]
+            for row in embeds:
+                results.append(l2_normalize(row.tolist(), CLIP_DIM))
+        return results
 
     def _encode_image_crops_sync(
         self, image_bytes: bytes, regions: list[tuple[float, float, float, float]]
@@ -471,6 +511,16 @@ class ClipOnnxEmbedder:
     async def embed_text(self, text: str) -> list[float]:
         sess = await self._acquire_text_session()
         return await asyncio.to_thread(self._encode_text_sync, text, sess)
+
+    async def embed_texts_batch(
+        self, texts: Sequence[str], *, batch_size: int = 128
+    ) -> list[list[float]]:
+        if not texts:
+            return []
+        sess = await self._acquire_text_session()
+        return await asyncio.to_thread(
+            self._encode_texts_sync, list(texts), sess=sess, batch_size=batch_size
+        )
 
     async def embed_image_crops(
         self, image_bytes: bytes, regions: list[tuple[float, float, float, float]]

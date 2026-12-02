@@ -1,4 +1,4 @@
-"""Protect 5,375-tag RAM vocabulary loader and fuzzy/synonym tag mapper."""
+"""Protect 5,375-tag RAM vocabulary loader, longest-match n-gram mapper, and fallback helpers."""
 
 from __future__ import annotations
 
@@ -8,28 +8,30 @@ from typing import Any
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
-# Helpful normalizations for common VLM / user phrasings onto Protect's ramTags table.
-_SYNONYMS: dict[str, list[str]] = {
+# Minimal spelling/canonical normalizations — EVERY target tag MUST exist in Protect's ram_tags.txt.
+_CANONICAL_NORMALIZATIONS: dict[str, list[str]] = {
     "grey": ["gray"],
     "silver": ["silver", "gray"],
-    "pickup": ["pickup", "truck"],
-    "pick-up": ["pickup", "truck"],
-    "pickup truck": ["pickup", "truck"],
-    "van": ["van", "minivan"],
-    "delivery van": ["delivery", "van"],
-    "delivery truck": ["delivery", "truck"],
-    "delivery driver": ["delivery", "person"],
-    "mail carrier": ["postman", "delivery", "person"],
+    "pickup": ["truck"],
+    "pick-up": ["truck"],
+    "pickup truck": ["truck"],
+    "van": ["van", "vehicle"],
+    "delivery": ["deliver"],
+    "delivery van": ["deliver", "van"],
+    "delivery truck": ["deliver", "truck"],
+    "delivery driver": ["deliver", "driver", "person"],
+    "mail carrier": ["deliver", "mailbox", "person"],
     "parcel": ["package", "box"],
-    "cardboard box": ["box", "package"],
-    "shipping box": ["box", "package"],
-    "bicycle": ["bicycle", "bike"],
-    "motorbike": ["motorcycle", "bike"],
+    "cardboard box": ["cardboard box", "box", "package"],
+    "shipping box": ["cardboard box", "box", "package"],
+    "bicycle": ["bicycle"],
+    "bike": ["bicycle"],
+    "motorbike": ["motorcycle"],
     "suv": ["suv", "car", "vehicle"],
     "sedan": ["sedan", "car", "vehicle"],
-    "coupe": ["coupe", "car", "vehicle"],
-    "hatchback": ["hatchback", "car", "vehicle"],
-    "minivan": ["minivan", "van", "vehicle"],
+    "coupe": ["car", "vehicle"],
+    "hatchback": ["car", "vehicle"],
+    "minivan": ["van", "vehicle"],
     "tesla": ["tesla", "car", "vehicle"],
     "man": ["man", "person"],
     "woman": ["woman", "person"],
@@ -38,11 +40,9 @@ _SYNONYMS: dict[str, list[str]] = {
     "boy": ["boy", "person"],
     "girl": ["girl", "person"],
     "hoodie": ["hoodie", "sweatshirt"],
-    "sneakers": ["sneaker", "shoe"],
-    "sunglasses": ["sunglasses"],
+    "sneakers": ["shoe"],
     "backpack": ["backpack", "bag"],
     "handbag": ["handbag", "bag"],
-    "stroller": ["stroller"],
     "dog": ["dog", "animal"],
     "cat": ["cat", "animal"],
     "deer": ["deer", "animal"],
@@ -53,15 +53,22 @@ _SYNONYMS: dict[str, list[str]] = {
     "chicken": ["chicken", "bird", "animal"],
 }
 
-# Search expansions express alternatives. Keep them out of observed event tags.
+# Domain-specific security search expansions for ambiguous/non-visual concepts (e.g. carrier
+# brands or "predator" which in general English collides with the sci-fi movie). Kept strictly
+# out of observed event tags, and every target is validated against Protect's ram_tags.txt.
 _CARRIERS = ("ups", "usps", "fedex", "amazon", "mail truck", "delivery")
-_SEARCH_ALIASES = {
-    **{word: ["truck", "van", "delivery", "box", "package"] for word in _CARRIERS},
+_DOMAIN_SEARCH_EXPANSIONS: dict[str, list[str]] = {
+    **{word: ["truck", "van", "deliver", "box", "package"] for word in _CARRIERS},
     "predator": ["coyote", "fox", "owl", "eagle", "raccoon", "wolf", "bear", "snake"],
     **{word: ["chicken", "hen", "bird"] for word in ("chicken", "chickens", "rooster")},
-    "hawk": ["bird"], "bobcat": ["animal"], "skunk": ["animal"], "opossum": ["animal"],
-    "semi": ["truck", "vehicle"], "ev": ["car", "vehicle"],
-    "jacket": ["jacket", "coat"], "hat": ["hat", "cap"],
+    "hawk": ["eagle", "falcon", "bird"],
+    "bobcat": ["animal"],
+    "skunk": ["animal"],
+    "opossum": ["animal"],
+    "semi": ["truck", "vehicle"],
+    "ev": ["car", "vehicle"],
+    "jacket": ["jacket", "coat"],
+    "hat": ["hat", "cap"],
 }
 
 # Stopwords we never want to map into noisy RAM tags from free-form sentences.
@@ -76,11 +83,13 @@ _STOPWORDS = frozenset({
     "hour", "hours", "night", "morning", "afternoon", "evening", "tonight", "minute",
 })
 
+# Lexical fallback for environments without the CLIP semantic object-type classifier.
 _OBJECT_FILTER_WORDS: dict[str, frozenset[str]] = {
     "person": frozenset({
         "person", "people", "man", "men", "woman", "women", "child", "children",
         "kid", "kids", "boy", "girl", "pedestrian", "runner", "jogger", "walker",
-        "driver", "worker", "visitor", "guest", "postman", "courier",
+        "driver", "worker", "visitor", "guest", "postman", "courier", "plumber",
+        "electrician", "gardener", "technician", "contractor",
     }),
     "vehicle": frozenset({
         "vehicle", "vehicles", "car", "cars", "truck", "trucks", "suv", "suvs",
@@ -93,8 +102,8 @@ _OBJECT_FILTER_WORDS: dict[str, frozenset[str]] = {
         "animal", "animals", "dog", "dogs", "cat", "cats", "pet", "pets", "bird",
         "birds", "deer", "bear", "coyote", "fox", "raccoon", "squirrel", "rabbit",
         "chicken", "chickens", "hen", "rooster", "puppy", "kitten", "wildlife", "predator",
-        "owl", "eagle", "wolf", "snake", "hawk", "bobcat", "opossum", "skunk", "goat",
-        "crow", "duck", "horse", "mouse", "rat", "raven", "turkey",
+        "owl", "eagle", "falcon", "wolf", "snake", "hawk", "bobcat", "opossum", "skunk",
+        "goat", "crow", "duck", "horse", "mouse", "rat", "raven", "turkey", "retriever",
     }),
     "package": frozenset({
         "package", "packages", "parcel", "parcels", "box", "boxes", "envelope",
@@ -125,6 +134,8 @@ class RamTagVocabulary:
             )
         else:
             self.tags = frozenset(t.strip().lower() for t in tags if t.strip())
+        self.max_ngram = max((len(t.split()) for t in self.tags), default=1)
+        self.max_ngram = min(self.max_ngram, 4)
 
     def resolve_single(self, raw: str) -> list[str]:
         """Map one candidate tag/phrase to 0..N canonical Protect ramTag names."""
@@ -135,13 +146,12 @@ class RamTagVocabulary:
         found: list[str] = []
         if cleaned in self.tags:
             found.append(cleaned)
-        for syn in _SYNONYMS.get(cleaned, []):
+        for syn in _CANONICAL_NORMALIZATIONS.get(cleaned, []):
             if syn in self.tags and syn not in found:
                 found.append(syn)
         if found:
             return found
 
-        # Try singularizing the phrase or individual words
         for variant in _singular_variants(cleaned):
             if variant in self.tags and variant not in found:
                 found.append(variant)
@@ -150,11 +160,13 @@ class RamTagVocabulary:
 
         tokens = cleaned.split()
         if len(tokens) > 1:
-            # Check adjacent bigrams first, then unigrams
-            for i in range(len(tokens) - 1):
-                bg = f"{tokens[i]} {tokens[i + 1]}"
-                if bg in self.tags and bg not in found:
-                    found.append(bg)
+            # Longest-match n-grams (up to 4 words, e.g. "black leather jacket") first.
+            max_n = min(self.max_ngram, len(tokens))
+            for n in range(max_n, 1, -1):
+                for i in range(len(tokens) - n + 1):
+                    gram = " ".join(tokens[i : i + n])
+                    if gram in self.tags and gram not in found:
+                        found.append(gram)
             for tok in tokens:
                 if tok in _STOPWORDS or len(tok) < 2:
                     continue
@@ -162,7 +174,7 @@ class RamTagVocabulary:
                     if variant in self.tags and variant not in found:
                         found.append(variant)
                         break
-                for syn in _SYNONYMS.get(tok, []):
+                for syn in _CANONICAL_NORMALIZATIONS.get(tok, []):
                     if syn in self.tags and syn not in found:
                         found.append(syn)
         return found
@@ -176,7 +188,7 @@ class RamTagVocabulary:
         object_class: str | None = None,
         max_tags: int = 20,
     ) -> list[dict[str, Any]]:
-        """Build Protect-compatible `[{tag, confScore}, ...]` list validated against ramTags."""
+        """Build Protect-compatible ``[{tag, confScore}, ...]`` list validated against ramTags."""
         scored: dict[str, float] = {}
 
         def add(tag: str, score: float) -> None:
@@ -185,12 +197,10 @@ class RamTagVocabulary:
                 if score > prev:
                     scored[tag] = round(score, 4)
 
-        # 1. Base object class (highest confidence — critical for Protect alarm matching)
         if object_class:
             for resolved in self.resolve_single(object_class):
                 add(resolved, 0.99)
 
-        # 2. Structured attributes from VLM (e.g., vehicle_color="red", vehicle_make="tesla")
         if isinstance(attributes, dict):
             for val in attributes.values():
                 if isinstance(val, str) and val.strip():
@@ -202,19 +212,19 @@ class RamTagVocabulary:
                             for resolved in self.resolve_single(item):
                                 add(resolved, 0.94)
 
-        # 3. Explicit VLM candidate tags
         for raw_tag in candidate_tags or []:
             if isinstance(raw_tag, str) and raw_tag.strip():
                 for resolved in self.resolve_single(raw_tag):
                     add(resolved, 0.92)
 
-        # 4. Extract any additional exact/bigram ramTags from the caption text
         if description:
             tokens = [t for t in _TOKEN_RE.findall(description.lower()) if t]
-            for i in range(len(tokens) - 1):
-                bg = f"{tokens[i]} {tokens[i + 1]}"
-                if bg in self.tags:
-                    add(bg, 0.85)
+            max_n = min(self.max_ngram, len(tokens))
+            for n in range(max_n, 1, -1):
+                for i in range(len(tokens) - n + 1):
+                    gram = " ".join(tokens[i : i + n])
+                    if gram in self.tags:
+                        add(gram, 0.87 if n >= 3 else 0.85)
             for tok in tokens:
                 if tok in _STOPWORDS or len(tok) < 3:
                     continue
@@ -237,32 +247,97 @@ class RamTagVocabulary:
     def _query_tags(self, word: str) -> list[str]:
         tags = self.resolve_single(word)
         for variant in _singular_variants(word):
-            tags.extend(tag for tag in _SEARCH_ALIASES.get(variant, []) if tag in self.tags)
+            tags.extend(tag for tag in _DOMAIN_SEARCH_EXPANSIONS.get(variant, []) if tag in self.tags)
         return list(dict.fromkeys(tags))
 
+    def domain_expansion(self, phrase: str) -> list[str]:
+        """Return validated domain-specific tags for ambiguous home-security terms."""
+        cleaned = " ".join(_TOKEN_RE.findall(phrase.lower())).strip()
+        if not cleaned:
+            return []
+        tags: list[str] = []
+        for variant in _singular_variants(cleaned):
+            for tag in _DOMAIN_SEARCH_EXPANSIONS.get(variant, []):
+                if tag in self.tags and tag not in tags:
+                    tags.append(tag)
+        return tags
+
+    def match_exact_ngrams(self, query: str, *, max_entries: int = 8) -> list[dict[str, Any]]:
+        """Greedy longest-match (4->1 word) lookup strictly against Protect's 5,375 ramTags."""
+        tokens = _TOKEN_RE.findall((query or "").lower())
+        results: list[dict[str, Any]] = []
+        seen_words: set[str] = set()
+        i = 0
+        while i < len(tokens) and len(results) < max_entries:
+            matched_len = 0
+            max_n = min(self.max_ngram, len(tokens) - i)
+            for n in range(max_n, 1, -1):
+                gram = " ".join(tokens[i : i + n])
+                if gram in self.tags and gram not in seen_words:
+                    seen_words.add(gram)
+                    phrase_tags = [gram]
+                    # Also include shorter valid sub-tags (e.g. "black leather jacket" -> "leather jacket", "jacket")
+                    for sub_n in range(n - 1, 0, -1):
+                        for j in range(n - sub_n + 1):
+                            sub = " ".join(tokens[i + j : i + j + sub_n])
+                            if sub not in _STOPWORDS and sub in self.tags and sub not in phrase_tags:
+                                phrase_tags.append(sub)
+                    results.append({"matchedWord": gram, "tags": phrase_tags})
+                    matched_len = n
+                    break
+            if matched_len:
+                i += matched_len
+                continue
+
+            tok = tokens[i]
+            if tok not in _STOPWORDS and tok not in seen_words and len(tok) >= 2:
+                matched = [v for v in _singular_variants(tok) if v in self.tags]
+                if not matched:
+                    matched = [
+                        s
+                        for s in _CANONICAL_NORMALIZATIONS.get(tok, [])
+                        if s in self.tags
+                    ]
+                if matched:
+                    seen_words.add(tok)
+                    results.append({"matchedWord": tok, "tags": list(dict.fromkeys(matched))})
+            i += 1
+        return results[:max_entries]
+
     def match_query_tags(self, query: str, *, max_entries: int = 8) -> list[dict[str, Any]]:
-        """Extract `keyTags` for Protect NL_PARSE (required by Protect AI Trigger Alarms)."""
+        """Lexical fallback ``keyTags`` extraction (longest-match n-grams + domain expansions)."""
         tokens = _TOKEN_RE.findall((query or "").lower())
         results: list[dict[str, Any]] = []
         seen_words: set[str] = set()
 
-        # Check bigrams first (e.g., "red tesla", "pickup truck") and also include
-        # constituent unigram tags so queries match both phrase and single-word event tags.
         i = 0
-        while i < len(tokens):
-            if i + 1 < len(tokens):
-                bg = f"{tokens[i]} {tokens[i + 1]}"
-                if (bg in self.tags or bg in _SEARCH_ALIASES or bg in _SYNONYMS) and bg not in seen_words:
-                    seen_words.add(bg)
-                    phrase_tags = self._query_tags(bg)
-                    for part in (tokens[i], tokens[i + 1]):
-                        if part not in _STOPWORDS:
-                            for t in self._query_tags(part):
-                                if t not in phrase_tags:
-                                    phrase_tags.append(t)
-                    results.append({"matchedWord": bg, "tags": phrase_tags})
-                    i += 2
-                    continue
+        while i < len(tokens) and len(results) < max_entries:
+            matched_len = 0
+            max_n = min(self.max_ngram, len(tokens) - i)
+            for n in range(max_n, 1, -1):
+                gram = " ".join(tokens[i : i + n])
+                if (
+                    gram in self.tags
+                    or gram in _DOMAIN_SEARCH_EXPANSIONS
+                    or gram in _CANONICAL_NORMALIZATIONS
+                ) and gram not in seen_words:
+                    seen_words.add(gram)
+                    phrase_tags = self._query_tags(gram)
+                    for sub_n in range(n - 1, 0, -1):
+                        for j in range(n - sub_n + 1):
+                            sub = " ".join(tokens[i + j : i + j + sub_n])
+                            if sub not in _STOPWORDS:
+                                for t in self._query_tags(sub):
+                                    if t not in phrase_tags:
+                                        phrase_tags.append(t)
+                    if phrase_tags:
+                        results.append({"matchedWord": gram, "tags": phrase_tags})
+                    matched_len = n
+                    break
+            if matched_len:
+                i += matched_len
+                continue
+
             tok = tokens[i]
             if tok not in _STOPWORDS and tok not in seen_words and len(tok) >= 2:
                 matched = self._query_tags(tok)
@@ -270,13 +345,11 @@ class RamTagVocabulary:
                     seen_words.add(tok)
                     results.append({"matchedWord": tok, "tags": matched})
             i += 1
-            if len(results) >= max_entries:
-                break
         return results[:max_entries]
 
     @staticmethod
     def infer_object_types(query: str) -> list[str]:
-        """Infer Protect objectTypes filter (person/vehicle/animal/package) from query words."""
+        """Lexical fallback for Protect objectTypes (person/vehicle/animal/package)."""
         words = {v for w in _TOKEN_RE.findall((query or "").lower()) for v in _singular_variants(w)}
         return [
             kind

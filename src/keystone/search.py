@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import calendar
 import contextlib
 import logging
 import re
 import ssl
 import time
-from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import aiohttp
 
@@ -20,159 +18,15 @@ from .config import Config
 from .control import DeviceStateStore
 from .embedder import Embedder
 from .ram_tags import RamTagVocabulary
+from .semantic_search import SemanticTagIndex
+from .temporal import parse_time_window
 from .tls import PinnedTCPConnector, load_or_pin_fingerprint
 from .ucp4 import MAX_RECORD_BYTES, decode_message, make_response
 
+__all__ = ["SearchService", "parse_time_window"]
+
 LOG = logging.getLogger(__name__)
 MAX_SEARCH_IMAGE_BYTES = 6 * 1024 * 1024
-
-
-_MONTHS = {
-    name.lower(): i
-    for names in (calendar.month_name, calendar.month_abbr)
-    for i, name in enumerate(names)
-    if i
-}
-_WEEKDAYS = {name.lower(): i for i, name in enumerate(calendar.day_name)}
-_DAY = re.compile(
-    rf"\b(?:(?:on|from)\s+)?(?:(today|yesterday)|(?:(last)\s+)?({'|'.join(_WEEKDAYS)})|"
-    rf"({'|'.join(_MONTHS)})\s+(\d{{1,2}})|(\d{{1,2}})/(\d{{1,2}}))\b",
-    re.I,
-)
-_CLOCK = r"(?:1[0-2]|0?[1-9])(?::[0-5]\d)?\s*[ap]m"
-_CLOCK_RANGE = rf"(?:between|from)\s+({_CLOCK})\s+(?:and|to)\s+({_CLOCK})"
-_FILLER = re.compile(r"\b(?:show\s+me|find|search\s+for|any|all|events?\s+of)\b", re.I)
-
-
-def _clock_on(day: datetime, clock: str) -> datetime:
-    hour, _, minute = clock[:-2].strip().partition(":")
-    return day.replace(hour=int(hour) % 12 + 12 * (clock[-2] == "p"), minute=int(minute or 0))
-
-
-def parse_time_window(query: str, now_epoch_ms: int, tz_name: str = "UTC") -> dict[str, Any]:
-    """Return Protect's temporal filters plus the remaining visualQuery for local use."""
-    try:
-        tz = ZoneInfo(tz_name)
-    except (ZoneInfoNotFoundError, ValueError):
-        tz = ZoneInfo("UTC")
-    now = datetime.fromtimestamp(now_epoch_ms / 1000, tz)
-    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    visual = " ".join((query or "").split())
-
-    def consume(match: re.Match[str]) -> None:
-        nonlocal visual
-        visual = visual[: match.start()] + " " + visual[match.end() :]
-
-    start, end = day, now
-    tag = ""
-    rolling = re.search(
-        r"\b(?:(?:in|over|during)\s+)?(?:the\s+)?(?:last|past)\s+"
-        r"(?:(\d{1,6})\s+)?(minutes?|hours?|days?)\b",
-        visual,
-        re.I,
-    )
-    week = re.search(
-        r"\b(?:(?:during|over|on)\s+)?(?:the\s+)?(this week|last week|(?:(?:this|last) )?weekend)\b",
-        visual,
-        re.I,
-    )
-    if rolling:
-        n = max(1, int(rolling[1] or 1))
-        unit = rolling[2].lower().rstrip("s")
-        utc_now = now.astimezone(UTC)
-        elapsed = timedelta(**{unit + "s": n})
-        start = utc_now - min(elapsed, utc_now - datetime.min.replace(tzinfo=UTC))
-        tag = f"last_{n}_{unit}s" if rolling[1] else f"last_{unit}"
-        consume(rolling)
-    elif week:
-        tag = week[1].lower().replace(" ", "_")
-        monday = day - timedelta(days=day.weekday())
-        if "weekend" in tag:
-            start = day - timedelta(days=(day.weekday() - 5) % 7)
-            if tag == "last_weekend" and day.weekday() >= 5:
-                start -= timedelta(days=7)
-            end = min(start + timedelta(days=2), now)
-        elif tag == "last_week":
-            start, end = monday - timedelta(days=7), monday
-        else:
-            start = monday
-        consume(week)
-    elif night := re.search(r"\blast night\b", visual, re.I):
-        start, end, tag = day - timedelta(hours=6), day + timedelta(hours=6), "last_night"
-        consume(night)
-    else:
-        if date_match := _DAY.search(visual):
-            relative, last, weekday, month, date, numeric_month, numeric_day = date_match.groups()
-            if relative:
-                tag = relative.lower()
-                if tag == "yesterday":
-                    day -= timedelta(days=1)
-            elif weekday:
-                tag = weekday.lower()
-                delta = (day.weekday() - _WEEKDAYS[tag]) % 7
-                day -= timedelta(days=delta or (7 if last else 0))
-                if last:
-                    tag = "last_" + tag
-            else:
-                m = _MONTHS[month.lower()] if month else int(numeric_month)
-                d = int(date or numeric_day)
-                year = day.year - ((m, d) > (day.month, day.day))
-                # Search the most recent valid occurrence (including leap days).
-                for y in range(year, year - 8, -1):
-                    try:
-                        day = day.replace(year=y, month=m, day=d)
-                    except ValueError:
-                        continue
-                    tag = day.date().isoformat()
-                    break
-            if tag:
-                consume(date_match)
-                start, end = day, now if tag == "today" else day + timedelta(days=1)
-
-        part = re.search(
-            r"\b(?:(?:in the|this)\s+)?(morning|afternoon|evening|night|tonight)\b", visual, re.I
-        )
-        if part:
-            name = part[1].lower()
-            lo, hi = {
-                "morning": (5, 12),
-                "afternoon": (12, 18),
-                "evening": (18, 24),
-                "night": (18, 24),
-                "tonight": (18, 24),
-            }[name]
-            start, end = day + timedelta(hours=lo), day + timedelta(hours=hi)
-            tag = (tag or "this") + "_" + ("evening" if name == "tonight" else name)
-            consume(part)
-        if clocks := re.search(rf"\b{_CLOCK_RANGE}\b", visual, re.I):
-            start, end = (_clock_on(day, clock.lower()) for clock in clocks.groups())
-            if end <= start:
-                end += timedelta(days=1)
-            tag = (tag + "_range").lstrip("_")
-            consume(clocks)
-        elif point := re.search(rf"\b(at|around|after|before)\s+({_CLOCK})\b", visual, re.I):
-            mode = point[1].lower()
-            clock = _clock_on(day, point[2].lower())
-            if mode == "after":
-                start, end = clock, day + timedelta(days=1)
-            elif mode == "before":
-                start, end = day, clock
-            else:
-                radius = timedelta(minutes=30 if mode == "around" else 5)
-                start, end = clock - radius, clock + radius
-            tag = (tag + "_" + mode).lstrip("_")
-            consume(point)
-
-    result: dict[str, Any] = {
-        "visualQuery": " ".join(_FILLER.sub(" ", visual).split()).strip(" ,.!?")
-    }
-    if tag:
-        result.update(
-            startTime=int(start.timestamp() * 1000),
-            endTime=int(end.timestamp() * 1000),
-            timeTag=tag,
-        )
-    return result
 
 
 class SearchService:
@@ -188,6 +42,7 @@ class SearchService:
         client_ssl_context: ssl.SSLContext,
         search_fingerprint: str | None,
         media_fingerprint: str,
+        semantic_index: SemanticTagIndex | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -197,7 +52,15 @@ class SearchService:
         self.search_fingerprint = search_fingerprint
         self.media_fingerprint = media_fingerprint
 
+        emb_cfg = getattr(config, "embeddings", None)
+        cache_dir_raw = getattr(emb_cfg, "model_dir", None)
+        cache_dir = Path(cache_dir_raw) if cache_dir_raw else None
+        self.semantic_index = semantic_index or SemanticTagIndex(
+            vocab, embedder, cache_dir=cache_dir
+        )
+
         self._task: asyncio.Task[None] | None = None
+        self._warmup_task: asyncio.Task[None] | None = None
         self._session: aiohttp.ClientSession | None = None
         self._media_session: aiohttp.ClientSession | None = None
         self.connected = False
@@ -224,6 +87,15 @@ class SearchService:
             )
         return self._session
 
+    async def _warm_semantic_index(self) -> None:
+        try:
+            await self.semantic_index.prepare()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.semantic_index.last_error = f"{type(exc).__name__}: {exc}"
+            LOG.warning("Background semantic tag index warmup failed: %s", self.semantic_index.last_error)
+
     async def start(self) -> None:
         if self._task is not None or not self.config.embeddings.enabled:
             return
@@ -236,14 +108,22 @@ class SearchService:
             ),
             timeout=aiohttp.ClientTimeout(total=20),
         )
+        if self.semantic_index.supports_semantic and not getattr(
+            self.embedder, "lazy_text_model", False
+        ):
+            self._warmup_task = asyncio.create_task(
+                self._warm_semantic_index(), name="keystone-semantic-tags"
+            )
         self._task = asyncio.create_task(self._run_loop(), name="keystone-search")
 
     async def stop(self) -> None:
-        if self._task is not None:
-            self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
-            self._task = None
+        for task in (self._warmup_task, self._task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        self._warmup_task = None
+        self._task = None
         for sess in (self._session, self._media_session):
             if sess is not None and not sess.closed:
                 await sess.close()
@@ -325,36 +205,52 @@ class SearchService:
         if not query:
             raise ValueError("Empty querySentence")
 
+        t0 = time.monotonic()
         time_filters = parse_time_window(query, int(time.time() * 1000), self.store.timezone)
         visual = time_filters.pop("visualQuery")
-        vector = await self.embedder.embed_text(visual or query)
-        remaining = visual.casefold().replace("’", "'")
-        nickname_tags = []
-        for nickname in sorted(self.config.vehicles.values(), key=len, reverse=True):
-            name = nickname.casefold().replace("’", "'").strip()
+
+        # Resolve configured household vehicle nicknames before semantic tag extraction so a
+        # nickname like "Blueberry" maps to vehicle tags instead of fruit tags.
+        remaining = visual.replace("’", "'")
+        nickname_tags: list[dict[str, Any]] = []
+        vehicles = getattr(self.config, "vehicles", None) or {}
+        for nickname in sorted(vehicles.values(), key=len, reverse=True):
+            name = str(nickname).replace("’", "'").strip()
             if not name:
                 continue
-            remaining, matches = re.subn(rf"(?<!\w){re.escape(name)}(?!\w)", " ", remaining)
+            remaining, matches = re.subn(
+                rf"(?<!\w){re.escape(name)}(?!\w)", " ", remaining, flags=re.IGNORECASE
+            )
             if matches:
                 nickname_tags.append(
                     {"matchedWord": nickname, "tags": self.vocab.vehicle_tags(name)}
                 )
-        key_tags = nickname_tags + self.vocab.match_query_tags(remaining)
-        object_types = self.vocab.infer_object_types(remaining)
+        remaining = " ".join(remaining.split()).strip(" ,.!?")
+
+        analysis = await self.semantic_index.analyze_query(
+            remaining,
+            embed_query=visual or query,
+        )
+        key_tags = nickname_tags + analysis.key_tags
+        object_types = list(analysis.object_types)
         if nickname_tags and "vehicle" not in object_types:
             object_types.append("vehicle")
 
         self.queries_served += 1
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
         LOG.info(
-            "Find Anything NL_PARSE query=%r -> objectTypes=%s keyTags=%d",
+            "Find Anything NL_PARSE query=%r -> visual=%r objectTypes=%s keyTags=%d semantic=%s (%.0fms)",
             query,
+            visual,
             object_types,
             len(key_tags),
+            analysis.used_semantic_index,
+            elapsed_ms,
         )
         return {
             "keyTags": key_tags,
             "objectTypes": object_types,
-            "txtEmbed": [round(v, 6) for v in vector],
+            "txtEmbed": [round(v, 6) for v in analysis.txt_embed],
             "model": self.embedder.model_name,
             "dim": self.embedder.dimensions,
             "exact_match": False,

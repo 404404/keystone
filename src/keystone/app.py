@@ -106,6 +106,11 @@ class KeystoneRuntime:
                 "lastError": self.search.last_error if self.search else None,
                 "queriesServed": self.search.queries_served if self.search else 0,
                 "imageQueriesServed": self.search.image_queries_served if self.search else 0,
+                "semanticIndex": (
+                    self.search.semantic_index.status()
+                    if self.search
+                    else {"ready": False, "supported": False}
+                ),
             },
             "aiport": self.aiport.status() if self.aiport else {"enabled": False},
             "worker": self.worker.status() if self.worker else {},

@@ -1,12 +1,19 @@
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pytest
 
-from keystone.ram_tags import RamTagVocabulary
+from keystone.ram_tags import (
+    _CANONICAL_NORMALIZATIONS,
+    _DOMAIN_SEARCH_EXPANSIONS,
+    RamTagVocabulary,
+)
 from keystone.search import SearchService, parse_time_window
+from keystone.semantic_search import SemanticTagIndex, extract_query_chunks
 
 TZ = ZoneInfo("America/Los_Angeles")
 
@@ -16,6 +23,7 @@ def ms(local: str) -> int:
 
 
 NOW = ms("2026-12-02 18:00")
+NOW_3PM = ms("2026-12-02 15:00")
 
 
 @pytest.mark.parametrize(
@@ -27,6 +35,7 @@ NOW = ms("2026-12-02 18:00")
         ("this week", "11-30 00:00", "12-02 18:00"),
         ("last week", "11-23 00:00", "11-30 00:00"),
         ("over the weekend", "11-28 00:00", "11-30 00:00"),
+        ("this past weekend", "11-28 00:00", "11-30 00:00"),
         ("monday", "11-30 00:00", "12-01 00:00"),
         ("last tuesday", "12-01 00:00", "12-02 00:00"),
         ("on wednesday afternoon", "12-02 12:00", "12-02 18:00"),
@@ -34,10 +43,23 @@ NOW = ms("2026-12-02 18:00")
         ("yesterday at 3pm", "12-01 14:55", "12-01 15:05"),
         ("around 10:30am today", "12-02 10:00", "12-02 11:00"),
         ("tuesday between 2pm and 5pm", "12-01 14:00", "12-01 17:00"),
+        ("between 2 and 5pm", "12-02 14:00", "12-02 17:00"),
+        ("between 11 and 2pm", "12-02 11:00", "12-02 14:00"),
+        ("between 12 and 2pm", "12-02 12:00", "12-02 14:00"),
         ("from 8am to 11am on Dec 1", "12-01 08:00", "12-01 11:00"),
         ("12/1 after 8pm", "12-01 20:00", "12-02 00:00"),
         ("before 9am on December 2", "12-02 00:00", "12-02 09:00"),
+        ("before noon", "12-02 00:00", "12-02 12:00"),
+        ("at 14:30", "12-02 14:25", "12-02 14:35"),
         ("yesterday from 11pm to 2am", "12-01 23:00", "12-02 02:00"),
+        ("two days ago", "11-30 00:00", "12-01 00:00"),
+        ("3 days ago", "11-29 00:00", "11-30 00:00"),
+        ("after midnight two days ago", "11-30 00:00", "12-01 00:00"),
+        ("in November", "11-01 00:00", "12-01 00:00"),
+        ("on 2026-11-28", "11-28 00:00", "11-29 00:00"),
+        ("Monday through Wednesday", "11-30 00:00", "12-02 18:00"),
+        ("a couple hours ago", "12-02 15:30", "12-02 16:30"),
+        ("half an hour ago", "12-02 17:20", "12-02 17:40"),
     ],
 )
 def test_visual_and_local_window(phrase, start, end):
@@ -46,11 +68,64 @@ def test_visual_and_local_window(phrase, start, end):
     assert (result["startTime"], result["endTime"]) == (ms("2026-" + start), ms("2026-" + end))
 
 
+def test_since_rolls_back_when_clock_is_later_than_now():
+    # At 15:00, "since 6pm" means since 18:00 yesterday, not 3 hours in the future.
+    result = parse_time_window("bird of prey near chicken coop since 6pm", NOW_3PM, TZ.key)
+    assert result["visualQuery"] == "bird of prey near chicken coop"
+    assert (result["startTime"], result["endTime"]) == (
+        ms("2026-12-01 18:00"),
+        ms("2026-12-02 15:00"),
+    )
+
+
+def test_protected_visual_compounds_not_eaten_as_time():
+    r1 = parse_time_window("night vision deer", NOW, TZ.key)
+    assert r1 == {"visualQuery": "night vision deer"}
+
+    r2 = parse_time_window("person in evening dress", NOW, TZ.key)
+    assert r2 == {"visualQuery": "person in evening dress"}
+
+    # Protected compound stays intact even when an actual date filter is also present.
+    r3 = parse_time_window("night vision deer yesterday", NOW, TZ.key)
+    assert r3["visualQuery"] == "night vision deer"
+    assert (r3["startTime"], r3["endTime"]) == (ms("2026-12-01 00:00"), ms("2026-12-02 00:00"))
+
+
 def test_dst_day_and_elapsed_duration():
     now = ms("2026-03-09 00:00")
     for phrase, hours in [("yesterday", 23), ("last 1 day", 24)]:
         window = parse_time_window(phrase, now, TZ.key)
         assert window["endTime"] - window["startTime"] == hours * 3600000
+
+
+def test_all_ram_tag_normalizations_and_expansions_exist_in_vocab():
+    vocab = RamTagVocabulary()
+    dead: list[tuple[str, str]] = []
+    for table in (_CANONICAL_NORMALIZATIONS, _DOMAIN_SEARCH_EXPANSIONS):
+        for src, targets in table.items():
+            for tgt in targets:
+                if tgt not in vocab.tags:
+                    dead.append((src, tgt))
+    assert not dead, f"Dead ramTag targets not in ram_tags.txt: {dead}"
+
+
+def test_longest_match_three_word_ram_tags():
+    vocab = RamTagVocabulary()
+    matches = vocab.match_exact_ngrams("person in black leather jacket")
+    flat = {t for row in matches for t in row["tags"]}
+    assert "black leather jacket" in flat
+    assert "leather jacket" in flat
+    assert "person" in flat
+
+
+def test_extract_query_chunks():
+    assert extract_query_chunks("bird of prey near chicken coop") == [
+        "bird of prey",
+        "chicken coop",
+    ]
+    assert extract_query_chunks("plumber walking up driveway") == ["plumber", "driveway"]
+    assert extract_query_chunks("raccoon or hawk") == ["raccoon", "hawk"]
+    assert extract_query_chunks("man getting out of red car") == ["man", "red car"]
 
 
 async def test_nl_parse_wire_and_embedding_input():
@@ -91,8 +166,8 @@ async def test_nl_parse_wire_and_embedding_input():
 @pytest.mark.parametrize(
     ("query", "expected"),
     [
-        ("USPS", {"truck", "van", "box", "package"}),
-        ("mail truck", {"truck", "van", "box", "package"}),
+        ("USPS", {"truck", "van", "deliver", "box", "package"}),
+        ("mail truck", {"truck", "van", "deliver", "box", "package"}),
         ("predators", {"coyote", "fox", "owl", "eagle", "raccoon", "wolf", "bear", "snake"}),
         ("rooster", {"chicken", "hen", "bird"}),
         ("ev", {"car", "vehicle"}),
@@ -103,3 +178,159 @@ def test_search_aliases(query, expected):
     vocab = RamTagVocabulary()
     tags = {t for row in vocab.match_query_tags(query) for t in row["tags"]}
     assert expected <= tags <= vocab.tags
+
+
+class _SyntheticSemanticEmbedder:
+    """Deterministic unit-norm 16-d embedder modeling realistic semantic clusters + anisotropy."""
+
+    model_name = "clip-ViT-L-14"
+    dimensions = 16
+    quantization = "fp32"
+
+    def __init__(self) -> None:
+        self.batch_calls = 0
+        # Shared positive offset simulates CLIP text-cone anisotropy (all vectors positively correlated).
+        self._base = np.array([0.65] + [0.0] * 15, dtype=np.float32)
+        self._axes: dict[str, int] = {
+            "vehicle": 1,
+            "truck": 1,
+            "van": 1,
+            "car": 1,
+            "garbage": 1,
+            "sedan": 1,
+            "suv": 1,
+            "tesla": 1,
+            "person": 2,
+            "plumber": 2,
+            "worker": 2,
+            "builder": 2,
+            "hoodie": 2,
+            "jacket": 2,
+            "driver": 2,
+            "carrier": 2,
+            "animal": 3,
+            "dog": 3,
+            "retriever": 3,
+            "bird": 3,
+            "hawk": 3,
+            "eagle": 3,
+            "falcon": 3,
+            "prey": 3,
+            "deer": 3,
+            "raccoon": 3,
+            "package": 4,
+            "box": 4,
+            "cardboard": 4,
+            "deliver": 4,
+            "delivery": 4,
+            "parcel": 4,
+            "driveway": 5,
+            "sidewalk": 5,
+            "pavement": 5,
+            "yard": 5,
+            "fence": 5,
+            "street": 5,
+            "stroller": 6,
+            "cart": 6,
+            "wheelchair": 6,
+            "dark": 7,
+            "black": 7,
+            "cartoon": 8,
+        }
+
+    def _vec(self, text: str) -> list[float]:
+        low = text.lower()
+        v = self._base.copy()
+        # Give distinct phrases small deterministic orthogonal noise so std > 0.
+        h = abs(hash(low))
+        for tok in low.replace(",", " ").split():
+            axis = self._axes.get(tok)
+            if axis is not None:
+                v[axis] += 0.9
+        # Subtle deterministic jitter in unused dims 9..15.
+        v[9 + (h % 7)] += 0.08
+        if "a security camera photo of " in low:
+            v[15] += 0.15
+        v /= float(np.linalg.norm(v))
+        return v.tolist()
+
+    async def embed_text(self, text: str) -> list[float]:
+        return self._vec(text)
+
+    async def embed_texts_batch(self, texts, *, batch_size: int = 128) -> list[list[float]]:
+        self.batch_calls += 1
+        return [self._vec(t) for t in texts]
+
+
+async def test_semantic_index_cache_and_zero_shot_retrieval(tmp_path: Path):
+    # Include enough filler tags so z-score background statistics are well-conditioned.
+    tags = {
+        "truck", "black truck", "red truck", "van", "garbage", "vehicle",
+        "person", "worker", "builder", "hoodie", "black hoodie", "jacket", "black leather jacket",
+        "animal", "dog", "retriever", "bird", "eagle", "falcon", "deer", "raccoon",
+        "package", "box", "cardboard box", "deliver",
+        "pavement", "driveway", "cart", "wheelchair", "cartoon truck",
+        *(f"filler_item_{i}" for i in range(60)),
+    }
+    vocab = RamTagVocabulary(tags=tags)
+    embedder = _SyntheticSemanticEmbedder()
+
+    index = SemanticTagIndex(vocab, embedder, cache_dir=tmp_path)
+    assert await index.prepare() is True
+    assert index.ready is True
+    assert index.cache_hit is False
+    # One call for vocab tags + one call for object prototypes.
+    assert embedder.batch_calls == 2
+
+    # Second instance with the same cache_dir must hit disk cache without re-embedding vocab.
+    embedder2 = _SyntheticSemanticEmbedder()
+    index2 = SemanticTagIndex(vocab, embedder2, cache_dir=tmp_path)
+    assert await index2.prepare() is True
+    assert index2.cache_hit is True
+    assert embedder2.batch_calls == 1  # prototypes only
+
+    # 1. Semantic retrieval finds "eagle"/"falcon"/"bird" for "hawk" and classifies "animal".
+    res_hawk = await index2.analyze_query("hawk")
+    hawk_tags = {t for row in res_hawk.key_tags for t in row["tags"]}
+    assert res_hawk.used_semantic_index is True
+    assert "eagle" in hawk_tags or "falcon" in hawk_tags or "bird" in hawk_tags
+    assert "animal" in res_hawk.object_types
+    assert hawk_tags <= vocab.tags
+
+    # 2. Non-physical media tags ("cartoon truck") are filtered from semantic expansion.
+    res_truck = await index2.analyze_query("garbage truck")
+    truck_tags = {t for row in res_truck.key_tags for t in row["tags"]}
+    assert "cartoon truck" not in truck_tags
+    assert "truck" in truck_tags
+    assert "vehicle" in res_truck.object_types
+    # Without a color in the query, redundant "<color> truck" variants are suppressed when "truck" matched.
+    assert "red truck" not in truck_tags
+    assert "black truck" not in truck_tags
+
+    # 3. With a shade word ("dark hoodie"), "black hoodie" IS preserved semantically!
+    res_hoodie = await index2.analyze_query("dark hoodie")
+    hoodie_tags = {t for row in res_hoodie.key_tags for t in row["tags"]}
+    assert "black hoodie" in hoodie_tags
+    assert "person" in res_hoodie.object_types
+
+    # 4. Multi-chunk query ("plumber walking up driveway") classifies subject "person" despite "driveway".
+    res_plumber = await index2.analyze_query("plumber walking up driveway")
+    assert res_plumber.object_types == ["person"]
+    plumber_tags = {t for row in res_plumber.key_tags for t in row["tags"]}
+    assert "driveway" in plumber_tags
+    assert "worker" in plumber_tags or "builder" in plumber_tags
+
+    # 5. Scene-only / non-target query ("stroller on sidewalk") does NOT force a wrong objectType.
+    res_stroller = await index2.analyze_query("stroller on sidewalk")
+    assert res_stroller.object_types == []
+    stroller_tags = {t for row in res_stroller.key_tags for t in row["tags"]}
+    assert "pavement" in stroller_tags or "driveway" in stroller_tags
+
+    # 6. Carrier-brand-only query intentionally leaves objectTypes empty.
+    res_usps = await index2.analyze_query("USPS")
+    assert res_usps.object_types == []
+
+    # 7. Prompt ensembling produces a unit-normalized vector distinct from raw-only embedding.
+    raw_only = await embedder2.embed_text("dark hoodie")
+    assert pytest.approx(float(np.linalg.norm(res_hoodie.txt_embed)), abs=1e-5) == 1.0
+    assert res_hoodie.txt_embed != raw_only
