@@ -64,6 +64,8 @@ def build_task_queue_info(counts: dict[str, int], *, retroactive_enabled: bool) 
     reports the full budget, so Protect pauses the backfill (10s re-poll) until they drain.
     """
     backlog = int(counts.get("queued", 0)) + int(counts.get("active", 0))
+    enhance = min(backlog, max(0, int(counts.get("enhance", 0))))
+    ram = max(0, backlog - enhance)
     task_num = backlog
     if retroactive_enabled and "retroactiveCapacity" in counts:
         free = max(0, int(counts["retroactiveCapacity"]) - int(counts.get("retroactiveQueued", 0)))
@@ -71,7 +73,8 @@ def build_task_queue_info(counts: dict[str, int], *, retroactive_enabled: bool) 
             free = 0
         task_num = max(backlog, PROTECT_RETRO_BUDGET_PER_PROCESSOR - free)
     out = dict.fromkeys(_QUEUE_FIELDS, 0)
-    out["UI_AUTO_RAM"] = backlog
+    out["UI_AUTO_RAM"] = ram
+    out["UI_AUTO_FACE_ENHANCE"] = enhance
     out["UI_TASK_NUM"] = task_num
     return out
 
@@ -203,7 +206,10 @@ class ControlService:
                 "enabled": self.retroactive_enabled,
                 "version": "v1",
             },
-            "supportFaceEnhancement": {"enabled": False, "version": "v1"},
+            "supportFaceEnhancement": {
+                "enabled": bool(self.config.enhance.enabled),
+                "version": "v1",
+            },
             "supportFaceRecognition": {"enabled": False, "version": "v1"},
             "supportLicensePlateRecognition": {"enabled": False, "version": "v1"},
             "supportTts": {"enabled": False, "version": "v1"},
@@ -623,6 +629,11 @@ class ControlService:
 
         if action == "RequestAI":
             return await self.job_handler({"command": "RequestAI", "payload": body})
+
+        if action == "enhanceImage":
+            if not self.config.enhance.enabled:
+                raise CommandError(95, "Face enhancement is disabled")
+            return await self.job_handler({"command": "enhanceImage", "payload": body})
 
         LOG.info("Unhandled Protect control action=%s (returning code 95)", action)
         raise CommandError(95, f"Unsupported command: {action}")

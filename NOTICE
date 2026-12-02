@@ -30,6 +30,15 @@ Upstream code attribution & third-party model acknowledgments:
   verified by SHA-256. These weights are NOT included in this repository and
   are provided by InsightFace for non-commercial research purposes only;
   users enabling `faces:` are responsible for complying with that license.
+- Optional Face Image Enhancement (`enhance.backend: gfpgan`) uses GFPGAN v1.4
+  (TencentARC/GFPGAN, https://github.com/TencentARC/GFPGAN), licensed under the
+  Apache License, Version 2.0. v1.4 uses the "Clean" StyleGAN2 generator and
+  none of the NVIDIA-licensed CUDA ops listed among GFPGAN's third-party
+  components. The ONNX export is downloaded at runtime from
+  https://huggingface.co/neurobytemind/GFPGANv1.4.onnx (Apache-2.0 model card),
+  pinned to commit e3fd467e3a83420614abb9bf0b1c2c3addd359bc and verified by
+  SHA-256 (cd7311b8d9e13cdb1e208b12363182da58c7bf45e26d1aa67bbeac4751aae92e)
+  before it is loaded. The weights are NOT included in this repository.
 - src/keystone/data/ram_tags.txt lists the 5,375 enabled English tag strings
   recognized by UniFi Protect's Recognize Anything (RAM) tag filter API,
   extracted from UniFi Protect's enabled tag vocabulary (excluding internal

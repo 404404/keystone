@@ -14,7 +14,7 @@ import re
 import ssl
 import tempfile
 import time
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -25,8 +25,9 @@ import aiohttp
 from PIL import Image
 
 from .config import Config
-from .control import DeviceStateStore
+from .control import CommandError, DeviceStateStore
 from .embedder import Embedder
+from .enhancer import FaceEnhancer
 from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
 from .notifier import EventNotifier
 from .ram_tags import RamTagVocabulary
@@ -202,8 +203,11 @@ _PRIORITY_ORDER = {
     "reverify": 1,
     "describeImage": 2,
     "recognizeKeyFrames": 2,
+    "enhanceImage": 2,
     "indexImages": 3,
 }
+ENHANCE_RES_PATH = "/internal/aiprocessors/image/enhanced"
+_ENHANCE_BUDGET_SECONDS = 90.0
 
 
 @dataclass(order=True)
@@ -373,6 +377,7 @@ def _job_camera_event(payload: dict[str, Any]) -> tuple[str, str]:
         or payload.get("eventId")
         or params.get("event")
         or params.get("eventId")
+        or payload.get("smartDetectObject")
         or "?"
     )
     return str(cam), str(evt)
@@ -579,6 +584,7 @@ class WorkerService:
         client_ssl_context: ssl.SSLContext,
         media_fingerprint: str,
         faces: FaceRecognizer | None = None,
+        enhancer: FaceEnhancer | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -589,6 +595,7 @@ class WorkerService:
         self.client_ssl_context = client_ssl_context
         self.media_fingerprint = media_fingerprint
         self.faces = faces
+        self.enhancer = enhancer
 
         # Live jobs (recognizeKeyFrames, describeImage, on_demand, reverify) and retroactive
         # indexImages jobs use separate bounded queues: a retroactive burst can never take a
@@ -619,6 +626,9 @@ class WorkerService:
         self.active = 0
         self.completed = 0
         self.failed = 0
+        self._op_counts: Counter[str] = Counter()  # queued + active jobs per operation
+        self.enhance_completed = 0
+        self.enhance_failed = 0
         self.recent_events: deque[dict[str, Any]] = deque(maxlen=100)
         self._recent_sightings: deque[_RecentSighting] = deque(maxlen=64)
         self._event_identities: OrderedDict[str, list[Identity]] = OrderedDict()
@@ -1023,6 +1033,9 @@ class WorkerService:
             "retroactiveFailed": self.retro_failed,
             "retroactiveImagesIndexed": self.retro_images_indexed,
             "retroactiveImagesSkipped": self.retro_images_skipped,
+            "enhance": self._op_counts.get("enhanceImage", 0),
+            "enhanceCompleted": self.enhance_completed,
+            "enhanceFailed": self.enhance_failed,
         }
 
     async def start(self) -> None:
@@ -1113,6 +1126,8 @@ class WorkerService:
                 admitted_at=now,
                 deadline=now + min(timeout_ms / 1000.0, 120.0),
             )
+        elif cmd == "enhanceImage":
+            job = self._admit_enhance(body, now)
         else:
             raise ValueError(f"Unsupported worker command={cmd!r}")
 
@@ -1121,6 +1136,7 @@ class WorkerService:
             if self._retro_queue.full():
                 raise RuntimeError("Retroactive queue is full")
             self._retro_queue.put_nowait(job)
+            self._op_counts[job.operation] += 1
             LOG.debug(
                 "Admitted indexImages (camera=%s event=%s retro_queue=%d/%d)",
                 cam_id,
@@ -1132,6 +1148,7 @@ class WorkerService:
             if self._queue.full():
                 raise RuntimeError("Worker queue is full")
             self._queue.put_nowait(job)
+            self._op_counts[job.operation] += 1
             LOG.info(
                 "Admitted %s (camera=%s event=%s queue=%d)",
                 job.operation,
@@ -1141,6 +1158,38 @@ class WorkerService:
             )
         self._work_ready.set()
         return {"status": "queued", "operation": job.operation}
+
+    def _admit_enhance(self, body: dict[str, Any], now: float) -> _QueuedJob:
+        """Validate a Protect 7.3.74 ``enhanceImage`` body (face crops only)."""
+        if self.enhancer is None:
+            raise CommandError(95, "Face enhancement is disabled")
+        req_url = str(body.get("reqUrl") or "")
+        query = dict(parse_qsl(urlsplit(req_url).query))
+        kind = str(body.get("type") or query.get("type") or "").strip().lower()
+        if kind != "face":
+            # Protect's /image/enhanced route only stores type === "face"; skip anything else.
+            raise CommandError(22, f"Unsupported enhanceImage type={kind or None!r}")
+        obj_id = str(body.get("smartDetectObject") or query.get("smartDetectObject") or "").strip()
+        if not obj_id:
+            raise CommandError(22, "enhanceImage requires smartDetectObject")
+        if not req_url:
+            raise CommandError(22, "enhanceImage requires reqUrl")
+        camera = str(body.get("camera") or query.get("camera") or "").strip()
+        try:
+            res_url = self._resolve_controller_url(str(body.get("resUrl") or ENHANCE_RES_PATH))
+            self._resolve_controller_url(req_url)
+        except ValueError as exc:
+            raise CommandError(22, str(exc)) from exc
+        payload = {**body, "type": "face", "camera": camera, "smartDetectObject": obj_id}
+        return _QueuedJob(
+            priority=_PRIORITY_ORDER["enhanceImage"],
+            seq=next(self._seq),
+            operation="enhanceImage",
+            payload=payload,
+            res_url=res_url,
+            admitted_at=now,
+            deadline=now + _ENHANCE_BUDGET_SECONDS,
+        )
 
     def _take_job(self) -> tuple[_QueuedJob, bool] | None:
         """Pop the next runnable job: live first; retroactive only when no live job waits."""
@@ -1199,6 +1248,9 @@ class WorkerService:
                 )
             finally:
                 self.active -= 1
+                self._op_counts[job.operation] -= 1
+                if self._op_counts[job.operation] <= 0:
+                    del self._op_counts[job.operation]
                 if is_retro:
                     if ok:
                         self.retro_completed += 1
@@ -1407,8 +1459,77 @@ class WorkerService:
         assert last_err is not None
         raise last_err
 
+    async def _post_enhanced_callback(
+        self, url: str, *, camera: str, obj_id: str, jpeg: bytes
+    ) -> None:
+        """POST multipart {camera, type, smartDetectObject, file} to Protect's enhanced route."""
+        assert self._session is not None
+        retry_delays = (0.0, 1.0, 3.0)
+        last_err: Exception | None = None
+        for attempt, delay in enumerate(retry_delays, start=1):
+            if delay > 0:
+                await asyncio.sleep(delay)
+            form = aiohttp.FormData()
+            form.add_field("camera", camera)
+            form.add_field("type", "face")
+            form.add_field("smartDetectObject", obj_id)
+            form.add_field("file", jpeg, filename="enhanced.jpg", content_type="image/jpeg")
+            try:
+                async with self._session.post(
+                    url, headers=self._controller_headers(), data=form, allow_redirects=False
+                ) as resp:
+                    if 200 <= resp.status < 300:
+                        return
+                    text = (await resp.text())[:200]
+                    err = RuntimeError(f"Enhanced image callback HTTP {resp.status}: {text}")
+                    if resp.status < 500 and resp.status != 429:
+                        raise err
+                    last_err = err
+            except (aiohttp.ClientError, TimeoutError) as exc:
+                last_err = exc
+            if attempt < len(retry_delays):
+                LOG.warning(
+                    "Transient enhanced image callback failure (attempt %d/%d): %s",
+                    attempt,
+                    len(retry_delays),
+                    last_err,
+                )
+        assert last_err is not None
+        raise last_err
+
+    async def _run_enhance_image(self, job: _QueuedJob) -> None:
+        if self.enhancer is None:
+            raise RuntimeError("Face enhancement is disabled")
+        body = job.payload
+        started = time.monotonic()
+        try:
+            src = await self._fetch_bytes(self._resolve_controller_url(str(body["reqUrl"])))
+            jpeg = await self.enhancer.enhance(src)
+            await self._post_enhanced_callback(
+                job.res_url,
+                camera=str(body.get("camera") or ""),
+                obj_id=str(body["smartDetectObject"]),
+                jpeg=jpeg,
+            )
+        except Exception:
+            self.enhance_failed += 1
+            raise
+        self.enhance_completed += 1
+        LOG.info(
+            "Enhanced face (camera=%s object=%s image=%s backend=%s %d->%d bytes) in %.2fs",
+            body.get("camera") or "?",
+            body["smartDetectObject"],
+            body.get("imageId") or "?",
+            self.enhancer.last_backend,
+            len(src),
+            len(jpeg),
+            time.monotonic() - started,
+        )
+
     async def _execute(self, job: _QueuedJob) -> None:
-        if job.operation == "recognizeKeyFrames":
+        if job.operation == "enhanceImage":
+            await self._run_enhance_image(job)
+        elif job.operation == "recognizeKeyFrames":
             await self._run_recognize_keyframes(job)
         elif job.operation == "describeImage":
             await self._run_describe_image(job)
