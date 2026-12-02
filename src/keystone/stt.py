@@ -7,6 +7,7 @@ Two backends, selected by ``stt.backend``:
   ``onnx-community/whisper-*`` Hugging Face repos, pinned to an immutable commit and verified by
   SHA-256 on download. Log-mel features, timestamp-constrained greedy decoding, language
   detection, and no-speech gating are implemented here in numpy (no torch / transformers).
+  Prefer fp16 or fp32 encoder graphs for OpenVINO GPU. The merged decoder runs on CPU.
 * ``openai``: any OpenAI-compatible ``POST /v1/audio/transcriptions`` server (OpenAI,
   speaches / faster-whisper-server, whisper.cpp server, LocalAI, ...) for users with a GPU box.
 
@@ -28,6 +29,7 @@ import io
 import json
 import logging
 import math
+import re
 import threading
 import time
 import wave
@@ -40,7 +42,7 @@ import aiohttp
 import numpy as np
 
 from .config import AccelerationConfig, SttConfig
-from .ort_runtime import create_onnx_session
+from .ort_runtime import CPU_EP, OPENVINO_EP, create_onnx_session
 
 LOG = logging.getLogger(__name__)
 
@@ -55,7 +57,7 @@ MAX_TOKENS_PER_WINDOW = 224
 NO_SPEECH_THRESHOLD = 0.6
 LOGPROB_THRESHOLD = -1.0
 COMPRESSION_RATIO_THRESHOLD = 2.4
-SILENCE_RMS = 1e-3  # ~-60 dBFS: windows quieter than this are skipped without decoding
+SILENCE_RMS = 1e-3  # ~-60 dBFS activity floor, measured before gain
 
 # --------------------------------------------------------------------------------------------
 # Pinned Whisper ONNX exports. Every file is fetched from an immutable commit and SHA-256
@@ -79,8 +81,12 @@ WHISPER_MODELS: dict[str, WhisperModelSpec] = {
             "generation_config.json": "f5c67e5a4f7102f8cb4d058bc95da276bbc19eeec997267c3bb0f25ef68facd1",
             "onnx/encoder_model.onnx": "6642befb640f950d4a8cbbd17834d59e7e75f575b81ccf213e06b050623ab1dd",
             "onnx/decoder_model_merged.onnx": "8d20f4157407006e871d63ca0a3c54dddd7db33dfc4ee076960f1f8b2763ce3e",
+            "onnx/encoder_model_fp16.onnx": "fc4bf9f3fadc450b128c3ef0711a4e61a55797447b6a700abe7fb97d9f549518",
+            "onnx/decoder_model_merged_fp16.onnx": "a1aac8aa5f4e9e835e343025edf5e4d1644ab6f629c0f8c21e121868e60b3f6c",
             "onnx/encoder_model_int8.onnx": "03ff3c99ce804f79a42afd6212c9492eb75e55625926de66f8fc192e9567d336",
             "onnx/decoder_model_merged_int8.onnx": "25e807a962b6349356d0ea5d0dfe530b7e5bf0e2a484aeca0359d03143faddd3",
+            "onnx/encoder_model_q4.onnx": "45a55cedf1ff46606520f5938ed40c94bd4f6b38beb2a646eed8636225342488",
+            "onnx/decoder_model_merged_q4.onnx": "a7573efde84f7d018d59e50e7f860c03e26623d68e23eb6037b76135367e72eb",
         },
     ),
     "whisper-base": WhisperModelSpec(
@@ -91,8 +97,12 @@ WHISPER_MODELS: dict[str, WhisperModelSpec] = {
             "generation_config.json": "61070cf8de25b1e9256e8e102ded49d8d24a8369ed36ef84fdf21549e68125a0",
             "onnx/encoder_model.onnx": "a9f3b752833b49e880dec91ee5b6d936112be7c3ea07c221024ba493439f46fe",
             "onnx/decoder_model_merged.onnx": "514903744bb1b45803ec571af99b31110491c6f77b0a154825866995fb124b73",
+            "onnx/encoder_model_fp16.onnx": "ffba51b20185377c1b89362b1128148d0132de936a32b200af973da2a11a5369",
+            "onnx/decoder_model_merged_fp16.onnx": "2078fb08b753e3a74120e6a52446eef1b98f6152d1da43658731367a93fd71a4",
             "onnx/encoder_model_int8.onnx": "ca6177401f86a2c6b4dc5f7fc02fbca680678906bd0c22f6d89f0b80f124253f",
             "onnx/decoder_model_merged_int8.onnx": "fa3ef9902734ce5ae6f9ef2bdb2ba9a6c4b5785b09f4f420ce036573dc9d090b",
+            "onnx/encoder_model_q4.onnx": "9d4e9c31e8559e71de3e0e49d60b830951484699ef53747a4a06261bbbc8cb88",
+            "onnx/decoder_model_merged_q4.onnx": "09f83b71ceedc97dab1d90b914715dc532a646a147abda11d83c64867b7c319c",
         },
     ),
     "whisper-small": WhisperModelSpec(
@@ -103,13 +113,65 @@ WHISPER_MODELS: dict[str, WhisperModelSpec] = {
             "generation_config.json": "f538b28220c6a6d6f1af1458d4141cacb4ef4963df3de98a19490440c412ddf0",
             "onnx/encoder_model.onnx": "b37cd6625dc36f9178ec7539a1876b9680ea26a910097e092be39dc766320c7b",
             "onnx/decoder_model_merged.onnx": "6ed5e35feaba79ad2e89b368ddc7b4ddaa3c00b4c37a664375d3428a76fecc6a",
+            "onnx/encoder_model_fp16.onnx": "5549cd8666ff4b694ceb128bfa48b95bdcceec29075cf2c2212f90002cc058de",
+            "onnx/decoder_model_merged_fp16.onnx": "22aba6c7f5193701cbe1519051b6ef097eb530ad6887b7093065ec59b830f61d",
             "onnx/encoder_model_int8.onnx": "2601c9eb2d345c5916d4576d36f663a7c96589740fb2273828c48c3fc2c7db75",
             "onnx/decoder_model_merged_int8.onnx": "ec07c3cbb64172c39791e26ee870a65ac22b458c36722bfe2776b3dbf741e0c9",
+            "onnx/encoder_model_q4.onnx": "9f088ad0fe15ba2cf094c9fb22ac7fe1111fc9ef317c1e4d1f6a3bca38a931ba",
+            "onnx/decoder_model_merged_q4.onnx": "795c61b344576719c2b249cc9911c78b4cc552c8c6a5407be21a3380a0791b13",
+        },
+    ),
+    "whisper-base.en": WhisperModelSpec(
+        repo="onnx-community/whisper-base.en",
+        revision="51eefc0af78b103839eda9e7e4f4186acc6517fe",
+        sha256={
+            "tokenizer.json": "5eb60cec1e77aeeb6869a2bb5a8e01a84c3fe5d072d75369343021fe6f5310d0",
+            "generation_config.json": "3479b1f44a07e41db799e22599222fee5816738036def94a39841cb9cdbb4120",
+            "onnx/encoder_model.onnx": "1cc86302d480b061452d348638064383ab41b6f3333ddd0e423532d14edaf535",
+            "onnx/decoder_model_merged.onnx": "e98d168e2d82e7fb4fabcceabc4ec8ef986c864ddd5fc66ff3ef1410cd2c5cff",
+            "onnx/encoder_model_fp16.onnx": "572e94410d027b338fe74b73cccb335cc4f649485ae0b8e36663971f8bdfec7d",
+            "onnx/decoder_model_merged_fp16.onnx": "4a8583383487d28da3318109cc18897ab779ee68d304edefb92dcef784263073",
+            "onnx/encoder_model_int8.onnx": "3d4c91680a8050bc13b8fd0f9acc9deb19f6e535c83bbf58f13b2c7bbcdf8e8d",
+            "onnx/decoder_model_merged_int8.onnx": "dd4761a3f7add26afda3512abff4706920404c2517e85a9f2ff090b0c0987909",
+            "onnx/encoder_model_q4.onnx": "e7e6d1103e14c9c0beb838eaa011f8bcdbfb3abc7f15a87edae1373ff5a6d678",
+            "onnx/decoder_model_merged_q4.onnx": "7770ac574b71a704191ec52becac42b4a4126af26f54ed653f31c8f16af31f99",
+        },
+    ),
+    "whisper-small.en": WhisperModelSpec(
+        repo="onnx-community/whisper-small.en",
+        revision="482fb8ba081b6e906f92efe103622316b2a0cc69",
+        sha256={
+            "tokenizer.json": "5eb60cec1e77aeeb6869a2bb5a8e01a84c3fe5d072d75369343021fe6f5310d0",
+            "generation_config.json": "5490747ca976d6b3765280a0697d66489020c2afa6e754244d9cd093e1639331",
+            "onnx/encoder_model.onnx": "695836adae236d456605813b548bdab33df8924587e2252d7eba01cdfeb015b3",
+            "onnx/decoder_model_merged.onnx": "12ac13a2dc4bd3ed56012bc63caa1cee67ca71d6a608d1a436fb5f4b5df1460e",
+            "onnx/encoder_model_fp16.onnx": "719a2f2d4450fef5bba1cf9df585336ddd1fddcf2ed0011a274d89609b25ccd2",
+            "onnx/decoder_model_merged_fp16.onnx": "f4b26aff43daef317ab0ceb856c8c0598cd68e8e8f8292cc02319d641aa4b966",
+            "onnx/encoder_model_int8.onnx": "0a143c26b5aa5f549bef89a9363a56a5610a00985afe1e56443a71852bd642d4",
+            "onnx/decoder_model_merged_int8.onnx": "29132c41903c252d0f2b9e59ee1e7d75f7d0b64d37f3e36d1ecc4a1a1af62953",
+            "onnx/encoder_model_q4.onnx": "937cd280efefc108f405908a03bf126e5a507a2676e358038be36e777e220ad3",
+            "onnx/decoder_model_merged_q4.onnx": "86a8c61d69876771dda2717b6f7037deb4f55dbc54fac9d6c13520036e4ba88f",
+        },
+    ),
+    "distil-whisper-small.en": WhisperModelSpec(
+        repo="onnx-community/distil-small.en",
+        revision="69be759f982d1d4c5b8a987d4140752742619bd0",
+        sha256={
+            "tokenizer.json": "c9c77688528c0509abbd41873edab16384b8f041531b1d3092ab4d1d83a02a50",
+            "generation_config.json": "ef5b12f82dfc48930897d96c7ab7cbc86e521078015e27052badc281bca52d63",
+            "onnx/encoder_model.onnx": "695836adae236d456605813b548bdab33df8924587e2252d7eba01cdfeb015b3",
+            "onnx/decoder_model_merged.onnx": "5f09205122ad04ae860f365ea361dd2af72c63599cbb0061d9ffd0dd17bca03b",
+            "onnx/encoder_model_fp16.onnx": "719a2f2d4450fef5bba1cf9df585336ddd1fddcf2ed0011a274d89609b25ccd2",
+            "onnx/decoder_model_merged_fp16.onnx": "04fef292d4654620788ee335d98e201d8160247c0ae376b319040d2a73da4e84",
+            "onnx/encoder_model_int8.onnx": "0a143c26b5aa5f549bef89a9363a56a5610a00985afe1e56443a71852bd642d4",
+            "onnx/decoder_model_merged_int8.onnx": "fdeac2c9dd3a468c5f3eb875b21f90f4a291e94599f7db66ceba573bfaf0ec20",
+            "onnx/encoder_model_q4.onnx": "937cd280efefc108f405908a03bf126e5a507a2676e358038be36e777e220ad3",
+            "onnx/decoder_model_merged_q4.onnx": "fd4974f6f7037ea27c6c5c6cb77615b2c7b4e21bd65832696e32f392a47f9433",
         },
     ),
 }
 DEFAULT_WHISPER_MODEL = "whisper-base"
-WHISPER_QUANTIZATIONS = {"int8": "_int8", "fp32": ""}
+WHISPER_QUANTIZATIONS = {"int8": "_int8", "fp32": "", "fp16": "_fp16", "q4": "_q4"}
 STT_BACKENDS = ("onnx", "openai")
 
 
@@ -117,7 +179,7 @@ def normalize_stt_model(value: str) -> str:
     key = (value or "").strip().lower().removeprefix("openai/")
     if not key:
         return DEFAULT_WHISPER_MODEL
-    if not key.startswith("whisper-"):
+    if key not in WHISPER_MODELS and not key.startswith("whisper-"):
         key = f"whisper-{key}"
     if key not in WHISPER_MODELS:
         raise ValueError(f"stt.model must be one of {sorted(WHISPER_MODELS)} (got {value!r})")
@@ -126,7 +188,7 @@ def normalize_stt_model(value: str) -> str:
 
 def normalize_stt_quantization(value: str) -> str:
     key = (value or "int8").strip().lower()
-    key = {"float32": "fp32", "q8": "int8", "quantized": "int8"}.get(key, key)
+    key = {"float16": "fp16", "float32": "fp32", "q8": "int8", "quantized": "int8"}.get(key, key)
     if key not in WHISPER_QUANTIZATIONS:
         raise ValueError(f"stt.quantization must be one of {sorted(WHISPER_QUANTIZATIONS)} (got {value!r})")
     return key
@@ -363,17 +425,64 @@ def log_mel_spectrogram(audio: np.ndarray, n_mels: int = 80) -> np.ndarray:
 
 
 _RMS_FRAME = SAMPLE_RATE // 50  # 20 ms
+_TRIM_PAD = SAMPLE_RATE // 4
+# Impulse response for the one-pole 90 Hz high-pass y[n] = a*(y[n-1] + x[n] - x[n-1]).
+# Convolve the differences in NumPy, truncating the exponential tail below -100 dB.
+_HP_POLE = math.exp(-2 * math.pi * 90 / SAMPLE_RATE)
+_HP_LENGTH = math.ceil(math.log(1e-5) / math.log(_HP_POLE))
+_HP_DECAY = (_HP_POLE ** np.arange(1, _HP_LENGTH + 1)).astype(np.float32)
+
+
+def _frame_rms(audio: np.ndarray) -> np.ndarray:
+    if not audio.size:
+        return np.empty(0, dtype=np.float32)
+    squares = np.square(audio, dtype=np.float32)
+    starts = np.arange(0, audio.size, _RMS_FRAME)
+    return np.sqrt(np.add.reduceat(squares, starts) / np.minimum(_RMS_FRAME, audio.size - starts))
 
 
 def first_voiced_sample(audio: np.ndarray, start: int = 0, threshold: float = SILENCE_RMS) -> int | None:
     """Index of the first 20 ms frame at/after ``start`` whose RMS reaches ``threshold``."""
-    tail = np.asarray(audio[start:], dtype=np.float64)
-    n = tail.shape[0] // _RMS_FRAME
-    if n == 0:
-        return None
-    rms = np.sqrt(np.mean(tail[: n * _RMS_FRAME].reshape(n, _RMS_FRAME) ** 2, axis=1))
-    hits = np.flatnonzero(rms >= threshold)
-    return None if hits.size == 0 else start + int(hits[0]) * _RMS_FRAME
+    hits = np.flatnonzero(_frame_rms(audio[start:]) >= threshold)
+    return None if not hits.size else start + int(hits[0]) * _RMS_FRAME
+
+
+def _prepare_audio(audio: np.ndarray) -> tuple[np.ndarray, int]:
+    """Remove DC and rumble, trim quiet ends, and return the original clip offset in samples."""
+    if not audio.size:
+        return audio, 0
+    centered = audio - np.float32(audio.mean(dtype=np.float64))
+    delta = np.diff(centered, prepend=centered[:1])
+    filtered = np.convolve(delta, _HP_DECAY, mode="full")[:audio.size]
+    active = np.flatnonzero(_frame_rms(filtered) >= SILENCE_RMS)
+    if not active.size:
+        return filtered[:0], 0
+    start = max(0, int(active[0]) * _RMS_FRAME - _TRIM_PAD)
+    end = (int(active[-1]) + 1) * _RMS_FRAME + _TRIM_PAD
+    return filtered[start:end], start
+
+
+def _normalize_window(window: np.ndarray) -> np.ndarray:
+    # Limit gain on quiet camera noise and keep isolated transients below full scale.
+    rms = max(SILENCE_RMS, float(np.sqrt(np.mean(window ** 2))))
+    peak = max(SILENCE_RMS, float(np.max(np.abs(window))))
+    gain = min(4.0, 0.08 / rms, 1.0 / peak)
+    return 0.95 * np.tanh(window * (gain / 0.95))
+
+
+def _hallucinated_text(text: str, uncertain: bool) -> bool:
+    words = re.findall(r"\w+", text.casefold())
+    phrase = " ".join(words)
+    if not words or phrase in {"thanks for watching", "thank you for watching"}:
+        return True
+    # Both are common at doors too. Keep confident, standalone thanks and farewells.
+    if uncertain and phrase in {"thank you", "bye"}:
+        return True
+    # A whole segment stuck repeating the same word or short phrase.
+    return any(
+        len(words) % size == 0 and words == words[:size] * (len(words) // size)
+        for size in range(1, min(8, len(words) // 4) + 1)
+    )
 
 
 def _compression_ratio(text: str) -> float:
@@ -432,6 +541,7 @@ class WhisperOnnxTranscriber:
         self._run_lock = threading.Lock()
         self.encoder_provider: str = "unloaded"
         self.decoder_provider: str = "unloaded"
+        self.decoder_quantization: str | None = None
         self.last_error: str | None = None
         self.transcriptions = 0
         self.last_elapsed_ms = 0
@@ -443,15 +553,27 @@ class WhisperOnnxTranscriber:
         enc, dec = whisper_model_files(self.quantization)
         return ("tokenizer.json", "generation_config.json", enc, dec)
 
-    def _ensure_files_sync(self) -> None:
-        for rel in self.files:
-            target = self.model_dir / rel
-            if target.is_file():
-                continue
+    def _ensure_file(self, rel: str) -> Path:
+        target = self.model_dir / rel
+        if not target.is_file():
             if not self.config.auto_download:
                 raise FileNotFoundError(f"Missing Whisper model file: {target}")
             url = f"https://huggingface.co/{self.spec.repo}/resolve/{self.spec.revision}/{rel}"
             _download_pinned(url, target, self.spec.sha256[rel])
+        return target
+
+    def _ensure_files_sync(self) -> None:
+        for rel in self.files:
+            self._ensure_file(rel)
+
+    def _load_cpu_decoder(self, path: Path, threads: int) -> tuple[Any, str]:
+        return create_onnx_session(
+            path,
+            threads=threads,
+            acceleration=self.acceleration,
+            allow_openvino=False,
+            label=f"stt:{self.model}:decoder",
+        )
 
     def _load_sync(self) -> None:
         self._ensure_files_sync()
@@ -468,13 +590,32 @@ class WhisperOnnxTranscriber:
             allow_openvino=True,
             label=f"stt:{self.model}:encoder",
         )
-        self._decoder, self.decoder_provider = create_onnx_session(
-            dec_path,
-            threads=threads,
-            acceleration=self.acceleration,
-            allow_openvino=False,
-            label=f"stt:{self.model}:decoder",
-        )
+        if self.quantization == "int8" and self.encoder_provider == CPU_EP:
+            import onnxruntime as ort
+
+            mode = self.acceleration.provider if self.acceleration else "auto"
+            if mode != "cpu" and OPENVINO_EP in ort.get_available_providers():
+                LOG.warning(
+                    "Whisper %s int8 encoder is running on CPU. OpenVINO GPU can reject "
+                    "dynamic integer graphs during session initialization. For GPU inference "
+                    "set stt.quantization to fp16 or fp32.",
+                    self.model,
+                )
+        try:
+            self._decoder, self.decoder_provider = self._load_cpu_decoder(dec_path, threads)
+            self.decoder_quantization = self.quantization
+        except Exception as exc:
+            # Some fp16 exports return an outer-scope value directly from an If branch.
+            # Recent ORT rejects those graphs before inference, even on CPU.
+            if self.quantization != "fp16" or "outer scope value being returned directly" not in str(exc):
+                raise
+            LOG.warning(
+                "Whisper %s fp16 merged decoder rejected (%s). Trying pinned int8 CPU decoder.",
+                self.model, exc,
+            )
+            _, rel = whisper_model_files("int8")
+            self._decoder, self.decoder_provider = self._load_cpu_decoder(self._ensure_file(rel), threads)
+            self.decoder_quantization = "int8"
         self._tokenizer = Tokenizer.from_file(str(self.model_dir / "tokenizer.json"))
         gen = json.loads((self.model_dir / "generation_config.json").read_text(encoding="utf-8"))
         self._init_vocab(gen)
@@ -491,23 +632,23 @@ class WhisperOnnxTranscriber:
 
         self.eot = tid("<|endoftext|>")
         self.sot = tid("<|startoftranscript|>")
-        self.transcribe_id = tid("<|transcribe|>")
-        self.translate_id = tid("<|translate|>")
         self.no_timestamps = tid("<|notimestamps|>")
         self.timestamp_begin = tid("<|0.00|>")
         self.no_speech = tok.token_to_id("<|nospeech|>") or tok.token_to_id("<|nocaptions|>")
         self.lang_to_id: dict[str, int] = {
             k.strip("<|>"): int(v) for k, v in (gen.get("lang_to_id") or {}).items()
         }
+        # Multilingual exports force language (None = detect/select) then transcribe.
+        # English-only exports force just <|notimestamps|>, or nothing for Distil.
+        # Protect needs timestamps, so omit that token from the decoder prefix.
+        self._forced_prefix = [
+            token for _, token in sorted(gen.get("forced_decoder_ids") or [])
+            if token != self.no_timestamps
+        ]
         self.vocab_size = int(self._decoder.get_outputs()[0].shape[-1])
         suppress = {int(t) for t in gen.get("suppress_tokens") or []}
-        suppress.update(
-            {self.sot, self.transcribe_id, self.translate_id, self.no_timestamps, tid("<|startofprev|>")}
-        )
-        if self.no_speech is not None:
-            suppress.add(int(self.no_speech))
-        suppress.update(self.lang_to_id.values())
-        suppress.add(tid("<|startoflm|>"))
+        # All control tokens, including language tokens in the .en tokenizer.
+        suppress.update(range(self.eot + 1, self.timestamp_begin))
         self.suppress_ids = np.array(sorted(t for t in suppress if t < self.vocab_size), dtype=np.int64)
         self.begin_suppress_ids = np.array(
             [int(t) for t in (gen.get("begin_suppress_tokens") or [220, self.eot])], dtype=np.int64
@@ -551,6 +692,7 @@ class WhisperOnnxTranscriber:
             "ready": self._ready,
             "encoderProvider": self.encoder_provider,
             "decoderProvider": self.decoder_provider,
+            "decoderQuantization": self.decoder_quantization,
             "lastError": self.last_error,
             "transcriptions": self.transcriptions,
             "lastElapsedMs": self.last_elapsed_ms,
@@ -565,6 +707,7 @@ class WhisperOnnxTranscriber:
         self._ready = False
         self.encoder_provider = "unloaded"
         self.decoder_provider = "unloaded"
+        self.decoder_quantization = None
 
     # ---- inference -----------------------------------------------------------------------
     async def transcribe(self, audio: np.ndarray) -> list[SttSegment]:
@@ -580,7 +723,7 @@ class WhisperOnnxTranscriber:
     def _transcribe_sync(self, audio: np.ndarray) -> list[SttSegment]:
         with self._run_lock:
             max_samples = int(max(1.0, float(self.config.max_audio_seconds)) * SAMPLE_RATE)
-            audio = audio[:max_samples]
+            audio, clip_offset = _prepare_audio(audio[:max_samples])
             total = audio.shape[0]
             segments: list[SttSegment] = []
             seek = 0
@@ -591,25 +734,27 @@ class WhisperOnnxTranscriber:
                     break
                 # Start windows just before the first audible sound: Whisper otherwise anchors
                 # speech that follows long silence at <|0.00|> and is prone to hallucinate.
-                seek = max(seek, voiced - SAMPLE_RATE // 5)
+                seek = max(seek, voiced - _TRIM_PAD)
                 window = audio[seek : seek + N_SAMPLES]
                 window_samples = window.shape[0]
                 if window_samples < SAMPLE_RATE // 10:  # < 100 ms tail
                     break
-                if float(np.sqrt(np.mean(window.astype(np.float64) ** 2))) < SILENCE_RMS:
-                    seek += N_SAMPLES
-                    continue
-                mel = log_mel_spectrogram(window, self._n_mels)[None]
+                mel = log_mel_spectrogram(_normalize_window(window), self._n_mels)[None]
                 (hidden,) = self._encoder.run(["last_hidden_state"], {"input_features": mel})
                 lang = language if language and language != "auto" else self._detect_language(hidden)
                 tokens, avg_logprob, no_speech_prob = self._decode_window(hidden, lang, window_samples)
-                offset_s = seek / SAMPLE_RATE
+                offset_s = (clip_offset + seek) / SAMPLE_RATE
                 window_segments, consumed, single_end = self._split_segments(
                     tokens, offset_s, window_samples
                 )
+                uncertain = no_speech_prob > NO_SPEECH_THRESHOLD or avg_logprob < LOGPROB_THRESHOLD
+                window_segments = [s for s in window_segments if not _hallucinated_text(s.text, uncertain)]
                 text_all = " ".join(s.text for s in window_segments)
                 skip = no_speech_prob > NO_SPEECH_THRESHOLD and avg_logprob < LOGPROB_THRESHOLD
-                if text_all and _compression_ratio(text_all) > COMPRESSION_RATIO_THRESHOLD:
+                if text_all and (
+                    _compression_ratio(text_all) > COMPRESSION_RATIO_THRESHOLD
+                    or (len(window_segments) > 1 and _hallucinated_text(text_all, uncertain))
+                ):
                     skip = True  # repetition loop / hallucination
                 if not skip:
                     segments.extend(window_segments)
@@ -700,9 +845,10 @@ class WhisperOnnxTranscriber:
         self, hidden: np.ndarray, language: str, window_samples: int
     ) -> tuple[list[int], float, float]:
         prompt = [self.sot]
-        if self.lang_to_id:
-            prompt.append(self.lang_to_id.get(language, self.lang_to_id.get("en", self.sot + 1)))
-            prompt.append(self.transcribe_id)
+        for token in self._forced_prefix:
+            if token is None:
+                token = self.lang_to_id.get(language, self.lang_to_id["en"])
+            prompt.append(token)
         logits, past = self._run_decoder(prompt, hidden, None)
         no_speech_prob = 0.0
         if self.no_speech is not None:
