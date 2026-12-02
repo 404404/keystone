@@ -81,7 +81,7 @@ class EventNotifier:
         try:
             import aiomqtt  # type: ignore[import-not-found]
         except ImportError:
-            LOG.warning("MQTT configured but aiomqtt is not installed (`pip install keystone[mqtt]`)")
+            LOG.warning("MQTT configured but aiomqtt is not installed (`pip install -e \".[mqtt]\"`)")
             return
         topic = f"{self.config.mqtt_topic_prefix.rstrip('/')}/events/{camera_id}"
         try:

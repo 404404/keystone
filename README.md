@@ -39,13 +39,21 @@ The included [docker-compose.yml](docker-compose.yml) sets up both Keystone and 
 ```bash
 cp config.example.yaml config.yaml
 # Edit controller.host and vision.base_url / vision.model
-# Optional: set KEYSTONE_PG_ADMIN_PASSWORD in .env
+
+# Required: set a local Postgres admin password and your Protect controller IP
+cat > .env <<'EOF'
+KEYSTONE_PG_ADMIN_PASSWORD=replace-with-a-random-password
+KEYSTONE_CONTROLLER_IP=192.168.1.1
+EOF
+
+# Keystone runs as non-root UID 10001 inside Docker
+mkdir -p state && chown 10001:10001 state
 docker compose up -d --build
 ```
 
-Then open **UniFi Protect → UniFi Devices** and adopt the discovered **AI Key**. Initial credentials default to `ubnt` / `ubnt` and are rotated automatically by Protect on adoption.
+Then open **UniFi Protect → UniFi Devices** and adopt the discovered **AI Key**. Initial credentials default to `ubnt` / `ubnt` and are rotated automatically by Protect on adoption (factory credentials are rejected once adopted).
 
-> **Why host networking?** Both containers use `network_mode: host` so Protect can discover Keystone on your LAN and connect directly on the ports it expects, while PostgreSQL restricts its admin account to `127.0.0.1` only.
+> **Why host networking?** Both containers use `network_mode: host` so Protect can discover Keystone on your LAN and connect directly on the ports it expects. PostgreSQL restricts `postgres` to `127.0.0.1` and `unifi-protect` (non-superuser, no password until first adoption sync) strictly to `KEYSTONE_CONTROLLER_IP` over TLS; the Keystone container runs as a non-root user with only `NET_BIND_SERVICE` granted to `python3` (so `ffmpeg` runs unprivileged with zero capabilities).
 
 ## Quick start (Python 3.12+ / LXC / systemd)
 
@@ -113,6 +121,8 @@ How it works:
 
 Model weights are fetched at runtime from the official InsightFace v0.7 release and verified by SHA-256. **InsightFace publishes these pretrained weights for non-commercial research use only** — review their license before enabling this feature for anything other than personal use. Keystone does not bundle or redistribute them.
 
+> **Biometric & privacy notice:** When `faces.enabled: true`, Keystone computes a temporary face embedding for every quality face detected in person events (not only people in your gallery) in order to compare against the gallery. You are responsible for complying with applicable local biometric and privacy laws — such as the Illinois Biometric Information Privacy Act (BIPA) or GDPR — especially where cameras cover public or shared spaces.
+
 ## Hardware & sizing
 
 - **Keystone host (CPU-only)**: ~3.5–4.5 GiB RAM for CLIP ViT-L/14 + `yolox_m` across 7x 1080p ONVIF cameras (~6% steady-state CPU on an Intel Core Ultra 5 with motion gating at `1.0 fps`, `detector_threads: 2`).
@@ -151,7 +161,7 @@ What each toggle does:
 
 - **Dashboard**: Binds to `127.0.0.1:8088` by default so captions and metadata are not exposed unauthenticated on the LAN. Set `web.bind_host: 0.0.0.0` (or `KEYSTONE_WEB_BIND_HOST`) only on a trusted management network or behind an authenticating reverse proxy.
 - **TLS pinning**: Controller control/media (`:7442`/`:7444`), search (`:7443`), and encrypted FLV relays enforce exact leaf SHA-256 pins (TOFU by default, or pre-verified via `keystone trust --pin --control-fingerprint ...`).
-- **Enrollment credentials**: Setting a custom `device.password` or `aiport.password` disables factory `ubnt`/`ui` fallbacks. Once adopted, Protect rotates credentials automatically.
+- **Enrollment credentials**: Setting a custom `device.password` or `aiport.password` disables factory `ubnt`/`ui` fallbacks. Once adopted, Protect rotates credentials automatically, factory credentials are rejected permanently, adoption/management endpoints accept requests only from `controller.host`, and password verification runs off the event loop with per-IP backoff.
 
 ### Required network ports (for segmented VLANs)
 
@@ -177,10 +187,10 @@ pytest -v
 
 Licensed under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 
-- Interoperability observations for Protect's UCP4 AI Key wire protocol reference public Apache-2.0 documentation from [Olli0103/unifi-protect-local-ai](https://github.com/Olli0103/unifi-protect-local-ai).
-- Find Anything embeddings use MIT-licensed OpenAI CLIP ViT-L/14 ONNX weights via [Xenova/clip-vit-large-patch14](https://huggingface.co/Xenova/clip-vit-large-patch14) (downloaded at runtime).
+- Portions of Keystone's Protect UCP4 AI Key control, adoption/management, TLS pinning, worker/CLIP reverification, and AI Port adoption code are adapted from [Olli0103/unifi-protect-local-ai](https://github.com/Olli0103/unifi-protect-local-ai) (Apache-2.0) and modified for Keystone; see [NOTICE](NOTICE).
+- Find Anything embeddings use MIT-licensed OpenAI CLIP ViT-L/14 ONNX weights via [Xenova/clip-vit-large-patch14](https://huggingface.co/Xenova/clip-vit-large-patch14) (pinned to an immutable commit and SHA-256 verified on download).
 - Optional face recognition uses [InsightFace](https://github.com/deepinsight/insightface) SCRFD and ArcFace (WebFace600K) ONNX weights, downloaded at runtime and SHA-256 verified; the weights are licensed by InsightFace for non-commercial research purposes only.
-- Optional ONVIF object detection uses Apache-2.0 [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) ONNX weights (downloaded at runtime).
+- Optional ONVIF object detection uses Apache-2.0 [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) ONNX weights (SHA-256 verified on download).
 
 ---
 

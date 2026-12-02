@@ -1,25 +1,32 @@
-"""AI Key device state, HTTPS management server, and outbound UCP4 control WebSocket."""
+"""AI Key device state, HTTPS management server, and outbound UCP4 control WebSocket.
+
+Portions adapted from Olli0103/unifi-protect-local-ai (Apache-2.0); modified for Keystone.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
-import hmac
 import json
 import logging
+import math
 import os
-import secrets
 import ssl
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import aiohttp
 from aiohttp import web
 
+from .auth import (
+    AuthRateLimiter,
+    hash_password_sync,
+    is_controller_peer,
+    verify_credential_sync,
+)
 from .config import Config, generate_unicast_mac, normalize_mac
 from .tls import PinnedTCPConnector
 from .ucp4 import (
@@ -113,6 +120,9 @@ class ControlService:
         self._lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._pg_sync_task: asyncio.Task[None] | None = None
+        self._pending_pg_password: str | None = None
+        self._auth_limiter = AuthRateLimiter()
         self._session: aiohttp.ClientSession | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._time_sync_id: str | None = None
@@ -131,42 +141,23 @@ class ControlService:
             host = f"[{host}]"
         return f"wss://{host}:{self.config.controller.control_port}/"
 
-    def _password_matches(self, username: str | None, password: str | None) -> bool:
-        if not isinstance(username, str) or not isinstance(password, str):
-            return False
+    def _credential_snapshot(self) -> tuple[dict[str, Any] | None, bool]:
         cred = self.store.state.get("credential")
-        if isinstance(cred, dict) and cred.get("salt") and cred.get("hash"):
-            if not hmac.compare_digest(username, str(cred.get("username", ""))):
-                return False
-            derived = hashlib.pbkdf2_hmac(
-                "sha256",
-                password.encode("utf-8"),
-                bytes.fromhex(cred["salt"]),
-                200_000,
-            )
-            return hmac.compare_digest(derived.hex(), str(cred["hash"]))
-        # Initial pre-rotation / factory credentials (no rotated credential persisted yet)
-        if hmac.compare_digest(username, self.config.device.username) and hmac.compare_digest(
-            password, self.config.device.password
-        ):
-            return True
-        if (
-            self.config.device.username in {"ui", "ubnt"}
-            and self.config.device.password in {"ui", "ubnt"}
-            and username in {"ui", "ubnt"}
-            and password in {"ui", "ubnt"}
-        ):
-            return True
-        return False
+        return (dict(cred) if isinstance(cred, dict) else None), self.store.adopted
+
+    def _password_matches(self, username: str | None, password: str | None) -> bool:
+        stored_cred, adopted = self._credential_snapshot()
+        return verify_credential_sync(
+            username,
+            password,
+            stored_cred=stored_cred,
+            adopted=adopted,
+            config_username=self.config.device.username,
+            config_password=self.config.device.password,
+        )
 
     def _set_password(self, username: str, new_password: str) -> None:
-        salt = secrets.token_bytes(16)
-        digest = hashlib.pbkdf2_hmac("sha256", new_password.encode("utf-8"), salt, 200_000)
-        self.store.state["credential"] = {
-            "username": username,
-            "salt": salt.hex(),
-            "hash": digest.hex(),
-        }
+        self.store.state["credential"] = hash_password_sync(username, new_password)
         self.store.save()
 
     def get_info(self) -> dict[str, Any]:
@@ -219,11 +210,36 @@ class ControlService:
             if not isinstance(body, dict):
                 return web.json_response({"error": "JSON object required"}, status=422)
             async with self._lock:
-                if not self._password_matches(body.get("username"), body.get("password")):
-                    return web.json_response({"error": "Invalid credentials"}, status=401)
+                stored_cred, adopted = self._credential_snapshot()
+            matched, retry_after = await self._auth_limiter.verify_password(
+                request.remote,
+                body.get("username"),
+                body.get("password"),
+                stored_cred=stored_cred,
+                adopted=adopted,
+                config_username=self.config.device.username,
+                config_password=self.config.device.password,
+            )
+            if retry_after > 0:
+                return web.json_response(
+                    {"error": "Too many authentication attempts"},
+                    status=429,
+                    headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+                )
+            if not matched:
+                return web.json_response({"error": "Invalid credentials"}, status=401)
         return web.json_response(self.get_info())
 
     async def _http_adopt(self, request: web.Request) -> web.Response:
+        if not is_controller_peer(request.remote, self.config.controller.host):
+            LOG.warning(
+                "Rejected %s from non-controller peer %s (expected %s)",
+                request.path,
+                request.remote,
+                self.config.controller.host,
+            )
+            return web.json_response({"error": "Controller host not allowed"}, status=403)
+
         try:
             body = await request.json()
         except ValueError:
@@ -232,10 +248,27 @@ class ControlService:
             return web.json_response({"error": "JSON object required"}, status=422)
 
         async with self._lock:
-            if not self._password_matches(body.get("username"), body.get("password")):
-                LOG.warning("Rejected /api/adopt from %s: invalid credentials", request.remote)
-                return web.json_response({"error": "Invalid credentials"}, status=401)
+            stored_cred, adopted = self._credential_snapshot()
+        matched, retry_after = await self._auth_limiter.verify_password(
+            request.remote,
+            body.get("username"),
+            body.get("password"),
+            stored_cred=stored_cred,
+            adopted=adopted,
+            config_username=self.config.device.username,
+            config_password=self.config.device.password,
+        )
+        if retry_after > 0:
+            return web.json_response(
+                {"error": "Too many authentication attempts"},
+                status=429,
+                headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+            )
+        if not matched:
+            LOG.warning("Rejected %s from %s: invalid credentials", request.path, request.remote)
+            return web.json_response({"error": "Invalid credentials"}, status=401)
 
+        async with self._lock:
             is_readopt = request.path.rstrip("/").endswith("/readopt")
             if self.store.adopted and not is_readopt:
                 return web.json_response({"error": "Already adopted"}, status=409)
@@ -248,10 +281,8 @@ class ControlService:
                 return web.json_response({"error": "Adoption hosts list required"}, status=400)
 
             allowed_hosts = {self.config.controller.host.lower()}
-            if request.remote:
-                allowed_hosts.add(request.remote.lower())
 
-            matched = False
+            matched_host = False
             for entry in hosts:
                 if not isinstance(entry, str):
                     continue
@@ -261,10 +292,10 @@ class ControlService:
                     and parsed.hostname.lower() in allowed_hosts
                     and (parsed.port or 7442) == self.config.controller.control_port
                 ):
-                    matched = True
+                    matched_host = True
                     break
-            if not matched:
-                LOG.warning("Rejected /api/adopt: controller host mismatch (%r)", hosts)
+            if not matched_host:
+                LOG.warning("Rejected %s: controller host mismatch (%r)", request.path, hosts)
                 return web.json_response({"error": "Controller host mismatch"}, status=400)
 
             if is_readopt:
@@ -312,6 +343,12 @@ class ControlService:
         self._task = asyncio.create_task(self._run_loop(), name="keystone-control")
 
     async def stop(self) -> None:
+        if self._pg_sync_task is not None:
+            self._pg_sync_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._pg_sync_task
+            self._pg_sync_task = None
+        self._pending_pg_password = None
         if self._task is not None:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -518,12 +555,39 @@ class ControlService:
             if not all(isinstance(v, str) and v for v in (username, old_pw, new_pw)):
                 raise CommandError(22, "Missing username/password fields")
             async with self._lock:
-                if not self._password_matches(username, old_pw):
-                    raise CommandError(13, "Invalid current credentials")
-                if self.config.device.sync_postgres_password:
-                    await self._sync_postgres_password(new_pw)
-                self._set_password(username, new_pw)
+                stored_cred, adopted = self._credential_snapshot()
+            # Protect invokes changeUserPassword immediately after timeSync marks adopted=True,
+            # while still presenting the factory password for the first rotation. Allow the
+            # pre-rotation factory credential only when no rotated credential has been saved yet.
+            allow_initial = stored_cred is None
+            matched = await asyncio.to_thread(
+                verify_credential_sync,
+                username,
+                old_pw,
+                stored_cred=stored_cred,
+                adopted=adopted and not allow_initial,
+                config_username=self.config.device.username,
+                config_password=self.config.device.password,
+            )
+            if not matched:
+                raise CommandError(13, "Invalid current credentials")
+            new_cred = await asyncio.to_thread(hash_password_sync, username, new_pw)
+            async with self._lock:
+                # Always persist the rotated device credential first so factory credentials
+                # can never outlive adoption even if PostgreSQL is temporarily unreachable.
+                self.store.state["credential"] = new_cred
+                self.store.save()
             LOG.info("Rotated management password for user %s", username)
+            if self.config.device.sync_postgres_password:
+                try:
+                    await self._sync_postgres_password(new_pw)
+                    self._pending_pg_password = None
+                except CommandError as exc:
+                    LOG.warning(
+                        "Device password rotated, but PostgreSQL sync failed (%s); scheduling retry",
+                        exc.message,
+                    )
+                    self._schedule_pg_sync_retry(new_pw)
             return body
 
         if action == "recognizeKeyFrames":
@@ -568,21 +632,72 @@ class ControlService:
             ]
         }
 
+    def _schedule_pg_sync_retry(self, new_password: str) -> None:
+        self._pending_pg_password = new_password
+        if self._pg_sync_task is None or self._pg_sync_task.done():
+            self._pg_sync_task = asyncio.create_task(
+                self._retry_postgres_sync_loop(), name="keystone-pg-sync-retry"
+            )
+
+    async def _retry_postgres_sync_loop(self) -> None:
+        backoff = 5.0
+        while self._pending_pg_password is not None:
+            await asyncio.sleep(backoff)
+            pw = self._pending_pg_password
+            if pw is None:
+                return
+            try:
+                await self._sync_postgres_password(pw)
+            except CommandError as exc:
+                backoff = min(60.0, backoff * 2)
+                LOG.warning(
+                    "PostgreSQL password sync retry failed (%s); retrying in %.0fs",
+                    exc.message,
+                    backoff,
+                )
+                continue
+            if self._pending_pg_password == pw:
+                self._pending_pg_password = None
+            return
+
+    @staticmethod
+    def _build_psql_command(admin_url: str) -> tuple[list[str], dict[str, str] | None]:
+        """Build psql argv without exposing any password on the command line (uses PGPASSWORD)."""
+        cleaned = admin_url.strip()
+        if not cleaned:
+            return ["su", "-s", "/bin/sh", "postgres", "-c", "psql -v ON_ERROR_STOP=1 -q"], None
+
+        parsed = urlsplit(cleaned)
+        if parsed.scheme in {"postgres", "postgresql"} and parsed.password is not None:
+            env = dict(os.environ)
+            env["PGPASSWORD"] = unquote(parsed.password)
+            host = parsed.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            netloc = host
+            if parsed.port is not None:
+                netloc = f"{netloc}:{parsed.port}"
+            if parsed.username is not None:
+                netloc = f"{parsed.username}@{netloc}"
+            sanitized_url = urlunsplit(
+                (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
+            )
+            return ["psql", sanitized_url, "-v", "ON_ERROR_STOP=1", "-q"], env
+
+        return ["psql", cleaned, "-v", "ON_ERROR_STOP=1", "-q"], None
+
     async def _sync_postgres_password(self, new_password: str) -> None:
         """Sync rotated Protect device password to PostgreSQL unifi-protect role."""
         escaped = new_password.replace("'", "''")
         sql = f"ALTER ROLE \"unifi-protect\" WITH PASSWORD '{escaped}';\n"
-        admin_url = self.config.device.postgres_admin_url.strip()
-        if admin_url:
-            cmd = ["psql", admin_url, "-v", "ON_ERROR_STOP=1", "-q"]
-        else:
-            cmd = ["su", "-s", "/bin/sh", "postgres", "-c", "psql -v ON_ERROR_STOP=1 -q"]
+        cmd, env = self._build_psql_command(self.config.device.postgres_admin_url)
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=env,
             )
             _, stderr = await asyncio.wait_for(proc.communicate(sql.encode("utf-8")), timeout=10)
         except Exception as exc:

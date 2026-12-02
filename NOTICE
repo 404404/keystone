@@ -8,18 +8,21 @@ This project is unofficial and is not affiliated with, endorsed by, or
 sponsored by Ubiquiti Inc. No vendor firmware, proprietary binaries, or
 vendor model weights are included.
 
-Protocol compatibility & third-party model acknowledgments:
-- Interoperability observations for the UniFi Protect UCP4 AI Key control,
-  discovery, Recognize Anything callback, and Find Anything NL_PARSE /
-  IMAGE_SEARCH wire interfaces reference public Apache-2.0 documentation and
-  protocol notes from Olli0103/unifi-protect-local-ai
-  (https://github.com/Olli0103/unifi-protect-local-ai).
+Upstream code attribution & third-party model acknowledgments:
+- Portions of Keystone's UniFi Protect UCP4 AI Key control, adoption/management
+  handlers, TLS pinning, worker/CLIP reverification, and AI Port adoption code
+  (specifically control.py, worker.py, aiport.py, and tls.py) are adapted from
+  Olli0103/unifi-protect-local-ai
+  (https://github.com/Olli0103/unifi-protect-local-ai), licensed under the
+  Apache License, Version 2.0, and modified for Keystone.
 - Find Anything semantic and image search uses CLIP ViT-L/14 ONNX weights
   exported from OpenAI CLIP (MIT License) via Xenova/clip-vit-large-patch14
-  (https://huggingface.co/Xenova/clip-vit-large-patch14), downloaded at runtime.
+  (https://huggingface.co/Xenova/clip-vit-large-patch14), pinned to an
+  immutable commit and verified by SHA-256 on download.
 - Optional on-device ONVIF object detection uses official Apache-2.0 YOLOX
   ONNX models from Megvii-BaseDetection/YOLOX
-  (https://github.com/Megvii-BaseDetection/YOLOX), downloaded at runtime.
+  (https://github.com/Megvii-BaseDetection/YOLOX), verified by SHA-256 on
+  download.
 - Optional local face recognition uses InsightFace SCRFD (det_2.5g / det_500m)
   and ArcFace (w600k_r50 / w600k_mbf) ONNX weights from the official
   deepinsight/insightface v0.7 release
@@ -27,6 +30,9 @@ Protocol compatibility & third-party model acknowledgments:
   verified by SHA-256. These weights are NOT included in this repository and
   are provided by InsightFace for non-commercial research purposes only;
   users enabling `faces:` are responsible for complying with that license.
-- src/keystone/data/ram_tags.txt contains the 5,375-entry factual English
-  tag vocabulary (common objects, colors, and vehicle makes) used to map VLM
-  outputs onto UniFi Protect's Recognize Anything tag filter names.
+- src/keystone/data/ram_tags.txt lists the 5,375 enabled English tag strings
+  recognized by UniFi Protect's Recognize Anything (RAM) tag filter API,
+  extracted from UniFi Protect's enabled tag vocabulary (excluding internal
+  IDs and CSV metadata) strictly for tag-name interoperability. UniFi Protect
+  is a trademark of Ubiquiti Inc.; inclusion of these interoperability tag
+  strings does not imply affiliation with or endorsement by Ubiquiti Inc.

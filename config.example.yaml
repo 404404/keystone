@@ -94,7 +94,7 @@ faces:
 
 notifier:
   webhook_url: ""                   # Optional HTTP webhook receiving rich JSON captions + tags
-  mqtt_host: ""                     # Optional MQTT broker (requires `pip install keystone[mqtt]`)
+  mqtt_host: ""                     # Optional MQTT broker (requires `pip install -e ".[mqtt]"`)
   mqtt_port: 1883
   mqtt_topic_prefix: keystone
 

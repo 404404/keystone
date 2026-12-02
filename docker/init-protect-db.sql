@@ -1,6 +1,7 @@
 -- Bootstrap the UniFi Protect 7.3+ Find Anything vector database (isSearchHost).
--- Protect rotates the unifi-protect password on adoption via changeUserPassword.
-CREATE ROLE "unifi-protect" WITH SUPERUSER LOGIN PASSWORD 'ubnt';
+-- The unifi-protect role is non-superuser and starts with no usable password
+-- until Protect adopts Keystone and rotates it via changeUserPassword.
+CREATE ROLE "unifi-protect" WITH LOGIN;
 CREATE DATABASE "unifi-protect" OWNER "unifi-protect" ENCODING 'UTF8';
 
 \connect "unifi-protect"

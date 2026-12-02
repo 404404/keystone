@@ -1,4 +1,7 @@
-"""Device identity certificates and pinned TLS transport for UniFi Protect."""
+"""Device identity certificates and pinned TLS transport for UniFi Protect.
+
+Portions adapted from Olli0103/unifi-protect-local-ai (Apache-2.0); modified for Keystone.
+"""
 
 from __future__ import annotations
 

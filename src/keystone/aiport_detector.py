@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import math
 import urllib.request
@@ -38,6 +39,36 @@ YOLOX_URLS: dict[str, tuple[str, int]] = {
         640,
     ),
 }
+
+YOLOX_SHA256: dict[str, str] = {
+    "yolox_tiny": "427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7",
+    "yolox_s": "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063",
+    "yolox_m": "21ff6cfdeb53b013bac2249599e55f00bff3cfdfdab37ed7a4620818c1d15b3f",
+    "yolox_l": "7860ae79de6c89a3c1eb72ae9a2756c0ccfbe04b7791bb5880afabd97855a411",
+}
+
+
+def _download_verified(url: str, dest: Path, expected_sha256: str) -> None:
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    hasher = hashlib.sha256()
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as handle:
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                handle.write(chunk)
+        digest = hasher.hexdigest()
+        if digest != expected_sha256:
+            raise RuntimeError(
+                f"SHA-256 mismatch for {dest.name}: expected {expected_sha256}, got {digest}"
+            )
+        tmp.replace(dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 _REF_ANALYZE_WIDTH = 960.0
 _MIN_BOX_PX_AT_REF_WIDTH = 12.0
@@ -173,15 +204,7 @@ class YoloxDetector:
             if not self.auto_download:
                 raise FileNotFoundError(f"YOLOX model missing: {self.model_path}")
             LOG.info("Downloading Apache-2.0 %s ONNX model -> %s", self.variant, self.model_path)
-            tmp = self.model_path.with_suffix(".onnx.part")
-            req = urllib.request.Request(self.url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as handle:
-                while True:
-                    chunk = resp.read(256 * 1024)
-                    if not chunk:
-                        break
-                    handle.write(chunk)
-            tmp.replace(self.model_path)
+            _download_verified(self.url, self.model_path, YOLOX_SHA256[self.variant])
 
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = self.threads

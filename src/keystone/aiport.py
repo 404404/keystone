@@ -1,13 +1,16 @@
-"""Native UniFi Protect AI Port X (0xa5f5) emulator for third-party ONVIF cameras."""
+"""Native UniFi Protect AI Port X (0xa5f5) emulator for third-party ONVIF cameras.
+
+Portions adapted from Olli0103/unifi-protect-local-ai (Apache-2.0); modified for Keystone.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import hmac
 import json
 import logging
+import math
 import secrets
 import ssl
 import time
@@ -31,6 +34,12 @@ from .aiport_detector import (
     parse_protect_zones,
 )
 from .aiport_flv import FlvStreamRelay, redact_credentials, terminate_process
+from .auth import (
+    AuthRateLimiter,
+    hash_password_sync,
+    is_controller_peer,
+    verify_credential_sync,
+)
 from .config import Config
 from .control import DeviceStateStore
 from .tls import (
@@ -108,6 +117,7 @@ class AiPortService:
         self._lock = asyncio.Lock()
         self._cameras_lock = asyncio.Lock()
         self._wake = asyncio.Event()
+        self._auth_limiter = AuthRateLimiter()
         self._msg_id = 1
         self._clock_offset_ms = 0
         self._pending_time_sync: dict[int, int] = {}
@@ -146,41 +156,23 @@ class AiPortService:
         self._msg_id += 1
         return mid
 
-    def _password_matches(self, username: str | None, password: str | None) -> bool:
-        if not isinstance(username, str) or not isinstance(password, str):
-            return False
+    def _credential_snapshot(self) -> tuple[dict[str, Any] | None, bool]:
         cred = self.store.state.get("credential")
-        if isinstance(cred, dict) and cred.get("salt") and cred.get("hash"):
-            if not hmac.compare_digest(username, str(cred.get("username", ""))):
-                return False
-            derived = hashlib.pbkdf2_hmac(
-                "sha256",
-                password.encode("utf-8"),
-                bytes.fromhex(cred["salt"]),
-                200_000,
-            )
-            return hmac.compare_digest(derived.hex(), str(cred["hash"]))
-        if hmac.compare_digest(username, self.config.aiport.username) and hmac.compare_digest(
-            password, self.config.aiport.password
-        ):
-            return True
-        if (
-            self.config.aiport.username in {"ubnt", "ui"}
-            and self.config.aiport.password in {"ubnt", "ui"}
-            and username in {"ubnt", "ui"}
-            and password in {"ubnt", "ui"}
-        ):
-            return True
-        return False
+        return (dict(cred) if isinstance(cred, dict) else None), self.store.adopted
+
+    def _password_matches(self, username: str | None, password: str | None) -> bool:
+        stored_cred, adopted = self._credential_snapshot()
+        return verify_credential_sync(
+            username,
+            password,
+            stored_cred=stored_cred,
+            adopted=adopted,
+            config_username=self.config.aiport.username,
+            config_password=self.config.aiport.password,
+        )
 
     def _set_password(self, username: str, new_password: str) -> None:
-        salt = secrets.token_bytes(16)
-        digest = hashlib.pbkdf2_hmac("sha256", new_password.encode("utf-8"), salt, 200_000)
-        self.store.state["credential"] = {
-            "username": username,
-            "salt": salt.hex(),
-            "hash": digest.hex(),
-        }
+        self.store.state["credential"] = hash_password_sync(username, new_password)
         self.store.save()
 
     def get_discovery_info(self) -> dict[str, Any]:
@@ -341,8 +333,25 @@ class AiPortService:
         if not isinstance(body, dict):
             return web.json_response({"error": "JSON object required"}, status=422)
         async with self._lock:
-            if not self._password_matches(body.get("username"), body.get("password")):
-                return web.json_response({"error": "Invalid credentials"}, status=401)
+            stored_cred, adopted = self._credential_snapshot()
+        matched, retry_after = await self._auth_limiter.verify_password(
+            request.remote,
+            body.get("username"),
+            body.get("password"),
+            stored_cred=stored_cred,
+            adopted=adopted,
+            config_username=self.config.aiport.username,
+            config_password=self.config.aiport.password,
+        )
+        if retry_after > 0:
+            return web.json_response(
+                {"error": "Too many authentication attempts"},
+                status=429,
+                headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+            )
+        if not matched:
+            return web.json_response({"error": "Invalid credentials"}, status=401)
+        async with self._lock:
             sid = secrets.token_hex(16)
             if len(self._sessions) >= 64:
                 oldest = min(self._sessions, key=self._sessions.__getitem__)
@@ -366,6 +375,15 @@ class AiPortService:
         )
 
     async def _http_manage(self, request: web.Request) -> web.Response:
+        if not is_controller_peer(request.remote, self.config.controller.host):
+            LOG.warning(
+                "Rejected AI Port %s from non-controller peer %s (expected %s)",
+                request.path,
+                request.remote,
+                self.config.controller.host,
+            )
+            return web.json_response({"error": "Controller host not allowed"}, status=403)
+
         try:
             body = await request.json()
         except ValueError:
@@ -381,18 +399,40 @@ class AiPortService:
         if not isinstance(hosts, list) or not hosts:
             return web.json_response({"error": "Missing controller hosts"}, status=400)
 
+        if "username" in body or "password" in body:
+            async with self._lock:
+                stored_cred, adopted = self._credential_snapshot()
+            matched_pw, retry_after = await self._auth_limiter.verify_password(
+                request.remote,
+                body.get("username"),
+                body.get("password"),
+                stored_cred=stored_cred,
+                adopted=adopted,
+                config_username=self.config.aiport.username,
+                config_password=self.config.aiport.password,
+            )
+            if retry_after > 0:
+                return web.json_response(
+                    {"error": "Too many authentication attempts"},
+                    status=429,
+                    headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+                )
+            if not matched_pw:
+                LOG.warning("Rejected AI Port /api/1.2/manage from %s: invalid credentials", request.remote)
+                return web.json_response({"error": "Invalid credentials"}, status=401)
+            session_checked = True
+        else:
+            session_checked = False
+
         async with self._lock:
-            if "username" in body or "password" in body:
-                if not self._password_matches(body.get("username"), body.get("password")):
-                    LOG.warning("Rejected AI Port /api/1.2/manage from %s: invalid credentials", request.remote)
-                    return web.json_response({"error": "Invalid credentials"}, status=401)
-            elif not self._session_valid(request):
+            if not session_checked and not self._session_valid(request):
                 LOG.warning("Rejected AI Port /api/1.2/manage from %s: unauthenticated", request.remote)
                 return web.json_response({"error": "Authentication required"}, status=401)
 
+            if self.store.adopted:
+                return web.json_response({"error": "Already adopted"}, status=409)
+
             allowed_hosts = {self.config.controller.host.lower()}
-            if request.remote:
-                allowed_hosts.add(request.remote.lower())
             matched = False
             for entry in hosts:
                 if not isinstance(entry, str):
@@ -772,9 +812,23 @@ class AiPortService:
         if fn == "UpdateUsernamePassword":
             user = payload.get("username")
             pw = payload.get("password")
-            if isinstance(user, str) and isinstance(pw, str) and user and pw:
-                async with self._lock:
-                    self._set_password(user, pw)
+            hashed_pw = payload.get("hashedPassword")
+            if isinstance(user, str) and user:
+                if isinstance(pw, str) and pw:
+                    cred = await asyncio.to_thread(hash_password_sync, user, pw)
+                    async with self._lock:
+                        self.store.state["credential"] = cred
+                        self.store.save()
+                    LOG.info("Rotated AI Port management password for user %s", user)
+                elif isinstance(hashed_pw, str) and hashed_pw.startswith("$6$"):
+                    async with self._lock:
+                        self.store.state["credential"] = {
+                            "username": user,
+                            "scheme": "sha512-crypt",
+                            "crypt_hash": hashed_pw,
+                        }
+                        self.store.save()
+                    LOG.info("Rotated AI Port management credential (sha512-crypt) for user %s", user)
             return {}
 
         if fn == "GetSystemStats":

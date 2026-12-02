@@ -8,8 +8,9 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: ${KEYSTONE_PG_ADMIN_PASSWORD:-keystone-local-admin}
+      POSTGRES_PASSWORD: ${KEYSTONE_PG_ADMIN_PASSWORD:?Set KEYSTONE_PG_ADMIN_PASSWORD in .env}
       POSTGRES_DB: postgres
+      KEYSTONE_CONTROLLER_IP: ${KEYSTONE_CONTROLLER_IP:?Set KEYSTONE_CONTROLLER_IP in .env}
     volumes:
       - ./pgdata:/var/lib/postgresql/data
       - ./docker/init-protect-db.sql:/docker-entrypoint-initdb.d/01-protect.sql:ro
@@ -25,6 +26,10 @@ services:
     container_name: keystone
     network_mode: host
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
     depends_on:
       postgres:
         condition: service_healthy
@@ -35,4 +40,4 @@ services:
       KEYSTONE_CONFIG: /config/config.yaml
       KEYSTONE_STATE_DIR: /state
       KEYSTONE_DEVICE_SYNC_POSTGRES_PASSWORD: "true"
-      KEYSTONE_DEVICE_POSTGRES_ADMIN_URL: postgresql://postgres:${KEYSTONE_PG_ADMIN_PASSWORD:-keystone-local-admin}@127.0.0.1:5432/postgres
+      KEYSTONE_DEVICE_POSTGRES_ADMIN_URL: postgresql://postgres:${KEYSTONE_PG_ADMIN_PASSWORD:?Set KEYSTONE_PG_ADMIN_PASSWORD in .env}@127.0.0.1:5432/postgres

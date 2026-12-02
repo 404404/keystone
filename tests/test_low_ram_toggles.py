@@ -271,10 +271,10 @@ async def test_prepare_downloads_text_model_even_when_lazy(
     fake = _install_fakes(monkeypatch)
     model_dir = tmp_path / "clip"
     _seed_model_dir(model_dir, "int8", skip_text=True)
-    downloaded: list[str] = []
+    downloaded: list[tuple[str, str | None]] = []
 
-    def fake_download(url: str, dest: Path) -> None:
-        downloaded.append(url)
+    def fake_download(url: str, dest: Path, expected_sha256: str | None = None) -> None:
+        downloaded.append((url, expected_sha256))
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(b"x")
 
@@ -284,7 +284,10 @@ async def test_prepare_downloads_text_model_even_when_lazy(
     )
     await emb.prepare()
     assert downloaded == [
-        "https://huggingface.co/Xenova/clip-vit-large-patch14/resolve/main/onnx/text_model_int8.onnx"
+        (
+            f"https://huggingface.co/Xenova/clip-vit-large-patch14/resolve/{embedder_mod.CLIP_HF_REVISION}/onnx/text_model_int8.onnx",
+            embedder_mod.CLIP_FILE_SHA256["onnx/text_model_int8.onnx"],
+        )
     ]
     assert fake.loads == ["vision_model_int8.onnx"]
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import math
 import time
@@ -22,6 +23,23 @@ LOG = logging.getLogger(__name__)
 
 CLIP_MODEL_NAME = "clip-ViT-L-14"
 CLIP_DIM = 768
+DEFAULT_CLIP_HF_REPO = "Xenova/clip-vit-large-patch14"
+CLIP_HF_REVISION = "c307790166907339eed5a9a53a249af534102536"
+CLIP_FILE_SHA256: dict[str, str] = {
+    "tokenizer.json": "72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85",
+    "onnx/text_model.onnx": "a86051a90491b97e2ea1d0351ef664926735bca7536034384f901915ee91fd69",
+    "onnx/vision_model.onnx": "ff49f8aa57c7abfd26e382eb083e4dbf988505223a9bd3767dbfd4e729206709",
+    "onnx/text_model_fp16.onnx": "643d385d6adbc4b9067f3f94384cc63a8409accb1bfd414496d17df84b161032",
+    "onnx/vision_model_fp16.onnx": "6e6b9e280b73bdc432b6c3b1c05f33596bbe5570f6825f1174eaa207fc1d22dc",
+    "onnx/text_model_int8.onnx": "10b25d20d2649b01f9cf244c741849c7d72fb15b9fe1ff594c11bbb78b1e18dc",
+    "onnx/vision_model_int8.onnx": "d6eac98fc74a89ef2e50ba635c6b4c7f005dd324dcc6aeb6be89872f58d7b3fd",
+    "onnx/text_model_uint8.onnx": "077a7465c2ba220652730ecbe6dba495d83f636020dff15dc2ebbc11bf07c5ba",
+    "onnx/vision_model_uint8.onnx": "1bffe274bab282da1c079be283a63a065abaaa94dcf44516029c46dbd98ecf8a",
+    "onnx/text_model_q4.onnx": "d8e9252842c59ee28957f6ae30c3c69a5f7376710dc8e71fd9530e4a8deadb0e",
+    "onnx/vision_model_q4.onnx": "44b58d41e61a6307ca4984ab5029ea28f3a1669a1d2b189d478dfbe8d86bc192",
+    "onnx/text_model_q4f16.onnx": "664ff30b5aec9a7733cc4ff5cdd78747723657e78a56a8c6175da767731a386c",
+    "onnx/vision_model_q4f16.onnx": "46c54f1fdabca466ed8f02967347d5070c8a05211f93f2e390140befc26c441f",
+}
 _CLIP_CONTEXT = 77
 _CLIP_SIZE = 224
 _CLIP_MEAN = np.array((0.48145466, 0.4578275, 0.40821073), dtype=np.float32)
@@ -110,18 +128,29 @@ def preprocess_clip_image(img: Image.Image) -> np.ndarray:
     return pixels.transpose(2, 0, 1)
 
 
-def _download_file(url: str, dest: Path) -> None:
+def _download_file(url: str, dest: Path, expected_sha256: str | None = None) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     LOG.info("Downloading %s -> %s", url, dest)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=600) as resp, tmp.open("wb") as out:
-        while True:
-            chunk = resp.read(1 << 20)
-            if not chunk:
-                break
-            out.write(chunk)
-    tmp.replace(dest)
+    hasher = hashlib.sha256()
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp, tmp.open("wb") as out:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                out.write(chunk)
+        digest = hasher.hexdigest()
+        if expected_sha256 and digest != expected_sha256:
+            raise RuntimeError(
+                f"SHA-256 mismatch for {dest.name}: expected {expected_sha256}, got {digest}"
+            )
+        tmp.replace(dest)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 class ClipOnnxEmbedder:
@@ -191,6 +220,8 @@ class ClipOnnxEmbedder:
             self._ready = True
 
     def _ensure_files_sync(self) -> None:
+        is_default_repo = self.config.hf_repo == DEFAULT_CLIP_HF_REPO
+        revision = CLIP_HF_REVISION if is_default_repo else "main"
         for rel in self._files:
             target = self.model_dir / rel
             if not target.is_file():
@@ -198,8 +229,15 @@ class ClipOnnxEmbedder:
                     raise FileNotFoundError(
                         f"Missing CLIP model file for quantization={self.quantization}: {target}"
                     )
-                url = f"https://huggingface.co/{self.config.hf_repo}/resolve/main/{rel}"
-                _download_file(url, target)
+                expected_sha256 = CLIP_FILE_SHA256.get(rel) if is_default_repo else None
+                if not is_default_repo:
+                    LOG.warning(
+                        "Custom embeddings.hf_repo=%s: skipping pinned SHA-256 check for %s",
+                        self.config.hf_repo,
+                        rel,
+                    )
+                url = f"https://huggingface.co/{self.config.hf_repo}/resolve/{revision}/{rel}"
+                _download_file(url, target, expected_sha256=expected_sha256)
 
     def _ensure_and_load_sync(self) -> None:
         self._ensure_files_sync()
