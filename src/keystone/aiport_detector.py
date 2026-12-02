@@ -98,7 +98,7 @@ _COCO_TO_PROTECT: dict[int, tuple[str, str | None]] = {
 
 @dataclass(frozen=True)
 class Detection:
-    object_type: str  # "person" | "vehicle" | "animal"
+    object_type: str  # "person" | "vehicle" | "animal" | "package"
     confidence: float  # 0.0..1.0
     box_1000: tuple[int, int, int, int]  # Protect 0..1000 integer [x, y, w, h]
     box_norm: tuple[float, float, float, float]  # [x1, y1, x2, y2] in 0..1
@@ -908,6 +908,16 @@ class SmartDetectTracker:
     def active(self) -> bool:
         return self._event_open or any(not tr.stationary for tr in self._tracks.values())
 
+    def has_active_person(self) -> bool:
+        """True while any non-stationary person track is active."""
+        return any(
+            tr.object_type == "person" and not tr.stationary for tr in self._tracks.values()
+        )
+
+    def matches_zone(self, det: Detection) -> bool:
+        """True when ``det`` is allowed and falls inside at least one non-excluded zone."""
+        return bool(self._matching_zones(det))
+
     def needs_face_scan(self) -> bool:
         """False once every moving person track already holds a sharp, frontal face."""
         persons = [
@@ -1291,8 +1301,16 @@ class SmartDetectTracker:
                     continue
 
                 if not tr.confirmed:
-                    if box_motion_fn is None or box_motion_fn(det.box_norm):
-                        if tr.hits >= self.confirm_hits or det.confidence >= self.instant_confirm_conf:
+                    if (
+                        det.object_type == "package"
+                        or box_motion_fn is None
+                        or box_motion_fn(det.box_norm)
+                    ):
+                        if (
+                            det.object_type == "package"
+                            or tr.hits >= self.confirm_hits
+                            or det.confidence >= self.instant_confirm_conf
+                        ):
                             tr.confirmed = True
                     else:
                         # Static background artifact (e.g. IR shed wall / tree trunk): do not confirm
@@ -1330,12 +1348,20 @@ class SmartDetectTracker:
                     tr.best_frame_bytes = frame_bytes
                 matched_tids.add(best_tid)
             else:
-                if box_motion_fn is not None and not box_motion_fn(det.box_norm):
+                if (
+                    det.object_type != "package"
+                    and box_motion_fn is not None
+                    and not box_motion_fn(det.box_norm)
+                ):
                     # Ignore static background false positives that show no local pixel motion
                     continue
                 tid = self._next_id
                 self._next_id += 1
-                confirmed = det.confidence >= self.instant_confirm_conf or self.confirm_hits <= 1
+                confirmed = (
+                    det.object_type == "package"
+                    or det.confidence >= self.instant_confirm_conf
+                    or self.confirm_hits <= 1
+                )
                 self._tracks[tid] = _Track(
                     tracker_id=tid,
                     object_type=det.object_type,
@@ -1561,10 +1587,13 @@ class SmartDetectTracker:
         full_fov_w = 0
         full_fov_h = 0
 
-        # Keep top 4 tracks: line crossers / loiterers first, then highest confidence
+        # Keep top 4 tracks: line crossers / loiterers / packages first, then highest confidence
         ranked = sorted(
             self._event_tracks.values(),
-            key=lambda t: (not (t.lines_crossed or t.loiter_hit), -t.best_conf),
+            key=lambda t: (
+                not (t.lines_crossed or t.loiter_hit or t.object_type == "package"),
+                -t.best_conf,
+            ),
         )[:4]
         for tr in ranked:
             if not tr.best_frame_bytes:

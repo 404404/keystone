@@ -362,6 +362,7 @@ class KeystoneRuntime:
                 expected_fingerprint=control_fp,
                 face_recognizer=self.faces,  # shared instance: zero duplicate model RAM
                 lpr=self.lpr,  # shared instance: zero duplicate model RAM
+                embedder=self.embedder if self.config.embeddings.enabled else None,
             )
             await self.aiport.start()
 

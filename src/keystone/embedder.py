@@ -214,6 +214,10 @@ class ClipOnnxEmbedder:
         self._openvino_device: str | None = None
 
     @property
+    def ready(self) -> bool:
+        return self._ready
+
+    @property
     def text_model_loaded(self) -> bool:
         return self._text_sess is not None
 

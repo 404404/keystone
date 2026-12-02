@@ -384,6 +384,8 @@ async def test_aiport_adopt_pair_and_snapshot_upload(tmp_path: Path):
             "animal",
             "lineCrossing",
             "lineCrossingCounting",
+            "package",
+            "packageMaincam",
         ]
         assert flags_payloads[0]["audio"] == []
 
