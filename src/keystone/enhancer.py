@@ -1,12 +1,15 @@
 """Face Image Enhancement for UniFi Protect's ``enhanceImage`` command.
 
-Two backends share one interface:
+Face crops use one of two backends:
 
 * ``gfpgan`` - GFPGAN v1.4 (TencentARC, Apache-2.0) exported to ONNX, run on onnxruntime's CPU
   execution provider. The weights are downloaded on first use from a Hugging Face repository
   pinned to an immutable commit and verified by SHA-256 before they are ever loaded.
 * ``pillow`` - a zero-download, near-zero-RAM fallback (Lanczos upscale, tone-preserving
   autocontrast, adaptive unsharp mask) for 2 GiB hosts.
+
+Plate and object crops use luminance enhancement or, with ``plate_sr=True``, an optional
+Real-ESRGAN general x4v3 ONNX model (Xintao Wang, BSD-3-Clause).
 
 GFPGAN contract (verified against the pinned ONNX graph): input ``input`` float32
 ``[1, 3, 512, 512]`` RGB scaled to ``[-1, 1]``; output float32 ``[1, 3, 512, 512]`` in the same
@@ -19,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import tempfile
 import threading
 import time
 import urllib.request
@@ -32,7 +36,7 @@ from PIL import Image, ImageFilter, ImageOps
 
 from .brand import USER_AGENT
 from .config import AccelerationConfig, EnhanceConfig
-from .ort_runtime import create_onnx_session, session_provider_label
+from .ort_runtime import OPENVINO_EP, create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
 
@@ -77,6 +81,17 @@ GFPGAN_V14 = EnhanceModelSpec(
 )
 
 
+# SkillSafe FP32 export of Xintao Wang's BSD-3-Clause SRVGGNetCompact weights.
+PLATE_SR_X4 = EnhanceModelSpec(
+    name="realesr-general-x4v3",
+    hf_repo="skillsafe-ai/realesr-general-x4v3",
+    revision="042a40bc4c918349ad3e2e607a68ae509a4c27b5",
+    filename="model.onnx",
+    sha256="a946f7a9397021b9b6b7e71df3d2821b04cc09ff244423b7ca79cb191ce4a00e",
+    size=4_866_428,
+)
+
+
 def normalize_backend(value: str) -> str:
     key = str(value or "").strip().lower()
     if key not in ENHANCE_BACKENDS:
@@ -114,7 +129,7 @@ def ensure_enhance_model(
 ) -> Path:
     """Return a SHA-256-verified local path for ``spec``, downloading it if allowed.
 
-    The download lands in ``<file>.part``; a digest mismatch deletes the partial file and raises,
+    The download lands in a unique ``.part`` file; a digest mismatch deletes the partial file and raises,
     so an unverified model is never loaded.
     """
     target = model_dir / spec.filename
@@ -123,12 +138,13 @@ def ensure_enhance_model(
         if digest == spec.sha256:
             return target
         LOG.warning("Enhance model %s has unexpected SHA-256 %s; re-fetching", target, digest)
-        target.unlink()
+        # Keep the old path until a verified replacement is ready.
     if not auto_download:
         raise FileNotFoundError(f"Missing enhance model {target} (enhance.auto_download is false)")
 
     model_dir.mkdir(parents=True, exist_ok=True)
-    part = target.with_name(target.name + ".part")
+    with tempfile.NamedTemporaryFile(dir=model_dir, suffix=".part", delete=False) as tmp:
+        part = Path(tmp.name)
     LOG.info("Downloading %s (%.0f MB) -> %s", spec.url, spec.size / 1e6, target)
     try:
         _download(spec.url, part)
@@ -242,7 +258,7 @@ def gfpgan_postprocess(output: np.ndarray, pad: PadInfo, max_side: int) -> Image
     return restored
 
 
-def _laplacian_variance(img: Image.Image) -> float:
+def laplacian_variance(img: Image.Image) -> float:
     gray = np.asarray(img.convert("L"), dtype=np.float32)
     if gray.shape[0] < 3 or gray.shape[1] < 3:
         return 0.0
@@ -286,7 +302,7 @@ def pillow_enhance(img: Image.Image, max_side: int) -> Image.Image:
         out = out.resize(target, Image.Resampling.LANCZOS)
     out = gentle_contrast(out)
     # Blurrier sources get a stronger mask; already-crisp crops are only touched lightly.
-    sharpness = _laplacian_variance(out)
+    sharpness = laplacian_variance(out)
     percent = 90 if sharpness < 60 else 60 if sharpness < 250 else 35
     radius = 1.2 + 0.4 * max(0.0, scale - 1.0)
     return out.filter(ImageFilter.UnsharpMask(radius=radius, percent=percent, threshold=3))
@@ -295,6 +311,17 @@ def pillow_enhance(img: Image.Image, max_side: int) -> Image.Image:
 # --------------------------------------------------------------------------------------
 # FaceEnhancer
 # --------------------------------------------------------------------------------------
+
+
+def enhance_plate_crop(img_or_bytes: Image.Image | bytes, *, max_side: int = 1024) -> Image.Image:
+    """Offline plate enhancement. Increase local lettering contrast in luminance only."""
+    img = decode_image(img_or_bytes) if isinstance(img_or_bytes, bytes) else img_or_bytes
+    target = fit_within((3 * img.width, 3 * img.height), max_side)
+    y, cb, cr = img.convert("RGB").resize(target, Image.Resampling.LANCZOS).convert("YCbCr").split()
+    # A wide mask increases local contrast under uneven lighting. A narrow one sharpens strokes.
+    y = y.filter(ImageFilter.UnsharpMask(radius=7, percent=55, threshold=3))
+    y = y.filter(ImageFilter.UnsharpMask(radius=1.3, percent=100, threshold=2))
+    return Image.merge("YCbCr", (y, cb, cr)).convert("RGB")
 
 
 def _default_ort_session(path: Path, threads: int) -> Any:
@@ -318,12 +345,17 @@ class FaceEnhancer:
         config: EnhanceConfig,
         *,
         spec: EnhanceModelSpec = GFPGAN_V14,
+        plate_sr: bool = False,
         acceleration: AccelerationConfig | None = None,
     ) -> None:
         self.config = config
         self.acceleration = acceleration
         self.backend = normalize_backend(config.backend)
         self.spec = spec
+        self.plate_sr = plate_sr
+        self._sr_session: Any | None = None
+        self._sr_failed_at: float | None = None
+        self.sr_provider = "unloaded"
         self.model_dir = Path(config.model_dir).expanduser() if config.model_dir else Path(".")
         self.max_side = int(config.max_output_side)
         self.quality = int(config.jpeg_quality)
@@ -354,7 +386,7 @@ class FaceEnhancer:
 
     @property
     def loaded(self) -> bool:
-        return self._session is not None
+        return self._session is not None or self._sr_session is not None
 
     def _load_locked(self) -> Any:
         if self._session is not None:
@@ -407,24 +439,22 @@ class FaceEnhancer:
 
     def unload(self) -> bool:
         with self._lock:
-            if self._session is None:
-                return False
-            self._session = None
-            if self.backend == "gfpgan":
-                self.active_provider = "unloaded"
-            self.unloads += 1
-            return True
+            return self._unload_locked()
+
+    def _unload_locked(self) -> bool:
+        count = int(self._session is not None) + int(self._sr_session is not None)
+        self._session = self._sr_session = None
+        self.active_provider = "unloaded" if self.backend == "gfpgan" else "pillow"
+        self.sr_provider = "unloaded"
+        self.unloads += count
+        return bool(count)
 
     def unload_if_idle(self, now: float | None = None) -> bool:
-        if self.idle_unload_seconds <= 0 or self._session is None:
-            return False
-        idle = (time.monotonic() if now is None else now) - self._last_used
-        if idle + 1e-3 < self.idle_unload_seconds:
-            return False
-        if self.unload():
-            LOG.info("Unloaded idle face enhancer after %.0fs", idle)
-            return True
-        return False
+        with self._lock:
+            idle = (time.monotonic() if now is None else now) - self._last_used
+            if self.idle_unload_seconds <= 0 or idle + 1e-3 < self.idle_unload_seconds:
+                return False
+            return self._unload_locked()
 
     async def close(self) -> None:
         if self._unload_handle is not None:
@@ -436,13 +466,49 @@ class FaceEnhancer:
 
     def _run_gfpgan(self, img: Image.Image) -> Image.Image:
         tensor, pad = gfpgan_preprocess(img)
-        with self._lock:
-            session = self._load_locked()
-            output = session.run(None, {self._input_name: tensor})[0]
+        session = self._load_locked()
+        output = session.run(None, {self._input_name: tensor})[0]
         return gfpgan_postprocess(np.asarray(output, dtype=np.float32), pad, self.max_side)
 
-    def enhance_sync(self, data: bytes) -> bytes:
-        """Enhance one encoded face crop and return a high-quality RGB JPEG."""
+    def _load_plate_sr_locked(self, *, allow_openvino: bool) -> None:
+        path = ensure_enhance_model(
+            PLATE_SR_X4, self.model_dir / PLATE_SR_X4.name,
+            auto_download=bool(self.config.auto_download),
+        )
+        self._sr_session, self.sr_provider = create_onnx_session(
+            path, threads=self.config.threads, acceleration=self.acceleration,
+            allow_openvino=allow_openvino, label="enhance:realesr-general-x4v3",
+        )
+        self.loads += 1
+
+    def _run_plate_sr(self, img: Image.Image) -> Image.Image:
+        if self._sr_session is None:
+            self._load_plate_sr_locked(allow_openvino=True)
+        tensor = np.asarray(img, dtype=np.float32).transpose(2, 0, 1)[None] / 255.0
+        feeds = {"input": np.ascontiguousarray(tensor)}
+        try:
+            output = self._sr_session.run(None, feeds)[0]
+        except Exception:
+            # Some OpenVINO devices compile dynamic shapes only on their first run.
+            if not self.sr_provider.startswith(OPENVINO_EP):
+                raise
+            LOG.warning("OpenVINO plate SR inference failed; retrying on CPU", exc_info=True)
+            self._load_plate_sr_locked(allow_openvino=False)
+            output = self._sr_session.run(None, feeds)[0]
+        if output.shape != (1, 3, img.height * 4, img.width * 4) or not np.isfinite(output).all():
+            raise ValueError("Invalid plate super-resolution output")
+        rgb = (output[0].transpose(1, 2, 0).clip(0, 1) * 255).round().astype(np.uint8)
+        restored = Image.fromarray(rgb)
+        return restored.resize(fit_within(restored.size, self.max_side), Image.Resampling.LANCZOS)
+
+    def enhance_sync(self, data: bytes, kind: str = "face") -> bytes:
+        """Return a JPEG for a face (default), plate, or object crop."""
+        if kind not in ("face", "plate", "object"):
+            raise ValueError(f"Unknown enhancement kind {kind!r}")
+        with self._lock:
+            return self._enhance_locked(data, kind)
+
+    def _enhance_locked(self, data: bytes, kind: str) -> bytes:
         started = time.monotonic()
         try:
             img = decode_image(data)
@@ -451,7 +517,25 @@ class FaceEnhancer:
             raise
         backend = "pillow"
         result: Image.Image | None = None
-        if self.backend == "gfpgan":
+        if kind != "face":
+            # Bound the CNN activation memory and bypass SR for already large images.
+            if self.plate_sr and max(img.size) <= 512:
+                if self._sr_failed_at is None or started - self._sr_failed_at >= _RELOAD_COOLDOWN_SECONDS:
+                    try:
+                        result = self._run_plate_sr(img)
+                        backend = PLATE_SR_X4.name
+                        self._sr_failed_at = None
+                    except Exception as exc:
+                        self._sr_session = None
+                        self.sr_provider = "unloaded"
+                        self._sr_failed_at = time.monotonic()
+                        self.last_error = f"{type(exc).__name__}: {exc}"
+                        LOG.warning("Plate SR failed (%s); using Pillow", self.last_error)
+                if result is None:
+                    self.fallbacks += 1
+            if result is None:
+                result = enhance_plate_crop(img, max_side=self.max_side)
+        elif self.backend == "gfpgan":
             cooling = (
                 self._load_failed_at is not None
                 and self._session is None
@@ -477,13 +561,13 @@ class FaceEnhancer:
         self.last_elapsed_ms = int((self._last_used - started) * 1000)
         return jpeg
 
-    async def enhance(self, data: bytes) -> bytes:
-        jpeg = await asyncio.to_thread(self.enhance_sync, data)
+    async def enhance(self, data: bytes, kind: str = "face") -> bytes:
+        jpeg = await asyncio.to_thread(self.enhance_sync, data, kind)
         self._arm_idle_unload()
         return jpeg
 
     def _arm_idle_unload(self) -> None:
-        if self.idle_unload_seconds <= 0 or self._session is None:
+        if self.idle_unload_seconds <= 0 or not self.loaded:
             return
         if self._unload_handle is not None:
             self._unload_handle.cancel()
@@ -501,7 +585,9 @@ class FaceEnhancer:
             "backend": self.backend,
             "provider": self.active_provider,
             "model": self.model_id,
-            "modelLoaded": self.loaded,
+            "modelLoaded": self._session is not None,
+            "plateSrLoaded": self._sr_session is not None,
+            "plateSrProvider": self.sr_provider,
             "threads": self.config.threads,
             "maxOutputSide": self.max_side,
             "idleUnloadSeconds": self.idle_unload_seconds,
@@ -514,3 +600,7 @@ class FaceEnhancer:
             "lastElapsedMs": self.last_elapsed_ms,
             "lastError": self.last_error,
         }
+
+
+# Both public names share the same model cache and lifecycle on each instance.
+ImageEnhancer = FaceEnhancer

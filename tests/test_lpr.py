@@ -875,3 +875,91 @@ def test_tracker_set_plate_keeps_best_read():
     for _ in range(20):
         tracker.note_lpr_attempt(1000)
     assert tracker.lpr_candidates(1, lock_conf=0.99) == []  # attempt budget exhausted
+
+
+def test_consensus_boosts_repeated_reads_and_keeps_observed_geometry():
+    reads = [_plate(s, 0.94, 9, i) for i, s in enumerate(["6RTM197", "6RTML97", "6RTML97"])]
+    result = lpr_mod.aggregate_plate_reads(reads)
+    assert result.text == "6RTML97" and result.confidence > 0.94
+    assert result.candidates[0] == (result.text, result.confidence)
+    assert result.timestamp_ms in (1, 2) and reads[1].confidence == 0.94
+
+    tracker = lpr_mod.PlateVoteTracker(max_reads=2)
+    assert tracker.consensus() is None
+    for read in reads:
+        tracker.add(read)
+    assert tracker.consensus().text == "6RTML97"
+
+
+def test_positional_vote_can_reconstruct_unseen_text():
+    reads = [_plate(t, 0.82, None) for t in ["8PQT809", "8PQX803", "8PAT803"]]
+    assert lpr_mod.aggregate_plate_reads(reads).text == "8PQT803"
+
+
+@pytest.mark.parametrize(("original", "corrected"), [
+    ("8PQTO03", "8PQT003"), ("9XCHI79", "9XCH179"), ("ABC1B34", "ABC1834"),
+    ("9QS1S34", "9QS1534"), ("9X12Z45", "9X12245"), ("AB61234", "ABG1234"),
+])
+def test_format_requires_close_positional_evidence(original, corrected):
+    read = _plate(original, 0.9, None)
+    read.candidates = [(original, 0.9), (corrected, 0.895)]
+    assert lpr_mod.aggregate_plate_reads([read]).text == corrected
+    read.candidates[1] = (corrected, 0.8)
+    assert lpr_mod.aggregate_plate_reads([read]).text == original
+    assert lpr_mod.aggregate_plate_reads([_plate("ARMSRNG", 0.99, 1)]).text == "ARMSRNG"
+
+
+def test_crop_quality_weights_can_overturn_count():
+    poor = _plate("ABC1234", 0.70, 9)
+    poor.det_score = 0.55
+    good = _plate("ABC1284", 0.92, 9)
+    buf = io.BytesIO()
+    sharp = np.indices((48, 160)).sum(axis=0) % 2
+    Image.fromarray((sharp * 255).astype(np.uint8)).save(buf, "JPEG")
+    good.crop_jpeg = buf.getvalue()
+    assert lpr_mod.aggregate_plate_reads([poor, poor, poor, good]).text == good.text
+
+
+@pytest.mark.parametrize("higher", [0, 1])
+def test_small_plate_ocr_compares_raw_and_enhanced_once(monkeypatch, higher):
+    rec = _ready_recognizer()
+    sizes = []
+
+    def ocr(crops):
+        sizes.extend(c.size for c in crops)
+        return [[(name, 0.97 if i == higher else 0.73)] for i, name in enumerate(["RAW123", "SR123"])]
+
+    monkeypatch.setattr(rec, "_ocr", ocr)
+    detections = rec.detect_plates_in_frame_sync(_frame(240, 160))
+    assert len(detections) == 1 and detections[0].text == ["RAW123", "SR123"][higher]
+    assert sizes[1] == tuple(3 * v for v in sizes[0])
+    assert Image.open(io.BytesIO(detections[0].crop_jpeg)).size == sizes[0]
+
+
+async def test_recognize_frames_voted_skips_ambiguous_frames(monkeypatch):
+    rec = _ready_recognizer()
+    a = _plate("ARMSRNG", 0.95, None)
+    b = _plate("9XCH879", 0.99, None)
+    detections = iter([[], [a], [b, a], [a]])
+
+    async def detect(data, regions):
+        return next(detections)
+
+    monkeypatch.setattr(rec, "detect_plates_in_frame", detect)
+    result = await rec.recognize_frames_voted([b"frame"] * 4)
+    assert result.text == a.text and result.confidence > a.confidence
+    assert await rec.recognize_frames_voted([]) is None
+
+
+def test_same_frame_does_not_corroborate_its_own_read(monkeypatch):
+    rec = _ready_recognizer()
+    a = _plate("ABC1234", 0.8, 3)
+    monkeypatch.setattr(rec, "detect_plates_in_frame_sync", lambda *args, **kwargs: [a, a])
+    result = rec.analyze_frames_sync([(10, b"frame", [(3, (0, 0, 1, 1))])])
+    assert result.best.confidence == pytest.approx(a.confidence)
+
+
+def test_consensus_excludes_other_lengths_from_positional_vote():
+    reads = [_plate(s, 0.8, 1) for s in ["ARMSRNG", "ARMSRNG", "ARMSRN"]]
+    result = lpr_mod.aggregate_plate_reads(reads)
+    assert result.text == "ARMSRNG" and "ARMSRN" in dict(result.candidates)
