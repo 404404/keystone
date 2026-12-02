@@ -126,6 +126,15 @@ How it works:
 - Webhook/MQTT payloads gain `identities` (`name`, `source`: `face` | `propagated` | `protect`, `similarity`, …) and `people`; the dashboard shows a *People* column.
 - Protect's own G6 face/LPR names are not included in `recognizeKeyFrames` payloads today (Protect 7.3 strips unknown metadata fields); Keystone forwards them automatically if a future release does.
 
+### Native Protect Face Recognition
+
+With `faces.enabled: true`, Keystone also feeds UniFi Protect's own **Faces / Known Faces** (`faces.native_protect`, default `true`, env `KEYSTONE_FACES_NATIVE_PROTECT`). It reuses the same SCRFD + ArcFace models, so there is no extra download or RAM, and it works with an empty gallery if you only name people in Protect's UI.
+
+- **AI Key (legacy G4/G5 cameras, e.g. G4 Doorbell Pro, G5 Pro):** Keystone advertises `supportFaceRecognition`. Turn on *Legacy Camera Enhancement → Face Recognition* for the camera in Protect. Each person event's `recognize-anything` upload then carries a `face` part: one track per distinct face (same-event duplicates collapse at cosine ≥ 0.55, keeping the sharpest frame), a 512-dim embedding, a square head-and-shoulders crop, and a link to Protect's person tracker.
+- **AI Port (paired ONVIF / Nest cameras):** the virtual AI Port advertises `face` smart detection. Protect sends these cameras to the AI Port rather than the AI Key's Legacy Camera Enhancement. Once *Face* is enabled for the camera, Keystone scans head-and-shoulders regions while a person is visible, at most every 1.5 s per camera, and stops once it has a sharp frontal face. It then emits `objectType: "face"` tracks in `EventSmartDetect`, linked to the person.
+- Only faces that pass `min_det_score`, `min_face_px`, `min_sharpness` and `max_yaw` are published, so blurry or distant faces stay out of the gallery. Local gallery names stay in captions; naming happens in Protect.
+- **Tip:** Keystone embeddings form their own clusters in Protect (separate from G6 cameras' native clusters). Merge the same person's groups in *Protect → Faces* once and later sightings from every camera follow.
+
 Model weights are fetched at runtime from the official InsightFace v0.7 release and verified by SHA-256. **InsightFace publishes these pretrained weights for non-commercial research use only** — review their license before enabling this feature for anything other than personal use. Keystone does not bundle or redistribute them.
 
 > **Biometric & privacy notice:** When `faces.enabled: true`, Keystone computes a temporary face embedding for every quality face detected in person events (not only people in your gallery) in order to compare against the gallery. You are responsible for complying with applicable local biometric and privacy laws — such as the Illinois Biometric Information Privacy Act (BIPA) or GDPR — especially where cameras cover public or shared spaces.

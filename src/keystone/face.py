@@ -244,11 +244,62 @@ class Identity:
 
 
 @dataclass
+class DetectedFace:
+    """A quality-gated, embedded face plus everything needed to publish it to Protect natively.
+
+    Produced for every quality face (gallery match or not) so Protect's own Faces / Known Faces
+    UI works even when the local gallery is empty.
+    """
+
+    detection: FaceDetection
+    image: bytes  # Source frame bytes (the face crop is cut from this lazily)
+    frame_ts: int | None = None
+    match: FaceMatch | None = None
+
+    @property
+    def embedding(self) -> np.ndarray | None:
+        return self.detection.embedding
+
+    @property
+    def score(self) -> float:
+        return self.detection.score
+
+    @property
+    def bbox(self) -> tuple[float, float, float, float]:
+        return self.detection.bbox
+
+    @property
+    def pose(self) -> dict[str, float]:
+        return estimate_face_pose(self.detection.landmarks)
+
+    @property
+    def blurness(self) -> float:
+        return sharpness_to_blurness(self.detection.sharpness)
+
+    @property
+    def quality_score(self) -> int:
+        return face_quality_score(self.detection)
+
+    def box_1000(self) -> tuple[int, int, int, int]:
+        """Protect 0..1000 integer ``[x, y, w, h]`` of the face box."""
+        x1, y1, x2, y2 = self.detection.bbox_norm()
+        x = max(0, min(999, round(x1 * 1000)))
+        y = max(0, min(999, round(y1 * 1000)))
+        w = max(1, min(1000 - x, round((x2 - x1) * 1000)))
+        h = max(1, min(1000 - y, round((y2 - y1) * 1000)))
+        return (x, y, w, h)
+
+    def crop_jpeg(self, *, padding: float = 1.7, max_side: int = 320) -> bytes:
+        return crop_square_face_jpeg(self.image, self.detection.bbox, padding=padding, max_side=max_side)
+
+
+@dataclass
 class FaceEventResult:
     frames_scanned: int = 0
     detections: int = 0
     quality_faces: int = 0
     matches: list[FaceMatch] = field(default_factory=list)
+    faces: list[DetectedFace] = field(default_factory=list)  # every quality face, matched or not
     unknown_quality_faces: int = 0
     rejected_reasons: dict[str, int] = field(default_factory=dict)
     elapsed_ms: int = 0
@@ -358,6 +409,90 @@ def estimate_yaw(landmarks: np.ndarray) -> float:
     mid = (le + re_) / 2.0
     offset = float(np.dot(nose - mid, ux))
     return max(-2.0, min(2.0, offset / (iod / 2.0)))
+
+
+# Nose height between the eye line (0) and the mouth line (1) on the frontal ArcFace template.
+_TEMPLATE_NOSE_RATIO = float(
+    (ARCFACE_TEMPLATE[2, 1] - ARCFACE_TEMPLATE[:2, 1].mean())
+    / (ARCFACE_TEMPLATE[3:, 1].mean() - ARCFACE_TEMPLATE[:2, 1].mean())
+)
+
+
+def estimate_face_pose(kps: np.ndarray) -> dict[str, float]:
+    """Approximate head pose in degrees from SCRFD's 5 landmarks.
+
+    * roll: angle of the eye axis.
+    * yaw: ``atan`` of the nose's sideways offset relative to half the inter-ocular distance
+      (nose depth ~= half IOD, so offset/half-IOD ~= tan(yaw)); positive = nose to image right.
+    * pitch: the nose's height between the eye and mouth lines versus the frontal template,
+      measured perpendicular to the eye axis; positive = looking up.
+    """
+    lm = np.asarray(kps, dtype=np.float64).reshape(5, 2)
+    le, re_, nose, ml, mr = lm
+    axis = re_ - le
+    iod = float(np.hypot(*axis))
+    if iod < 1e-6:
+        return {"yaw": 0.0, "pitch": 0.0, "roll": 0.0}
+    ux = axis / iod
+    uy = np.array([-ux[1], ux[0]])  # perpendicular (points "down" the face for upright faces)
+    roll = math.degrees(math.atan2(axis[1], axis[0]))
+    eye_mid = (le + re_) / 2.0
+    mouth_mid = (ml + mr) / 2.0
+    yaw = math.degrees(math.atan(float(np.dot(nose - eye_mid, ux)) / (iod / 2.0)))
+    span = float(np.dot(mouth_mid - eye_mid, uy))
+    pitch = 0.0
+    if abs(span) > 1e-6:
+        ratio = float(np.dot(nose - eye_mid, uy)) / span
+        pitch = -math.degrees(math.asin(max(-1.0, min(1.0, (ratio - _TEMPLATE_NOSE_RATIO) * 2.5))))
+    return {"yaw": round(yaw, 2), "pitch": round(pitch, 2), "roll": round(roll, 2)}
+
+
+def sharpness_to_blurness(sharpness: float) -> float:
+    """Map aligned-crop Laplacian variance onto Protect's positive ``blurness`` scale.
+
+    Protect's own G6 faces report roughly 20 (soft) .. 50 (crisp); sqrt compresses our
+    variance so min_sharpness=15 -> ~10, 150 -> ~31, 400 -> 50 (capped at 80).
+    """
+    return round(min(80.0, math.sqrt(max(0.0, float(sharpness))) * 2.5), 2)
+
+
+def face_quality_score(det: FaceDetection) -> int:
+    """0..100 blend of detector confidence, sharpness, frontalness and resolution."""
+    score_n = max(0.0, min(1.0, (det.score - 0.5) / 0.4))
+    sharp_n = max(0.0, min(1.0, det.sharpness / 120.0))
+    frontal_n = max(0.0, 1.0 - min(1.0, abs(det.yaw)))
+    size_n = max(0.0, min(1.0, det.face_px / float(ALIGNED_FACE_SIZE)))
+    q = 0.35 * score_n + 0.25 * sharp_n + 0.25 * frontal_n + 0.15 * size_n
+    return int(max(0, min(100, round(q * 100))))
+
+
+def crop_square_face_jpeg(
+    image_bytes: bytes | Image.Image,
+    bbox_px: Sequence[float],
+    *,
+    padding: float = 1.7,
+    max_side: int = 320,
+    quality: int = 90,
+) -> bytes:
+    """Square head-and-shoulders JPEG around a face box (``padding`` x the box's long side).
+
+    The square is shifted (never squashed) to stay inside the image and shrinks only when the
+    image itself is smaller; output is at most ``max_side`` px square.
+    """
+    img = load_image(image_bytes)
+    w, h = img.size
+    x1, y1, x2, y2 = (float(v) for v in bbox_px[:4])
+    side = max(1, min(round(max(x2 - x1, y2 - y1, 1.0) * max(1.0, float(padding))), w, h))
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0 + 0.1 * side  # bias downwards a little to include the chin/shoulders
+    left = min(max(0, round(cx - side / 2.0)), w - side)
+    top = min(max(0, round(cy - side / 2.0)), h - side)
+    crop = img.crop((left, top, left + side, top + side))
+    if crop.size[0] > max_side or crop.size[1] > max_side:
+        crop = crop.resize((max_side, max_side), Image.Resampling.LANCZOS)
+    buf = BytesIO()
+    crop.save(buf, format="JPEG", quality=int(quality))
+    return buf.getvalue()
 
 
 def iou_xyxy(a: Sequence[float], b: Sequence[float]) -> float:
@@ -1215,6 +1350,44 @@ class FaceRecognizer:
         self.gallery.sync()
         self.ready = True
 
+    @property
+    def native_protect(self) -> bool:
+        return bool(self.config.native_protect)
+
+    def _scan_image(
+        self,
+        img: Image.Image,
+        data: bytes,
+        ts: int | None,
+        regions: Sequence[tuple[float, float, float, float]],
+    ) -> tuple[list[FaceDetection], list[DetectedFace]]:
+        """Detect + embed one frame; returns (all detections, quality faces with gallery matches)."""
+        dets = self.analyzer.detect(img, regions=regions, full_frame=True)
+        self.analyzer.embed_detections(img, dets, quality_only=True)
+        faces = [
+            DetectedFace(det, data, ts, self.gallery.match(det, frame_ts=ts))
+            for det in dets
+            if det.quality_ok and det.embedding is not None
+        ]
+        return dets, faces
+
+    def detect_faces_in_frame(
+        self,
+        image_bytes: bytes,
+        regions: Sequence[tuple[float, float, float, float]] = (),
+        *,
+        frame_ts: int | None = None,
+    ) -> list[DetectedFace]:
+        """Quality faces (with 512-dim embeddings) in one frame; works with an empty gallery."""
+        if not self.ready:
+            return []
+        self.gallery.maybe_refresh()
+        _dets, faces = self._scan_image(load_image(image_bytes), image_bytes, frame_ts, regions)
+        return faces
+
+    # Name used by the AI Port pipeline (kept as an alias for readability at call sites).
+    detect_and_embed_frame = detect_faces_in_frame
+
     def analyze_frames_sync(
         self,
         frames: Sequence[tuple[int | None, bytes, Sequence[tuple[float, float, float, float]]]],
@@ -1229,21 +1402,20 @@ class FaceRecognizer:
             except Exception as exc:
                 LOG.debug("Face scan skipped undecodable frame: %s", exc)
                 continue
-            dets = self.analyzer.detect(img, regions=regions, full_frame=True)
-            self.analyzer.embed_detections(img, dets, quality_only=True)
+            dets, faces = self._scan_image(img, data, ts, regions)
             result.frames_scanned += 1
             result.detections += len(dets)
             for det in dets:
                 if not det.quality_ok:
                     for reason in (r for r in det.reject_reason.split(",") if r):
                         result.rejected_reasons[reason] = result.rejected_reasons.get(reason, 0) + 1
-                    continue
+            for face in faces:
                 result.quality_faces += 1
-                match = self.gallery.match(det, frame_ts=ts)
-                if match is None:
+                result.faces.append(face)
+                if face.match is None:
                     result.unknown_quality_faces += 1
                 else:
-                    result.matches.append(match)
+                    result.matches.append(face.match)
         result.elapsed_ms = round((time.monotonic() - started) * 1000)
         self.events_scanned += 1
         self.faces_matched += len(result.matches)
@@ -1263,6 +1435,7 @@ class FaceRecognizer:
             "recognizer": self.config.recognizer,
             "minSimilarity": self.config.min_similarity,
             "minMargin": self.config.min_margin,
+            "nativeProtect": self.native_protect,
             "eventsScanned": self.events_scanned,
             "facesMatched": self.faces_matched,
             "lastError": self.last_error,

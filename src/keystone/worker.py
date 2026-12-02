@@ -29,6 +29,7 @@ from .control import CommandError, DeviceStateStore
 from .embedder import Embedder
 from .enhancer import FaceEnhancer
 from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
+from .native_face import build_face_inference_payload, deduplicate_event_faces
 from .notifier import EventNotifier
 from .ram_tags import RamTagVocabulary
 from .stt import Transcriber, build_stt_payload, clean_segments, extract_audio
@@ -879,6 +880,60 @@ class WorkerService:
             LOG.warning("Face recognition failed (event=%s): %s", body.get("event"), exc)
             return None
 
+    def _native_face_wanted(self, body: dict[str, Any]) -> bool:
+        if not self.faces_active or not self.config.faces.native_protect:
+            return False
+        return bool(
+            body.get("ramType") == "videoWithRecognition"
+            or body.get("personMeta")
+            or body.get("faceMeta")
+        )
+
+    def _build_native_face_part(
+        self,
+        body: dict[str, Any],
+        face_result: FaceEventResult | None,
+        *,
+        camera_id: str,
+        event_id: str,
+        clip_start: int,
+        clip_end: int,
+    ) -> tuple[dict[str, Any], list[tuple[str, bytes]]] | None:
+        """``faceInferenceSchema`` part for this event, or None when no quality face was seen."""
+        if face_result is None or not face_result.faces or not self._native_face_wanted(body):
+            return None
+        started = time.monotonic()
+        try:
+            person_boxes = [
+                (ts, tracker, coord)
+                for ts, tracker, coord, kind in collect_person_boxes(body, clip_start, clip_end)
+                if kind == "person"
+            ]
+            event_faces = deduplicate_event_faces(face_result.faces, person_boxes=person_boxes)
+            if not event_faces:
+                return None
+            pre_ms = round((time.monotonic() - started) * 1000)
+            payload, images = build_face_inference_payload(
+                camera_id,
+                event_id,
+                event_faces,
+                infer_ms=face_result.elapsed_ms,
+                pre_process_ms=pre_ms,
+            )
+        except Exception as exc:  # never let face publishing break captions
+            LOG.warning("Native face payload failed (event=%s): %s", event_id, exc)
+            return None
+        LOG.info(
+            "Native Protect faces event=%s cam=%s: %d face track(s) %s",
+            event_id,
+            camera_id,
+            len(event_faces),
+            [
+                f"{f.tracker_id}->person:{f.linked_person_tracker_id}" for f in event_faces
+            ],
+        )
+        return payload, images
+
     async def _scan_faces_images(self, images: list[bytes]) -> FaceEventResult | None:
         if not self.faces_active or not images:
             return None
@@ -1448,9 +1503,15 @@ class WorkerService:
         url: str,
         payload: dict[str, Any],
         images: list[tuple[str, bytes]] | None = None,
+        extra_json_parts: dict[str, dict[str, Any]] | None = None,
     ) -> None:
+        """POST the multipart ``ram`` JSON (+ optional JSON parts such as ``face``) and JPEGs."""
         assert self._session is not None
         ram_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        extra_bytes = [
+            (name, json.dumps(part, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+            for name, part in (extra_json_parts or {}).items()
+        ]
         retry_delays = (0.0, 1.0, 3.0)
         last_err: Exception | None = None
         for attempt, delay in enumerate(retry_delays, start=1):
@@ -1463,6 +1524,13 @@ class WorkerService:
                 filename="description.json",
                 content_type="application/json",
             )
+            for part_name, part_bytes in extra_bytes:
+                form.add_field(
+                    part_name,
+                    part_bytes,
+                    filename=f"{part_name}.json",
+                    content_type="application/json",
+                )
             for name, img_bytes in images or []:
                 form.add_field(name, img_bytes, filename=f"{name}.jpg", content_type="image/jpeg")
             try:
@@ -1929,7 +1997,24 @@ class WorkerService:
         if thumbnail_tags:
             ram_payload["thumbnailTags"] = thumbnail_tags
 
-        await self._post_ram_callback(job.res_url, ram_payload, images=snapshot_images)
+        # Native Protect Face Recognition (AI Key supportFaceRecognition): reuse the faces already
+        # embedded above (no second inference) and attach a "face" part + per-face JPEGs.
+        extra_parts: dict[str, dict[str, Any]] = {}
+        native_faces = self._build_native_face_part(
+            body, face_result, camera_id=camera_id, event_id=event_id,
+            clip_start=clip_start, clip_end=clip_end,
+        )
+        if native_faces is not None:
+            face_payload, face_images = native_faces
+            extra_parts["face"] = face_payload
+            snapshot_images.extend(face_images)
+
+        if extra_parts:
+            await self._post_ram_callback(
+                job.res_url, ram_payload, images=snapshot_images, extra_json_parts=extra_parts
+            )
+        else:
+            await self._post_ram_callback(job.res_url, ram_payload, images=snapshot_images)
 
         tag_names = [t["tag"] for t in scene_ram_tags]
         identity_dicts = [i.to_dict() for i in identities]

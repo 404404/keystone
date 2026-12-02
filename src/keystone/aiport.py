@@ -53,6 +53,7 @@ from .auth import (
 )
 from .config import Config
 from .control import DeviceStateStore
+from .face import DetectedFace, FaceRecognizer
 from .tls import (
     PinnedTCPConnector,
     build_client_ssl_context,
@@ -90,6 +91,35 @@ class PairedCameraState:
     audio_vad_task: asyncio.Task[None] | None = None
     audio_tracker: SpeechEventTracker | None = None
     audio_events_emitted: int = 0
+    last_face_scan: float = 0.0  # monotonic seconds of the last native face scan
+    faces_detected: int = 0
+
+
+# Native Protect face scans run at most this often per camera while a person is visible.
+FACE_SCAN_INTERVAL_S = 1.5
+SMART_DETECT_TYPES = frozenset({"person", "vehicle", "animal"})
+
+
+def person_face_regions(
+    dets: list[Any], *, limit: int = 4
+) -> list[tuple[float, float, float, float]]:
+    """Normalized head-and-shoulders search regions for the person detections in a frame."""
+    regions: list[tuple[float, float, float, float]] = []
+    persons = sorted(
+        (d for d in dets if d.object_type == "person"), key=lambda d: -d.confidence
+    )[:limit]
+    for d in persons:
+        x1, y1, x2, y2 = d.box_norm
+        w, h = x2 - x1, y2 - y1
+        region = (
+            max(0.0, x1 - 0.2 * w),
+            max(0.0, y1 - 0.1 * h),
+            min(1.0, x2 + 0.2 * w),
+            min(1.0, y1 + 0.6 * h),
+        )
+        if region[2] - region[0] > 0.01 and region[3] - region[1] > 0.01:
+            regions.append(region)
+    return regions
 
 
 # Audio VAD reads 8 Silero frames (256 ms of 16 kHz s16le mono) per inference batch.
@@ -138,8 +168,11 @@ class AiPortService:
         expected_fingerprint: str,
         detector: YoloxDetector | None = None,
         audio_vad: SileroVadDetector | None = None,
+        face_recognizer: FaceRecognizer | None = None,
     ) -> None:
         self.config = config
+        # Shared with the AI Key worker (same SCRFD + ArcFace sessions: no extra model RAM).
+        self.face_recognizer = face_recognizer
         self.expected_fingerprint = expected_fingerprint
         self.state_dir = config.state_dir / "aiport"
         self.store = DeviceStateStore(self.state_dir, config.aiport.mac)
@@ -190,7 +223,16 @@ class AiPortService:
         self.command_counts: dict[str, int] = {}
         self.total_smart_events = 0
         self.total_audio_events = 0
+        self.total_faces = 0
 
+    @property
+    def native_faces_enabled(self) -> bool:
+        """Advertise/emit Protect "face" smart detections (shared FaceRecognizer attached)."""
+        return bool(
+            self.face_recognizer is not None
+            and self.config.faces.enabled
+            and self.config.faces.native_protect
+        )
     @property
     def mac(self) -> str:
         return self.store.mac
@@ -252,6 +294,8 @@ class AiPortService:
             "audioVadEnabled": bool(self.config.aiport.audio_vad_enabled),
             "audioVad": self.audio_vad.status(),
             "totalAudioEvents": self.total_audio_events,
+            "nativeFaces": self.native_faces_enabled,
+            "totalFaces": self.total_faces,
             "pairedCameras": [
                 {
                     "deviceId": cam.device_id,
@@ -269,6 +313,7 @@ class AiPortService:
                         cam.audio_vad_task is not None and not cam.audio_vad_task.done()
                     ),
                     "audioEventsEmitted": cam.audio_events_emitted,
+                    "facesDetected": cam.faces_detected,
                 }
                 for cam in self._cameras.values()
             ],
@@ -280,6 +325,10 @@ class AiPortService:
             # Protect derives featureFlags.smartDetectAudioTypes from this list (AUDIO_TYPES),
             # which unlocks speech detection and native Speech-to-Text for the paired camera.
             smart_detect.append("alrmSpeak")
+        if self.native_faces_enabled:
+            # Protect excludes AI-Port-paired cameras from AI Key Legacy Camera Enhancement and
+            # instead expects "face" tracks in this device's own EventSmartDetect stream.
+            smart_detect.append("face")
         return {
             "smartDetect": smart_detect,
             "motionDetect": ["enhanced", "stable"],
@@ -880,6 +929,12 @@ class AiPortService:
         if fn in {"UpdateSmartDetectSettings", "ChangeSmartDetectSettings"}:
             return self._handle_smart_detect_settings(payload)
 
+        if fn == "UpdateFaceDBRequest":
+            # Protect pushes Known Faces DB changes to face-capable devices. Matching/naming lives
+            # in Protect's ubnt_ai_daemon (we only publish embeddings), so just acknowledge it.
+            LOG.debug("AI Port acknowledged UpdateFaceDBRequest")
+            return {"status": "ok"}
+
         if fn == "UpdateUsernamePassword":
             user = payload.get("username")
             pw = payload.get("password")
@@ -1207,7 +1262,10 @@ class AiPortService:
             if obj_types is None:
                 obj_types = payload.get("enableSmartDetect")
             if isinstance(obj_types, list):
-                allowed = {str(t) for t in obj_types if str(t) in {"person", "vehicle", "animal"}}
+                supported = (
+                    SMART_DETECT_TYPES | {"face"} if self.native_faces_enabled else SMART_DETECT_TYPES
+                )
+                allowed = {str(t) for t in obj_types if str(t) in supported}
                 cam.enabled_types = allowed
                 if cam.tracker is not None:
                     cam.tracker.allowed_types = set(allowed)
@@ -1501,6 +1559,37 @@ class AiPortService:
                 await cam.analyzer_task
             cam.analyzer_task = None
 
+    async def _maybe_scan_faces(
+        self, cam: PairedCameraState, dets: list[Any], frame: bytes, now_mono: float
+    ) -> list[DetectedFace] | None:
+        """Throttled native face extraction while a person is visible (shared FaceRecognizer)."""
+        recognizer = self.face_recognizer
+        if (
+            recognizer is None
+            or not self.native_faces_enabled
+            or not recognizer.ready
+            or "face" not in cam.enabled_types
+            or cam.tracker is None
+        ):
+            return None
+        regions = person_face_regions(dets)
+        if not regions:
+            return None
+        if now_mono - cam.last_face_scan < FACE_SCAN_INTERVAL_S:
+            return None
+        if not cam.tracker.needs_face_scan():
+            return None  # every visible person already has a sharp frontal face this event
+        cam.last_face_scan = now_mono
+        try:
+            faces = await asyncio.to_thread(recognizer.detect_faces_in_frame, frame, regions)
+        except Exception as exc:
+            LOG.debug("AI Port face scan failed for %s: %s", cam.device_id, exc)
+            return None
+        if faces:
+            cam.faces_detected += len(faces)
+            self.total_faces += len(faces)
+        return faces
+
     async def _analyze_camera_loop(self, cam: PairedCameraState) -> None:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
         backoff = 1.0
@@ -1589,6 +1678,7 @@ class AiPortService:
                         last_forced_infer = now_mono
 
                         dets = await self.detector.detect(frame)
+                        faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
                         if cam.relay is not None:
                             wall_ms, stream_ms = cam.relay.current_clocks()
                         else:
@@ -1601,6 +1691,7 @@ class AiPortService:
                             wall_ms=wall_ms,
                             stream_ms=stream_ms,
                             box_motion_fn=motion_gate.box_has_motion,
+                            faces=faces,
                         )
                         for ev_payload in events:
                             await self._send_msg("EventSmartDetect", ev_payload)

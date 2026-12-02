@@ -279,6 +279,7 @@ class KeystoneRuntime:
             self.aiport = AiPortService(
                 self.config,
                 expected_fingerprint=control_fp,
+                face_recognizer=self.faces,  # shared instance: zero duplicate model RAM
             )
             await self.aiport.start()
 

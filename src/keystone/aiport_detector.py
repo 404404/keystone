@@ -8,7 +8,7 @@ import logging
 import math
 import urllib.request
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -18,6 +18,8 @@ import numpy as np
 from PIL import Image
 
 from .brand import USER_AGENT
+from .face import DetectedFace
+from .native_face import build_face_track_attributes, face_mask, link_person_tracker
 
 LOG = logging.getLogger(__name__)
 
@@ -738,6 +740,23 @@ class _Track:
     loitering: dict[int, int] = field(default_factory=dict)
     loiter_hit: set[int] = field(default_factory=set)
     idle_since_ms: int = 0
+    # Native Protect face linked to this person track (best quality face seen during the event)
+    face: DetectedFace | None = None
+    face_tracker_id: int = 0
+    face_first_ms: int = 0
+    face_best_wall_ms: int = 0
+    face_best_stream_ms: int = 0
+    face_seen_ms: int = 0
+    face_box_1000: tuple[int, int, int, int] = (0, 0, 0, 0)  # latest face box (live descriptors)
+
+    def reset_face(self) -> None:
+        self.face = None
+        self.face_tracker_id = 0
+        self.face_first_ms = 0
+        self.face_best_wall_ms = 0
+        self.face_best_stream_ms = 0
+        self.face_seen_ms = 0
+        self.face_box_1000 = (0, 0, 0, 0)
 
     def reset_geometry(self) -> None:
         self.line_side.clear()
@@ -777,6 +796,7 @@ class SmartDetectTracker:
     loiter_zones: list[SmartLoiterZone] = field(default_factory=list)
     line_hysteresis: float = 6.0  # 0..1000 units an anchor must clear the line by to commit a side
     line_cooldown_ms: int = 1_500  # per-track per-line minimum gap between counted crossings
+    face_good_quality: int = 90  # stop re-scanning a person once its face reaches this qualityScore
 
     _next_id: int = 1000
     _tracks: dict[int, _Track] = field(default_factory=dict)
@@ -827,6 +847,54 @@ class SmartDetectTracker:
     @property
     def active(self) -> bool:
         return self._event_open or any(not tr.stationary for tr in self._tracks.values())
+
+    def needs_face_scan(self) -> bool:
+        """False once every moving person track already holds a sharp, frontal face."""
+        persons = [
+            tr for tr in self._tracks.values() if tr.object_type == "person" and not tr.stationary
+        ]
+        if not persons:
+            return True  # a person in this frame may not be tracked yet
+        return any(
+            tr.face is None or tr.face.quality_score < self.face_good_quality for tr in persons
+        )
+
+    def _attach_faces(
+        self,
+        faces: Sequence[DetectedFace],
+        matched_tids: set[int],
+        *,
+        wall_ms: int,
+        stream_ms: int,
+    ) -> None:
+        """Link this frame's faces to the person tracks that unambiguously contain them."""
+        persons = [
+            tr
+            for tid, tr in self._tracks.items()
+            if tid in matched_tids and tr.object_type == "person" and not tr.stationary
+        ]
+        if not persons:
+            return
+        boxes = [(wall_ms, tr.tracker_id, tr.box_1000) for tr in persons]
+        by_tid = {tr.tracker_id: tr for tr in persons}
+        for face in faces:
+            if face.embedding is None:
+                continue
+            tid = link_person_tracker(face.box_1000(), wall_ms, boxes)
+            tr = by_tid.get(tid) if tid is not None else None
+            if tr is None:
+                continue
+            tr.face_seen_ms = wall_ms
+            tr.face_box_1000 = face.box_1000()
+            if tr.face is None:
+                tr.face_tracker_id = self._next_id
+                self._next_id += 1
+                tr.face_first_ms = wall_ms
+            elif face.quality_score <= tr.face.quality_score:
+                continue
+            tr.face = face
+            tr.face_best_wall_ms = wall_ms
+            tr.face_best_stream_ms = stream_ms
 
     def seed_baseline(self, detections: list[Detection], *, wall_ms: int) -> None:
         """Seed pre-existing objects on startup as stationary so parked cars do not alert on restart."""
@@ -1088,8 +1156,13 @@ class SmartDetectTracker:
         wall_ms: int,
         stream_ms: int,
         box_motion_fn: Callable[[tuple[float, float, float, float]], bool] | None = None,
+        faces: Sequence[DetectedFace] | None = None,
     ) -> list[dict[str, Any]]:
-        """Process one frame's detections; returns 0..2 EventSmartDetect payload dicts."""
+        """Process one frame's detections; returns 0..2 EventSmartDetect payload dicts.
+
+        ``faces`` (optional) are native Protect face observations for this same frame; each is
+        linked to the person track containing it and reported as an ``objectType: "face"`` track.
+        """
         filtered: list[tuple[Detection, list[int]]] = []
         for d in detections:
             zids = self._matching_zones(d)
@@ -1147,6 +1220,7 @@ class SmartDetectTracker:
                             tr.best_box_1000 = det.box_1000
                             tr.best_frame_bytes = frame_bytes
                             tr.reset_geometry()
+                            tr.reset_face()
                             self._observe_geometry(tr, wall_ms)
                             self._tracks[new_tid] = tr
                             matched_tids.add(new_tid)
@@ -1243,6 +1317,9 @@ class SmartDetectTracker:
         for tid in expired:
             del self._tracks[tid]
 
+        if faces:
+            self._attach_faces(faces, matched_tids, wall_ms=wall_ms, stream_ms=stream_ms)
+
         self._apply_line_and_loiter_triggers(wall_ms)
         urgent = self._line_loiter_changed()
 
@@ -1271,6 +1348,7 @@ class SmartDetectTracker:
             # Reset best-snapshot state on surviving tracks so the new event never reuses old snapshots
             for tr in confirmed_active:
                 tr.first_seen_ms = wall_ms
+                tr.reset_face()  # a new event publishes a fresh face track
                 if tr.tracker_id in matched_tids:
                     tr.best_conf = tr.confidence
                     tr.best_wall_ms = wall_ms
@@ -1337,6 +1415,47 @@ class SmartDetectTracker:
             "zones": self._desc_zones(tr),
         }
 
+    def _face_descriptor(self, tr: _Track, wall_ms: int, *, use_best: bool = False) -> dict[str, Any] | None:
+        """``objectType: "face"`` descriptor for the face linked to person track ``tr``."""
+        face = tr.face
+        if face is None or not tr.face_tracker_id:
+            return None
+        if not use_best and wall_ms - tr.face_seen_ms > self.leave_grace_ms:
+            return None  # face no longer visible; the person descriptor carries on alone
+        box = face.box_1000() if use_best else tr.face_box_1000
+        conf_int = max(1, min(99, round(face.score * 100)))
+        return {
+            "attributes": {"color": None, "faceMask": face_mask(face.score), "vehicleType": None},
+            "confidenceLevel": conf_int,
+            "coord": [int(v) for v in box],
+            "coord3d": [-1, -1],
+            "depth": None,
+            "duration": max(500, wall_ms - tr.face_first_ms),
+            "firstShownTimeMs": tr.face_first_ms,
+            "idleSinceTimeMs": 0,
+            "intelligenceZones": [],
+            "licensePlate": None,
+            "lines": [],
+            "loiterZones": [],
+            "matchedId": None,
+            "name": "",
+            "objectType": "face",
+            "speed": None,
+            "stationary": False,
+            "timestamp": tr.face_best_wall_ms if use_best else wall_ms,
+            "trackerID": int(tr.face_tracker_id),
+            "zones": self._desc_zones(tr),
+        }
+
+    def _descriptors(self, tracks: list[_Track], wall_ms: int, *, use_best: bool = False) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for tr in tracks:
+            out.append(self._descriptor(tr, wall_ms, use_best=use_best))
+            face_desc = self._face_descriptor(tr, wall_ms, use_best=use_best)
+            if face_desc is not None:
+                out.append(face_desc)
+        return out
+
     def _zones_status(self, tracks: list[_Track], edge_type: str, *, use_best: bool = False) -> dict[str, Any]:
         per_zone: dict[int, int] = {}
         for tr in tracks:
@@ -1364,7 +1483,7 @@ class SmartDetectTracker:
             "clockStream": stream_ms,
             "clockStreamRate": 1000,
             "edgeType": edge_type,
-            "descriptors": [self._descriptor(tr, wall_ms) for tr in tracks],
+            "descriptors": self._descriptors(tracks, wall_ms),
             "zonesStatus": self._zones_status(tracks, edge_type),
             "linesStatus": self._lines_status(final=False),
             "loiterZonesStatus": self._loiter_zones_status(final=False),
@@ -1424,6 +1543,7 @@ class SmartDetectTracker:
             if tr.object_type == "vehicle" and tr.vehicle_type:
                 entry["vehicleType"] = {"confidence": conf_int, "val": tr.vehicle_type}
             attr_map[str(tr.tracker_id)] = entry
+            self._add_face_leave_entries(tr, entry, snaps, attr_map)
 
         return {
             "deviceID": self.device_id,
@@ -1431,7 +1551,7 @@ class SmartDetectTracker:
             "clockStream": stream_ms,
             "clockStreamRate": 1000,
             "edgeType": "leave",
-            "descriptors": [self._descriptor(tr, wall_ms, use_best=True) for tr in ranked],
+            "descriptors": self._descriptors(ranked, wall_ms, use_best=True),
             "zonesStatus": self._zones_status(ranked, "leave", use_best=True),
             "linesStatus": self._lines_status(final=True),
             "loiterZonesStatus": self._loiter_zones_status(final=True),
@@ -1443,3 +1563,45 @@ class SmartDetectTracker:
             "smartDetectSnapshotFullFoVHeight": full_fov_h,
             "trackerIDAttrMap": attr_map or None,
         }
+
+    def _add_face_leave_entries(
+        self,
+        tr: _Track,
+        person_entry: dict[str, Any],
+        snaps: list[dict[str, Any]],
+        attr_map: dict[str, dict[str, Any]],
+    ) -> None:
+        """Square face crop snapshot + ``trackerIDAttrMap`` face entry for a linked person track."""
+        face = tr.face
+        if face is None or not tr.face_tracker_id or face.embedding is None:
+            return
+        try:
+            crop = face.crop_jpeg()
+            with Image.open(BytesIO(crop)) as im:
+                cw, ch = im.size
+            entry = build_face_track_attributes(
+                tr.face_tracker_id,
+                face,
+                linked_person_tracker_id=tr.tracker_id,
+                zones=self._desc_zones(tr),
+            )
+        except Exception as exc:  # a bad face must never drop the person leave event
+            LOG.warning("Skipping AI Port face track %s: %s", tr.face_tracker_id, exc)
+            return
+        fname = f"smartdetectsnap_face_{tr.face_tracker_id}_{tr.face_best_wall_ms}.jpg"
+        self.snapshots.put(fname, crop)
+        snaps.append(
+            {
+                "trackerID": int(tr.face_tracker_id),
+                "clockBestWall": tr.face_best_wall_ms,
+                "clockBestMonotonic": tr.face_best_stream_ms,
+                "smartDetectSnapshot": fname,
+                "smartDetectSnapshotType": "face",
+                "smartDetectSnapshotWidth": cw,
+                "smartDetectSnapshotHeight": ch,
+                "smartDetectHeatmap": "",
+                "boundingBox": [int(v) for v in face.box_1000()],
+            }
+        )
+        attr_map[str(tr.face_tracker_id)] = entry
+        person_entry["associatedFaceTrackerID"] = int(tr.face_tracker_id)

@@ -148,6 +148,10 @@ class FacesConfig:
     propagation_seconds: int = 90
     propagation_min_similarity: float = 0.85  # CLIP person-crop similarity to inherit a name (fail-safe)
     propagation_min_margin: float = 0.05
+    # Native UniFi Protect Face Recognition: AI Key supportFaceRecognition (legacy G4/G5 cameras)
+    # and AI Port "face" smart detections (paired ONVIF cameras), sharing the same SCRFD + ArcFace
+    # models. Works with an empty gallery: Protect's own Known Faces UI manages the names.
+    native_protect: bool = True
 
 
 @dataclass
@@ -527,6 +531,7 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("FACES_THREADS", cfg.faces, "threads", int),
         ("FACES_MIN_SIMILARITY", cfg.faces, "min_similarity", float),
         ("FACES_MIN_MARGIN", cfg.faces, "min_margin", float),
+        ("FACES_NATIVE_PROTECT", cfg.faces, "native_protect", _as_bool),
         ("ENHANCE_ENABLED", cfg.enhance, "enabled", _as_bool),
         ("ENHANCE_BACKEND", cfg.enhance, "backend", str),
         ("ENHANCE_MODEL_DIR", cfg.enhance, "model_dir", str),

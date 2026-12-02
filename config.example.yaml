@@ -108,6 +108,11 @@ faces:
   propagate: true                   # Carry recognized names to other cameras (strict CLIP guard)
   propagation_seconds: 90
   propagation_min_similarity: 0.85
+  # Native Protect Face Recognition (Protect Faces / Known Faces), reusing the same models (no
+  # extra RAM). AI Key: advertises supportFaceRecognition for legacy G4/G5 cameras (enable
+  # Legacy Camera Enhancement -> Face Recognition in Protect). AI Port: adds "face" smart
+  # detections for paired ONVIF cameras. Works with an empty gallery. Env: KEYSTONE_FACES_NATIVE_PROTECT
+  native_protect: true
 
 enhance:
   # Native Protect "Face Image Enhancement" (supportFaceEnhancement / enhanceImage). Protect sends
