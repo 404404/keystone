@@ -70,7 +70,12 @@ embeddings:
   lazy_text_model: true             # Load the CLIP text encoder on the first Find Anything / reverify query
   text_model_idle_unload_seconds: 0 # >0 frees the idle text encoder again (reloads in <1s on next query)
   threads: 4
+  # Retroactive processing (Protect 7.3.74+): opt-in backfill of Find Anything embeddings for
+  # events recorded before Keystone was adopted. Protect then sends historical events in batches
+  # of up to 50; this can take hours on large NVRs. Live events always run first.
   retroactive_processing: false
+  retroactive_max_queued: 32        # Retroactive events held at once (separate from max_queue_size)
+  retroactive_batch_delay_ms: 0     # Pause after each retroactive event (e.g. 200 on low-power hosts)
   max_objects_per_event: 8
 
 # Optional local face recognition (SCRFD + 512-dim ArcFace). Disabled by default.

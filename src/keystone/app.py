@@ -94,6 +94,11 @@ class KeystoneRuntime:
                 "enabled": self.config.embeddings.enabled,
                 "backend": self.config.embeddings.backend,
                 "provider": getattr(self.embedder, "active_provider", "ready"),
+                "retroactiveProcessing": bool(
+                    self.control.retroactive_enabled if self.control else False
+                ),
+                "retroactiveMaxQueued": self.config.embeddings.retroactive_max_queued,
+                "retroactiveBatchDelayMs": self.config.embeddings.retroactive_batch_delay_ms,
                 **(self.embedder.status() if hasattr(self.embedder, "status") else {}),
             },
         }

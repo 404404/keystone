@@ -146,6 +146,25 @@ What each toggle does:
 
 ¹ onnxruntime 1.32 `CPUExecutionProvider`, 4 threads, measured per-process RSS. ² Estimates for the whole Keystone process, scaled from the measured CLIP savings; actual usage depends on camera count and detector.
 
+
+### Retroactive processing (backfilling Find Anything)
+
+Protect 7.3.74+ can ask an AI Key to index events that were recorded before it was adopted. Keystone supports this, but it is **off by default** (`embeddings.retroactive_processing: false`) so existing installs don't start an unexpected multi-hour backfill. To turn it on, set `embeddings.retroactive_processing: true` (env `KEYSTONE_EMBEDDINGS_RETROACTIVE=true`, CLIP backend required) and restart Keystone. Protect will then:
+
+1. see `supportRetroactiveProcessing` in the AI Key's feature flags,
+2. send historical events in batches (`recognizeKeyFrames`, `ramType: multipleImages`), each with the stored detection thumbnails for that event,
+3. mark each event done once Keystone posts its CLIP embeddings back.
+
+How Keystone keeps this from getting in the way:
+
+- **Live events always come first.** Retroactive jobs have their own queue (`embeddings.retroactive_max_queued`, default `32`), separate from the live queue (`max_queue_size`). A backfill can never fill the live queue or cause a live event to be rejected. Workers only take a retroactive job when no live job is waiting, and at most one retroactive job runs at a time.
+- **Protect is paced, not refused.** `getTaskQueueInfo` reports `UI_TASK_NUM` so that Protect's batch budget (50 per AI Key, minus `UI_TASK_NUM`) equals the free retroactive slots. While live jobs are waiting it reports the full budget, so Protect pauses the backfill and checks again 10 seconds later. `UI_AUTO_RAM` always reports the real backlog.
+- **Pruned thumbnails don't fail the event.** Each thumbnail is fetched on its own. A missing (`404`/`410`), unreadable or corrupt thumbnail is skipped and the rest are still indexed. The callback is always sent, even when nothing could be indexed, so Protect never retries the same event forever.
+- **Batched CLIP inference.** All thumbnails for an event go through one vision forward pass instead of one pass per thumbnail.
+- **`embeddings.retroactive_batch_delay_ms`** (default `0`, env `KEYSTONE_EMBEDDINGS_RETROACTIVE_BATCH_DELAY_MS`): pause after each retroactive event. Try `200`–`500` on Raspberry Pi / N100 class hosts to keep CPU headroom during long backfills.
+
+Progress shows in `/api/status` (`worker.retroactiveQueued`, `retroactiveCompleted`, `retroactiveFailed`, `retroactiveImagesIndexed`, `retroactiveImagesSkipped`) and on the status page's Job Queue card.
+
 ---
 
 ## Under the hood (Technical details)

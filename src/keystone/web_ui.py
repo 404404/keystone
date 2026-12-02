@@ -28,6 +28,15 @@ def _render_dashboard(status: dict[str, Any], events: list[dict[str, Any]]) -> s
     ap = status.get("aiport", {})
     fc = status.get("faces", {})
 
+    retro_line = ""
+    if emb.get("retroactiveProcessing") or int(wrk.get("retroactiveCompleted", 0)):
+        retro_line = (
+            f'<div class="muted">Retroactive: {int(wrk.get("retroactiveQueued", 0))} queued &middot; '
+            f'{int(wrk.get("retroactiveCompleted", 0))} events / '
+            f'{int(wrk.get("retroactiveImagesIndexed", 0))} thumbnails indexed &middot; '
+            f'{int(wrk.get("retroactiveFailed", 0))} err</div>'
+        )
+
     def badge(ok: bool, yes: str = "ONLINE", no: str = "WAITING") -> str:
         cls = "ok" if ok else "warn"
         return f'<span class="badge {cls}">{html.escape(yes if ok else no)}</span>'
@@ -148,7 +157,7 @@ def _render_dashboard(status: dict[str, Any], events: list[dict[str, Any]]) -> s
     <div class="card">
       <h2>Job Queue</h2>
       <div class="val">{int(wrk.get('completed', 0))} done / {int(wrk.get('failed', 0))} err</div>
-      <div class="muted" style="margin-top:6px">Active: {int(wrk.get('active', 0))} &middot; Queued: {int(wrk.get('queued', 0))}</div>
+      <div class="muted" style="margin-top:6px">Active: {int(wrk.get('active', 0))} &middot; Queued: {int(wrk.get('queued', 0))}</div>{retro_line}
     </div>
     {aiport_card}
     {faces_card}
