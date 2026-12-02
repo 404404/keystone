@@ -146,9 +146,9 @@ class KeystoneRuntime:
             if text_prov is not None:
                 active["embeddingsText"] = str(text_prov)
         if self.aiport is not None:
-            active["aiportDetector"] = str(
-                getattr(self.aiport.detector, "active_provider", "unloaded")
-            )
+            det = getattr(self.aiport, "detector", None)
+            if det is not None:
+                active["aiportDetector"] = str(getattr(det, "active_provider", "unloaded"))
         if self.faces is not None:
             active["faceDetector"] = str(
                 getattr(self.faces.analyzer, "detector_provider", "unloaded")

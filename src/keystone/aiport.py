@@ -1604,25 +1604,38 @@ class AiPortService:
                 payload.get("eventId"),
                 payload.get("leveldB", 0.0),
             )
-            if payload.get("alrmSpeak") == "enter":
+            entered = [
+                audio_type
+                for audio_type in ALL_PROTECT_AUDIO_TYPES
+                if payload.get(audio_type) == "enter"
+            ]
+            if entered:
                 cam_name = self._camera_name(cam.device_id) or cam.device_id
                 level_db = payload.get("leveldB")
-                level_suffix = f" ({level_db:.1f} dB)" if isinstance(level_db, (int, float)) else ""
-                append_activity(
-                    self.recent_activity,
-                    {
-                        "kind": "audio",
-                        "source": "aiport",
-                        "cameraId": cam.device_id,
-                        "cameraName": cam_name,
-                        "eventId": str(payload.get("eventId") or ""),
-                        "audioType": "alrmSpeak",
-                        "leveldB": round(float(level_db), 1)
-                        if isinstance(level_db, (int, float))
-                        else None,
-                        "description": f"Speech detected via Silero VAD{level_suffix}",
-                    },
+                level_suffix = (
+                    f" ({level_db:.1f} dB)" if isinstance(level_db, (int, float)) else ""
                 )
+                for audio_type in entered:
+                    desc = (
+                        f"Speech detected via Silero VAD{level_suffix}"
+                        if audio_type == "alrmSpeak"
+                        else f"Smart audio {audio_type} detected via YAMNet{level_suffix}"
+                    )
+                    append_activity(
+                        self.recent_activity,
+                        {
+                            "kind": "audio",
+                            "source": "aiport",
+                            "cameraId": cam.device_id,
+                            "cameraName": cam_name,
+                            "eventId": str(payload.get("eventId") or ""),
+                            "audioType": audio_type,
+                            "leveldB": round(float(level_db), 1)
+                            if isinstance(level_db, (int, float))
+                            else None,
+                            "description": desc,
+                        },
+                    )
 
     async def _flush_audio_leave(self, cam: PairedCameraState) -> None:
         tracker = cam.audio_tracker
@@ -2032,11 +2045,27 @@ class AiPortService:
         if arrivals:
             cam.packages_detected += len(arrivals)
             self.total_packages += len(arrivals)
+            best_conf = max(d.confidence for d in arrivals)
+            cam_name = self._camera_name(cam.device_id) or cam.device_id
+            append_activity(
+                self.recent_activity,
+                {
+                    "kind": "package",
+                    "source": "aiport",
+                    "cameraId": cam.device_id,
+                    "cameraName": cam_name,
+                    "count": len(arrivals),
+                    "confidence": round(best_conf, 3),
+                    "description": (
+                        f"D-FINE detected {len(arrivals)} package(s) ({round(best_conf * 100)}%)"
+                    ),
+                },
+            )
             LOG.info(
                 "AI Port package arrival cam=%s count=%d bestConf=%.2f",
                 cam.device_id,
                 len(arrivals),
-                max(d.confidence for d in arrivals),
+                best_conf,
             )
         return arrivals
 
