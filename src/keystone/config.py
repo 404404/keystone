@@ -110,7 +110,12 @@ class EmbeddingsConfig:
     threads: int = 4
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "nomic-embed-text"
+    # Opt-in: lets Protect 7.3.74+ backfill Find Anything embeddings for historical events.
     retroactive_processing: bool = False
+    # Max retroactive (multipleImages) jobs held at once; live jobs use a separate queue.
+    retroactive_max_queued: int = 32
+    # Optional pause after each retroactive event so low-power hosts keep CPU headroom.
+    retroactive_batch_delay_ms: int = 0
     reverification: bool = True
     max_objects_per_event: int = 8
 
@@ -241,6 +246,18 @@ class Config:
         if idle < 0:
             raise ValueError("embeddings.text_model_idle_unload_seconds must be >= 0")
         self.embeddings.text_model_idle_unload_seconds = idle
+        if isinstance(self.embeddings.retroactive_processing, str):
+            self.embeddings.retroactive_processing = _as_bool(
+                self.embeddings.retroactive_processing
+            )
+        retro_cap = int(self.embeddings.retroactive_max_queued)
+        if retro_cap < 1:
+            raise ValueError("embeddings.retroactive_max_queued must be >= 1")
+        self.embeddings.retroactive_max_queued = retro_cap
+        retro_delay = int(self.embeddings.retroactive_batch_delay_ms or 0)
+        if retro_delay < 0:
+            raise ValueError("embeddings.retroactive_batch_delay_ms must be >= 0")
+        self.embeddings.retroactive_batch_delay_ms = retro_delay
         width = int(self.aiport.analyze_max_width)
         if width < MIN_ANALYZE_WIDTH:
             raise ValueError(
@@ -363,6 +380,18 @@ def load_config(config_path: str | Path | None = None) -> Config:
             int,
         ),
         ("EMBEDDINGS_RETROACTIVE", cfg.embeddings, "retroactive_processing", _as_bool),
+        (
+            "EMBEDDINGS_RETROACTIVE_MAX_QUEUED",
+            cfg.embeddings,
+            "retroactive_max_queued",
+            int,
+        ),
+        (
+            "EMBEDDINGS_RETROACTIVE_BATCH_DELAY_MS",
+            cfg.embeddings,
+            "retroactive_batch_delay_ms",
+            int,
+        ),
         ("FACES_ENABLED", cfg.faces, "enabled", _as_bool),
         ("FACES_GALLERY_DIR", cfg.faces, "gallery_dir", str),
         ("FACES_MODEL_DIR", cfg.faces, "model_dir", str),

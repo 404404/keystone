@@ -44,6 +44,8 @@ _CLIP_CONTEXT = 77
 _CLIP_SIZE = 224
 _CLIP_MEAN = np.array((0.48145466, 0.4578275, 0.40821073), dtype=np.float32)
 _CLIP_STD = np.array((0.26862954, 0.26130258, 0.27577711), dtype=np.float32)
+# Upper bound on images per vision forward pass in embed_images_batch (bounds peak RAM).
+_CLIP_MAX_BATCH = 16
 
 # embeddings.quantization -> ONNX filename suffix in the Xenova/clip-vit-large-patch14 repo.
 # Benchmarked on onnxruntime CPUExecutionProvider (see README "Resource tuning"):
@@ -96,6 +98,16 @@ class Embedder(Protocol):
         self, image_bytes: bytes, regions: list[tuple[float, float, float, float]]
     ) -> list[list[float]]: ...
     async def close(self) -> None: ...
+
+
+class BatchImageEmbedder(Protocol):
+    """Optional extension: whole-image embeddings for many images in one forward pass.
+
+    Returns one entry per input, in order; None marks an image that could not be decoded.
+    Callers must fall back to Embedder.embed_image_crops when an embedder lacks this method.
+    """
+
+    async def embed_images_batch(self, images: list[bytes]) -> list[list[float] | None]: ...
 
 
 def l2_normalize(values: Any, expected_dim: int = CLIP_DIM) -> list[float]:
@@ -357,6 +369,32 @@ class ClipOnnxEmbedder:
         batch = np.stack(tensors).astype(np.float32)
         embeds = self._vision_sess.run(["image_embeds"], {"pixel_values": batch})[0]
         return [l2_normalize(row.tolist(), CLIP_DIM) for row in embeds]
+
+    def _encode_images_sync(self, images: list[bytes]) -> list[list[float] | None]:
+        """Embed whole images in batched forward passes; undecodable images map to None."""
+        tensors: list[np.ndarray] = []
+        slots: list[int] = []
+        for idx, data in enumerate(images):
+            try:
+                with Image.open(BytesIO(data)) as img:
+                    img.load()
+                    tensors.append(preprocess_clip_image(img))
+                slots.append(idx)
+            except Exception as exc:  # PIL raises many types for truncated/corrupt bytes
+                LOG.debug("Skipping undecodable image #%d (%d bytes): %s", idx, len(data), exc)
+        out: list[list[float] | None] = [None] * len(images)
+        for start in range(0, len(tensors), _CLIP_MAX_BATCH):
+            batch = np.stack(tensors[start : start + _CLIP_MAX_BATCH]).astype(np.float32)
+            embeds = self._vision_sess.run(["image_embeds"], {"pixel_values": batch})[0]
+            for offset, row in enumerate(embeds):
+                out[slots[start + offset]] = l2_normalize(row.tolist(), CLIP_DIM)
+        return out
+
+    async def embed_images_batch(self, images: list[bytes]) -> list[list[float] | None]:
+        if not images:
+            return []
+        await self.prepare()
+        return await asyncio.to_thread(self._encode_images_sync, images)
 
     async def embed_text(self, text: str) -> list[float]:
         sess = await self._acquire_text_session()

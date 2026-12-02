@@ -49,6 +49,32 @@ _QUEUE_FIELDS = (
     "UI_TASK_NUM",
 )
 
+# Protect 7.3.74 runRetroactiveProcessing dispatches min(remaining, 50 * aiprocessors -
+# UI_TASK_NUM) multipleImages jobs per batch and waits 10s whenever that budget is <= 0.
+PROTECT_RETRO_BUDGET_PER_PROCESSOR = 50
+
+
+def build_task_queue_info(counts: dict[str, int], *, retroactive_enabled: bool) -> dict[str, int]:
+    """Answer getTaskQueueInfo from WorkerService.status() counters.
+
+    UI_AUTO_RAM is the true backlog (queued + running). UI_TASK_NUM is what Protect subtracts
+    from its retroactive budget, so with retroactive processing on it is raised until
+    ``50 - UI_TASK_NUM`` equals the free retroactive slots: Protect's next batch then fits in
+    the retroactive queue exactly instead of being rejected. While live jobs are waiting it
+    reports the full budget, so Protect pauses the backfill (10s re-poll) until they drain.
+    """
+    backlog = int(counts.get("queued", 0)) + int(counts.get("active", 0))
+    task_num = backlog
+    if retroactive_enabled and "retroactiveCapacity" in counts:
+        free = max(0, int(counts["retroactiveCapacity"]) - int(counts.get("retroactiveQueued", 0)))
+        if int(counts.get("liveQueued", 0)) > 0:
+            free = 0
+        task_num = max(backlog, PROTECT_RETRO_BUDGET_PER_PROCESSOR - free)
+    out = dict.fromkeys(_QUEUE_FIELDS, 0)
+    out["UI_AUTO_RAM"] = backlog
+    out["UI_TASK_NUM"] = task_num
+    return out
+
 
 class CommandError(Exception):
     def __init__(self, code: int, message: str) -> None:
@@ -160,6 +186,11 @@ class ControlService:
         self.store.state["credential"] = hash_password_sync(username, new_password)
         self.store.save()
 
+    @property
+    def retroactive_enabled(self) -> bool:
+        emb = self.config.embeddings
+        return bool(emb.enabled and emb.backend.lower() == "clip" and emb.retroactive_processing)
+
     def get_info(self) -> dict[str, Any]:
         vision_on = self.config.vision.provider.lower() != "disabled" and bool(self.config.vision.model)
         emb_on = self.config.embeddings.enabled
@@ -169,7 +200,7 @@ class ControlService:
             "supportRecognizeAnything": {"enabled": emb_on or vision_on, "version": "v1"},
             "supportImageSearch": {"enabled": clip_on, "version": "v1"},
             "supportRetroactiveProcessing": {
-                "enabled": clip_on and self.config.embeddings.retroactive_processing,
+                "enabled": self.retroactive_enabled,
                 "version": "v1",
             },
             "supportFaceEnhancement": {"enabled": False, "version": "v1"},
@@ -497,12 +528,9 @@ class ControlService:
             return self.get_info()
 
         if action == "getTaskQueueInfo":
-            counts = self.queue_status()
-            active_total = int(counts.get("queued", 0)) + int(counts.get("active", 0))
-            out = dict.fromkeys(_QUEUE_FIELDS, 0)
-            out["UI_AUTO_RAM"] = active_total
-            out["UI_TASK_NUM"] = active_total
-            return out
+            return build_task_queue_info(
+                self.queue_status(), retroactive_enabled=self.retroactive_enabled
+            )
 
         if action == "setConsoleInfo":
             controller_info = body.get("controller")

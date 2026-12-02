@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
 from PIL import Image
@@ -129,6 +129,74 @@ _VERIFY_PROMPTS = {
     "package": "a photo of a parcel or cardboard package",
     "background": "a photo of an empty scene with no person, vehicle or animal",
 }
+# Execution budget for one retroactive event, measured from dequeue (not admission) so a
+# backlog behind live work never silently expires without the callback Protect waits for.
+_RETRO_EXEC_BUDGET_S = 300.0
+# Concurrent thumbnail downloads per retroactive event.
+_RETRO_FETCH_CONCURRENCY = 4
+# Protect smart-detect attribute keys worth turning into RAM tags (color, vehicle type, ...).
+_RETRO_ATTR_KEY_RE = re.compile(
+    r"colou?r|type|make|brand|model|carrier|clothing|accessor", re.IGNORECASE
+)
+_RETRO_ATTR_VALUE_KEYS = ("val", "value", "name", "label")
+
+
+class MediaFetchError(RuntimeError):
+    """Non-200 response from Protect's media/callback host, carrying the HTTP status."""
+
+    def __init__(self, path: str, status: int) -> None:
+        super().__init__(f"Protect media GET {path} returned HTTP {status}")
+        self.path = path
+        self.status = status
+
+
+def _attr_value(raw: Any) -> str | None:
+    """Pull a string label from a Protect attribute value ("red" or {"val": "red", ...})."""
+    if isinstance(raw, str):
+        return raw.strip() or None
+    if isinstance(raw, dict):
+        conf = raw.get("confidence")
+        if isinstance(conf, (int, float)) and not isinstance(conf, bool):
+            # Protect reports 0-100; tolerate 0-1 floats too. Drop low-confidence guesses.
+            pct = conf * 100.0 if conf <= 1.0 else float(conf)
+            if pct < 50.0:
+                return None
+        for key in _RETRO_ATTR_VALUE_KEYS:
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def protect_attributes_to_tag_inputs(attributes: Any) -> dict[str, Any]:
+    """Flatten Protect thumbnail attributes into the {key: str | [str]} shape map_event_tags reads.
+
+    Only color / type / make style keys are kept; identifiers, plates, zones and confidences
+    are dropped so they can never leak into RAM tags.
+    """
+    if not isinstance(attributes, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key, raw in attributes.items():
+        if not isinstance(key, str) or not _RETRO_ATTR_KEY_RE.search(key):
+            continue
+        if isinstance(raw, list):
+            vals = [v for v in (_attr_value(item) for item in raw) if v]
+            if vals:
+                out[key] = vals
+        else:
+            val = _attr_value(raw)
+            if val:
+                out[key] = val
+    return out
+
+
+def _as_tracker_id(raw: Any) -> int | None:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw
+
+
 _PRIORITY_ORDER = {
     "on_demand": 0,
     "reverify": 1,
@@ -522,9 +590,25 @@ class WorkerService:
         self.media_fingerprint = media_fingerprint
         self.faces = faces
 
+        # Live jobs (recognizeKeyFrames, describeImage, on_demand, reverify) and retroactive
+        # indexImages jobs use separate bounded queues: a retroactive burst can never take a
+        # live slot, and workers only drain the retroactive queue while the live queue is empty.
         self._queue: asyncio.PriorityQueue[_QueuedJob] = asyncio.PriorityQueue(
             maxsize=config.max_queue_size
         )
+        self._retro_queue: asyncio.Queue[_QueuedJob] = asyncio.Queue(
+            maxsize=max(1, int(config.embeddings.retroactive_max_queued))
+        )
+        self._work_ready = asyncio.Event()
+        # At most one retroactive job runs at a time so the remaining workers stay free for
+        # live events (worker_count >= 2).
+        self._retro_concurrency = 1
+        self.live_active = 0
+        self.retro_active = 0
+        self.retro_completed = 0
+        self.retro_failed = 0
+        self.retro_images_indexed = 0
+        self.retro_images_skipped = 0
         self._seq = itertools.count()
         self._tasks: list[asyncio.Task[None]] = []
         self._session: aiohttp.ClientSession | None = None
@@ -923,11 +1007,22 @@ class WorkerService:
         return urljoin(self.media_origin + "/", raw.lstrip("/"))
 
     def status(self) -> dict[str, int]:
+        live_queued = self._queue.qsize()
+        retro_queued = self._retro_queue.qsize()
         return {
-            "queued": self._queue.qsize(),
+            "queued": live_queued + retro_queued,
             "active": self.active,
             "completed": self.completed,
             "failed": self.failed,
+            "liveQueued": live_queued,
+            "liveActive": self.live_active,
+            "retroactiveQueued": retro_queued,
+            "retroactiveActive": self.retro_active,
+            "retroactiveCapacity": self._retro_queue.maxsize,
+            "retroactiveCompleted": self.retro_completed,
+            "retroactiveFailed": self.retro_failed,
+            "retroactiveImagesIndexed": self.retro_images_indexed,
+            "retroactiveImagesSkipped": self.retro_images_skipped,
         }
 
     async def start(self) -> None:
@@ -971,8 +1066,13 @@ class WorkerService:
                 op = "describeImage"
                 budget = 120.0
             elif ram_type == "multipleImages":
+                if (
+                    not self.config.embeddings.enabled
+                    or self.config.embeddings.backend.lower() != "clip"
+                ):
+                    raise ValueError("Retroactive processing requires CLIP embeddings")
                 op = "indexImages"
-                budget = 300.0
+                budget = _RETRO_EXEC_BUDGET_S
             else:
                 raise ValueError(f"Unsupported recognizeKeyFrames ramType={ram_type!r}")
             res_url = self._resolve_controller_url(
@@ -1016,23 +1116,59 @@ class WorkerService:
         else:
             raise ValueError(f"Unsupported worker command={cmd!r}")
 
-        if self._queue.full():
-            raise RuntimeError("Worker queue is full")
-        self._queue.put_nowait(job)
         cam_id, evt_id = _job_camera_event(job.payload)
-        LOG.info(
-            "Admitted %s (camera=%s event=%s queue=%d)",
-            job.operation,
-            cam_id,
-            evt_id,
-            self._queue.qsize(),
-        )
+        if job.operation == "indexImages":
+            if self._retro_queue.full():
+                raise RuntimeError("Retroactive queue is full")
+            self._retro_queue.put_nowait(job)
+            LOG.debug(
+                "Admitted indexImages (camera=%s event=%s retro_queue=%d/%d)",
+                cam_id,
+                evt_id,
+                self._retro_queue.qsize(),
+                self._retro_queue.maxsize,
+            )
+        else:
+            if self._queue.full():
+                raise RuntimeError("Worker queue is full")
+            self._queue.put_nowait(job)
+            LOG.info(
+                "Admitted %s (camera=%s event=%s queue=%d)",
+                job.operation,
+                cam_id,
+                evt_id,
+                self._queue.qsize(),
+            )
+        self._work_ready.set()
         return {"status": "queued", "operation": job.operation}
+
+    def _take_job(self) -> tuple[_QueuedJob, bool] | None:
+        """Pop the next runnable job: live first; retroactive only when no live job waits."""
+        if not self._queue.empty():
+            return self._queue.get_nowait(), False
+        if self.retro_active < self._retro_concurrency and not self._retro_queue.empty():
+            return self._retro_queue.get_nowait(), True
+        return None
+
+    async def _next_job(self) -> tuple[_QueuedJob, bool]:
+        while True:
+            taken = self._take_job()
+            if taken is not None:
+                return taken
+            # No await between the check above and clear(): wakeups cannot be lost.
+            self._work_ready.clear()
+            await self._work_ready.wait()
 
     async def _worker_loop(self) -> None:
         while True:
-            job = await self._queue.get()
+            job, is_retro = await self._next_job()
             self.active += 1
+            if is_retro:
+                self.retro_active += 1
+                job.deadline = time.monotonic() + _RETRO_EXEC_BUDGET_S
+            else:
+                self.live_active += 1
+            ok = False
             try:
                 remaining = job.deadline - time.monotonic()
                 if remaining <= 1.0:
@@ -1048,6 +1184,7 @@ class WorkerService:
                 async with asyncio.timeout(remaining):
                     await self._execute(job)
                 self.completed += 1
+                ok = True
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1062,7 +1199,24 @@ class WorkerService:
                 )
             finally:
                 self.active -= 1
-                self._queue.task_done()
+                if is_retro:
+                    if ok:
+                        self.retro_completed += 1
+                    else:
+                        self.retro_failed += 1
+                    try:
+                        delay_ms = int(self.config.embeddings.retroactive_batch_delay_ms or 0)
+                        if delay_ms > 0:
+                            # Keep the retroactive slot held while pausing so backfills are
+                            # paced; live jobs still run on the other workers meanwhile.
+                            await asyncio.sleep(delay_ms / 1000.0)
+                    finally:
+                        self.retro_active -= 1
+                        self._retro_queue.task_done()
+                        self._work_ready.set()
+                else:
+                    self.live_active -= 1
+                    self._queue.task_done()
 
     async def _fetch_bytes(self, url: str) -> bytes:
         assert self._session is not None
@@ -1079,7 +1233,7 @@ class WorkerService:
                 ) as resp:
                     if resp.status == 200:
                         return await resp.read()
-                    err = RuntimeError(f"Protect media GET {path} returned HTTP {resp.status}")
+                    err = MediaFetchError(path, resp.status)
                     retryable = (
                         (is_video_export and resp.status == 404)
                         or resp.status == 429
@@ -1641,42 +1795,175 @@ class WorkerService:
             vlm_result.description,
         )
 
+    def _retro_image_url(self, entry: dict[str, Any]) -> str | None:
+        """Thumbnail URL for a multipleImages entry: reqUrl if valid, else /image/<imageId>."""
+        req_url = entry.get("reqUrl")
+        if isinstance(req_url, str) and req_url.strip():
+            try:
+                return self._resolve_controller_url(req_url.strip())
+            except ValueError as exc:
+                LOG.warning("Ignoring retroactive reqUrl %r: %s", req_url, exc)
+        image_id = entry.get("imageId")
+        if isinstance(image_id, (str, int)) and not isinstance(image_id, bool) and str(image_id):
+            return self._resolve_controller_url(
+                f"/internal/aiprocessors/image/{quote(str(image_id), safe='')}"
+            )
+        return None
+
+    async def _fetch_thumbnail(self, url: str) -> bytes | None:
+        """Fetch one historical thumbnail; None (logged) when it is gone or unreachable."""
+        try:
+            data = await self._fetch_bytes(url)
+        except MediaFetchError as exc:
+            level = logging.DEBUG if exc.status in (404, 410) else logging.WARNING
+            LOG.log(level, "Skipping retroactive thumbnail %s: HTTP %d", exc.path, exc.status)
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.warning(
+                "Skipping retroactive thumbnail %s: %s", urlsplit(url).path, _format_exc(exc)
+            )
+            return None
+        if not data:
+            LOG.debug("Skipping empty retroactive thumbnail %s", urlsplit(url).path)
+            return None
+        return data
+
+    async def _embed_thumbnails(self, images: list[bytes]) -> list[list[float] | None]:
+        """Whole-image CLIP vectors, batched when the embedder supports it; None = unusable."""
+        batch_fn = getattr(self.embedder, "embed_images_batch", None)
+        if callable(batch_fn):
+            vectors = list(await batch_fn(images))
+            if len(vectors) != len(images):
+                raise RuntimeError(
+                    f"embed_images_batch returned {len(vectors)} vectors for {len(images)} images"
+                )
+            return vectors
+        out: list[list[float] | None] = []
+        for data in images:
+            try:
+                [vec] = await self.embedder.embed_image_crops(data, [(0.0, 0.0, 1.0, 1.0)])
+                out.append(vec)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.debug("Skipping unembeddable retroactive thumbnail: %s", _format_exc(exc))
+                out.append(None)
+        return out
+
     async def _run_index_images(self, job: _QueuedJob) -> None:
+        """Retroactive Find Anything indexing of one historical event (ramType=multipleImages).
+
+        Every usable thumbnail is fetched (in parallel) and embedded in one batched CLIP pass.
+        Missing, pruned (404/410) or corrupt thumbnails are skipped individually, and the
+        success callback is always posted, since Protect closes the task only on that callback.
+        """
         started = time.monotonic()
         body = job.payload
-        entries = body.get("images") or []
-        thumb_tags: list[dict[str, Any]] = []
-        for entry in entries[: self.config.embeddings.max_objects_per_event]:
-            if not isinstance(entry, dict) or not entry.get("imageId"):
+        camera_id = str(body.get("camera") or "")
+        event_id = str(body.get("event") or "")
+        try:
+            default_ts = int(body.get("start") or 0)
+        except (TypeError, ValueError):
+            default_ts = 0
+        raw_entries = body.get("images")
+        entries = raw_entries if isinstance(raw_entries, list) else []
+
+        candidates: list[tuple[str, int, int, dict[str, Any]]] = []
+        skipped = 0
+        for entry in entries:
+            if not isinstance(entry, dict):
+                skipped += 1
                 continue
-            img_url = self._resolve_controller_url(f"/internal/aiprocessors/image/{entry['imageId']}")
-            img_bytes = await self._fetch_bytes(img_url)
-            [vec] = await self.embedder.embed_image_crops(img_bytes, [(0.0, 0.0, 1.0, 1.0)])
+            tracker = _as_tracker_id(entry.get("trackerId"))
+            url = self._retro_image_url(entry) if tracker is not None else None
+            if tracker is None or url is None:
+                LOG.debug(
+                    "Skipping retroactive entry without valid trackerId/image (event=%s): %r",
+                    event_id,
+                    {k: entry.get(k) for k in ("imageId", "trackerId", "objectType")},
+                )
+                skipped += 1
+                continue
+            try:
+                key_ms = int(entry.get("keyMoment") or default_ts)
+            except (TypeError, ValueError):
+                key_ms = default_ts
+            candidates.append((url, tracker, key_ms, entry))
+
+        limit = max(0, int(self.config.embeddings.max_objects_per_event))
+        if len(candidates) > limit:
+            def _conf(item: tuple[str, int, int, dict[str, Any]]) -> float:
+                conf = item[3].get("confidence")
+                ok = isinstance(conf, (int, float)) and not isinstance(conf, bool)
+                return float(conf) if ok else 0.0
+
+            candidates = sorted(candidates, key=_conf, reverse=True)
+            skipped += len(candidates) - limit
+            candidates = candidates[:limit]
+
+        t_pre = time.monotonic()
+        fetch_sem = asyncio.Semaphore(_RETRO_FETCH_CONCURRENCY)
+
+        async def _bounded_fetch(url: str) -> bytes | None:
+            async with fetch_sem:
+                return await self._fetch_thumbnail(url)
+
+        fetched = await asyncio.gather(*(_bounded_fetch(c[0]) for c in candidates))
+        ready = [(c, data) for c, data in zip(candidates, fetched, strict=True) if data]
+        skipped += len(candidates) - len(ready)
+        pre_ms = round((time.monotonic() - t_pre) * 1000)
+
+        t_infer = time.monotonic()
+        vectors = await self._embed_thumbnails([data for _c, data in ready]) if ready else []
+        thumb_tags: list[dict[str, Any]] = []
+        for ((_url, tracker, key_ms, entry), _data), vec in zip(ready, vectors, strict=True):
+            if vec is None:
+                skipped += 1
+                continue
             obj_class = entry.get("objectType")
-            tags = self.vocab.map_event_tags(object_class=str(obj_class) if obj_class else None)
+            tags = self.vocab.map_event_tags(
+                attributes=protect_attributes_to_tag_inputs(entry.get("attributes")),
+                object_class=str(obj_class) if obj_class else None,
+            )
             thumb_tags.append(
                 {
-                    "keyMomentMs": int(entry.get("keyMoment", body.get("start", 0))),
+                    "keyMomentMs": key_ms,
                     "tags": tags,
-                    "trackerID": int(entry["trackerId"]),
+                    "trackerID": tracker,
                     "imgEmbed": [round(v, 6) for v in vec],
                 }
             )
+        infer_ms = round((time.monotonic() - t_infer) * 1000)
         elapsed_ms = round((time.monotonic() - started) * 1000)
         payload = {
-            "cameraId": str(body["camera"]),
-            "eventId": str(body["event"]),
+            "cameraId": camera_id,
+            "eventId": event_id,
             "description": "",
             "status": "success",
             "keyMomentsTags": [],
             "thumbnailTags": thumb_tags,
             "inferBoxMs": 0,
-            "inferTagMs": elapsed_ms,
+            "inferTagMs": infer_ms,
             "inferTxtMs": 0,
-            "preProcessMs": 0,
+            "preProcessMs": max(0, elapsed_ms - infer_ms),
             "timeElapsedMs": elapsed_ms,
         }
         await self._post_ram_callback(job.res_url, payload)
+        self.retro_images_indexed += len(thumb_tags)
+        self.retro_images_skipped += skipped
+        LOG.info(
+            "Retroactively indexed event=%s cam=%s: %d thumbnail(s), %d skipped in %dms "
+            "(fetch=%dms, embed=%dms)",
+            event_id or "?",
+            camera_id or "?",
+            len(thumb_tags),
+            skipped,
+            elapsed_ms,
+            pre_ms,
+            infer_ms,
+        )
 
     async def _run_on_demand(self, job: _QueuedJob) -> None:
         started = time.monotonic()
