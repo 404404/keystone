@@ -1,10 +1,11 @@
-"""AI Port speech detection: Silero VAD, SpeechEventTracker and EventSmartAudio wiring."""
+"""AI Port Smart Audio detection: Silero VAD, YAMNet ONNX, AudioEventTracker, EventSmartAudio & FLV audio retry."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -17,20 +18,57 @@ import keystone.aiport_audio as audio_mod
 from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_audio import (
     ALL_PROTECT_AUDIO_TYPES,
+    AUDIO_SETTINGS_KEY_MAP,
+    AUDIOSET_AIR_HORN,
+    AUDIOSET_ALARM,
+    AUDIOSET_AMBULANCE_SIREN,
+    AUDIOSET_BABY_CRY,
+    AUDIOSET_BARK,
+    AUDIOSET_BEEP,
+    AUDIOSET_CAR_ALARM,
+    AUDIOSET_CIVIL_SIREN,
+    AUDIOSET_DOG,
+    AUDIOSET_FIRE_ALARM,
+    AUDIOSET_FIRE_ENGINE_SIREN,
+    AUDIOSET_GLASS,
+    AUDIOSET_POLICE_SIREN,
+    AUDIOSET_SHATTER,
+    AUDIOSET_SIREN,
+    AUDIOSET_SMOKE_ALARM,
+    AUDIOSET_VEHICLE_HORN,
     CONTEXT_SAMPLES,
     FRAME_MS,
     SILERO_VAD_SHA256,
     WINDOW_SAMPLES,
+    YAMNET_AUDIO_TYPES,
+    YAMNET_HOP_SAMPLES,
+    YAMNET_NUM_CLASSES,
+    YAMNET_SHA256,
+    YAMNET_WINDOW_SAMPLES,
+    AlarmRule,
+    AudioEventTracker,
     SileroVadDetector,
     SileroVadStreamState,
     SpeechEventTracker,
+    YamnetAudioClassifier,
+    YamnetStreamState,
     build_smart_audio_payload,
     dbfs_to_level,
     ensure_silero_vad_model,
+    ensure_yamnet_model,
+    parse_audio_events_settings,
     pcm_s16le_to_float32,
     rms_to_dbfs,
+    score_yamnet_alarms,
 )
 from keystone.aiport_detector import Detection
+from keystone.aiport_flv import (
+    DEFAULT_AUDIO_HEADER_TIMEOUT,
+    FlvStreamRelay,
+    _amf0_string,
+    build_flv_tag,
+    encode_amf0_object,
+)
 from keystone.brand import env_var
 from keystone.config import Config, load_config
 
@@ -433,10 +471,49 @@ elif "speech-eof" in url:
 """
 
 
-def _service(tmp_path: Path, *, vad_enabled: bool = True, fake_vad: Any = None) -> AiPortService:
+class _FakeClassifier:
+    """Deterministic YAMNet stand-in returning configured alarm scores per 0.975s window."""
+
+    def __init__(self, scores_fn: Any = None) -> None:
+        self.prepared = 0
+        self.calls = 0
+        self._scores_fn = scores_fn
+
+    async def prepare(self) -> None:
+        self.prepared += 1
+
+    async def process(self, stream: YamnetStreamState, samples: np.ndarray):
+        windows = stream.push(samples)
+        out: list[tuple[dict[str, float], float, int]] = []
+        for win, trailing_ms in windows:
+            self.calls += 1
+            rms = float(np.sqrt(np.mean(win**2)))
+            if self._scores_fn is not None:
+                scores = dict(self._scores_fn(self.calls, win, rms))
+            else:
+                scores = {k: 0.0 for k in YAMNET_AUDIO_TYPES}
+                if rms > 0.05:
+                    scores["alrmBark"] = 0.85
+            out.append((scores, rms, trailing_ms))
+        return out
+
+    def status(self) -> dict[str, Any]:
+        return {"ready": self.prepared > 0, "windowsInferred": self.calls}
+
+
+def _service(
+    tmp_path: Path,
+    *,
+    vad_enabled: bool = True,
+    alarms_enabled: bool = True,
+    fake_vad: Any = None,
+    fake_classifier: Any = None,
+) -> AiPortService:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     cfg = Config(state_dir=tmp_path / "state")
     cfg.aiport.enabled = True
     cfg.aiport.audio_vad_enabled = vad_enabled
+    cfg.aiport.audio_alarms_enabled = alarms_enabled
     script = tmp_path / "fake_ffmpeg.py"
     script.write_text(f"#!{sys.executable}\n{FAKE_FFMPEG}")
     script.chmod(0o755)
@@ -447,6 +524,7 @@ def _service(tmp_path: Path, *, vad_enabled: bool = True, fake_vad: Any = None) 
         expected_fingerprint="0" * 64,
         detector=_FakeDetector(),  # type: ignore[arg-type]
         audio_vad=fake_vad or _FakeVad(),  # type: ignore[arg-type]
+        audio_classifier=fake_classifier or _FakeClassifier(),  # type: ignore[arg-type]
     )
 
 
@@ -473,8 +551,8 @@ async def _wait_for(pred, timeout: float = 5.0) -> None:
         await asyncio.sleep(0.02)
 
 
-def _settings(speak: Any) -> dict[str, Any]:
-    payload = {
+def _settings(speak: Any = 0, **extra: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         f"enableAlrm{k}": 0
         for k in ("Smoke", "Cmonx", "Siren", "BabyCry", "Bark", "Burglar", "CarHorn", "GlassBreak")
     }
@@ -482,25 +560,50 @@ def _settings(speak: Any) -> dict[str, Any]:
         enableAlrmSpeak=speak, recordEventSpeak=0, recordEventSmoke=0, recordEventCmonx=0,
         sendPulse=0, deviceID=CAM,
     )
+    payload.update(extra)
     return payload
 
 
-def test_features_payload_advertises_alrm_speak(tmp_path: Path):
+def test_features_payload_advertises_all_9_audio_types(tmp_path: Path):
     svc = _service(tmp_path)
     on = svc._features_payload(has_audio=True)
-    assert "alrmSpeak" in on["smartDetect"] and on["mic"] is True
+    assert PROTECT_AUDIO_TYPES <= set(on["smartDetect"]) and on["mic"] is True
     assert {"person", "vehicle", "animal", "lineCrossing", "lineCrossingCounting"} <= set(on["smartDetect"])
     off = svc._features_payload(has_audio=False)
-    assert "alrmSpeak" not in off["smartDetect"] and off["mic"] is False
+    assert not (PROTECT_AUDIO_TYPES & set(off["smartDetect"])) and off["mic"] is False
 
-    svc2 = _service(tmp_path, vad_enabled=False)
-    disabled = svc2._features_payload(has_audio=True)
-    assert "alrmSpeak" not in disabled["smartDetect"] and disabled["mic"] is True
+    # Disable speech only -> only the 8 YAMNet alarms advertised
+    svc_alarms_only = _service(tmp_path, vad_enabled=False, alarms_enabled=True)
+    ao = svc_alarms_only._features_payload(has_audio=True)
+    assert "alrmSpeak" not in ao["smartDetect"] and ao["mic"] is True
+    assert set(YAMNET_AUDIO_TYPES) <= set(ao["smartDetect"])
+
+    # Disable alarms only -> only alrmSpeak advertised
+    svc_speak_only = _service(tmp_path, vad_enabled=True, alarms_enabled=False)
+    so = svc_speak_only._features_payload(has_audio=True)
+    assert "alrmSpeak" in so["smartDetect"]
+    assert not (set(YAMNET_AUDIO_TYPES) & set(so["smartDetect"]))
+
+    # Disable both -> none advertised
+    svc_none = _service(tmp_path, vad_enabled=False, alarms_enabled=False)
+    none_f = svc_none._features_payload(has_audio=True)
+    assert not (PROTECT_AUDIO_TYPES & set(none_f["smartDetect"])) and none_f["mic"] is True
 
 
-@pytest.mark.parametrize(("audio", "enabled", "expected"), [(True, True, True), (False, True, False), (True, False, False)])
-async def test_aiport_status_is_audio_event_ready(tmp_path: Path, monkeypatch, audio, enabled, expected):
-    svc = _service(tmp_path, vad_enabled=enabled)
+@pytest.mark.parametrize(
+    ("audio", "vad_enabled", "alarms_enabled", "expected_ready"),
+    [
+        (True, True, True, True),
+        (True, True, False, True),
+        (True, False, True, True),
+        (False, True, True, False),
+        (True, False, False, False),
+    ],
+)
+async def test_aiport_status_is_audio_event_ready(
+    tmp_path: Path, monkeypatch, audio, vad_enabled, alarms_enabled, expected_ready
+):
+    svc = _service(tmp_path, vad_enabled=vad_enabled, alarms_enabled=alarms_enabled)
     sent = _capture(svc)
     svc._cameras[CAM] = PairedCameraState(device_id=CAM, stream_url="rtsp://x", audio=audio)
     real_sleep = asyncio.sleep
@@ -508,9 +611,11 @@ async def test_aiport_status_is_audio_event_ready(tmp_path: Path, monkeypatch, a
     svc.connected = True
     await svc._emit_camera_ready(CAM)
     status = [p for fn, p in sent if fn == "EventAIPortStatus"]
-    assert status and status[0]["isAudioEventReady"] is expected
+    assert status and status[0]["isAudioEventReady"] is expected_ready
     flags = [p for fn, p in sent if fn == "EventFeatureFlagsUpdated"]
-    assert flags and ("alrmSpeak" in flags[0]["smartDetect"]) is expected
+    assert flags
+    assert ("alrmSpeak" in flags[0]["smartDetect"]) is (audio and vad_enabled)
+    assert (set(YAMNET_AUDIO_TYPES) <= set(flags[0]["smartDetect"])) is (audio and alarms_enabled)
 
 
 async def test_change_audio_events_settings_starts_and_stops_vad(tmp_path: Path):
@@ -750,3 +855,878 @@ def test_config_coerces_yaml_strings(tmp_path: Path):
     cfg.aiport.audio_vad_threshold = "0.6"  # type: ignore[assignment]
     cfg.resolve_defaults()
     assert cfg.aiport.audio_vad_enabled is False and cfg.aiport.audio_vad_threshold == 0.6
+
+
+
+# --------------------------------------------------------------------------------------------
+# Full 9-class Smart Audio: wire contract, settings parsing, YAMNet mapping & multi-alarm FSM
+# --------------------------------------------------------------------------------------------
+
+
+def _assert_full_9_key_payload(
+    p: dict[str, Any], expected: dict[str, str], *, should_close: bool | None = None
+) -> None:
+    """Validate Protect 7.4.112 EventSmartAudio schema and onAudioAlarm termination contract."""
+    assert REQUIRED_KEYS <= set(p)
+    assert p["deviceID"] == CAM
+    assert p["clockStreamRate"] == 1000
+    assert isinstance(p["eventId"], int) and p["eventId"] >= 1
+    assert isinstance(p["leveldB"], float) and -90.0 <= p["leveldB"] <= 0.0
+    assert 0 <= p["levels"] <= 100
+    for key in PROTECT_AUDIO_TYPES:
+        want = expected.get(key, "none")
+        assert p[key] == want, f"{key}: expected {want!r}, got {p[key]!r}"
+    closes = all(p[k] in {"leave", "none"} for k in PROTECT_AUDIO_TYPES)
+    if should_close is not None:
+        assert closes is should_close
+
+
+def test_parse_audio_events_settings_all_9_keys():
+    assert set(AUDIO_SETTINGS_KEY_MAP.values()) == PROTECT_AUDIO_TYPES
+    assert parse_audio_events_settings({}) == set()
+    all_on = {k: 1 for k in AUDIO_SETTINGS_KEY_MAP}
+    assert parse_audio_events_settings(all_on) == PROTECT_AUDIO_TYPES
+    mixed = {
+        "enableAlrmSpeak": "0",
+        "enableAlrmBark": 1,
+        "enableAlrmBabyCry": True,
+        "enableAlrmSmoke": "true",
+        "enableAlrmCmonx": None,
+        "enableAlrmBurglar": 0,
+        "enableAlrmCarHorn": "1",
+        "enableAlrmGlassBreak": "yes",
+        "enableAlrmSiren": False,
+    }
+    assert parse_audio_events_settings(mixed) == {
+        "alrmBark",
+        "alrmBabyCry",
+        "alrmSmoke",
+        "alrmCarHorn",
+        "alrmGlassBreak",
+    }
+
+
+def test_build_smart_audio_payload_multi_states():
+    p = build_smart_audio_payload(
+        device_id=CAM,
+        event_id=4,
+        clock_wall=1_700_000_000_000,
+        clock_stream=12_000,
+        clock_monotonic=12_000,
+        level_db=-18.0,
+        states={"alrmSpeak": "leave", "alrmBark": "moving"},
+    )
+    _assert_full_9_key_payload(p, {"alrmSpeak": "leave", "alrmBark": "moving"}, should_close=False)
+    with pytest.raises(ValueError, match="unknown Protect audio type"):
+        build_smart_audio_payload(
+            device_id=CAM, event_id=1, clock_wall=1, clock_stream=1, clock_monotonic=1,
+            level_db=-10.0, states={"alrmBogus": "enter"},
+        )
+    with pytest.raises(ValueError, match="state for alrmBark"):
+        build_smart_audio_payload(
+            device_id=CAM, event_id=1, clock_wall=1, clock_stream=1, clock_monotonic=1,
+            level_db=-10.0, states={"alrmBark": "active"},
+        )
+
+
+def _scores(**by_index: float) -> np.ndarray:
+    arr = np.zeros(YAMNET_NUM_CLASSES, dtype=np.float32)
+    for idx_str, val in by_index.items():
+        arr[int(idx_str)] = float(val)
+    return arr
+
+
+def test_score_yamnet_alarms_maps_all_8_classes_and_guards():
+    # alrmBark: Bark (70) + light Dog (69) corroboration, but Dog alone must not trigger
+    dog_only = score_yamnet_alarms(_scores(**{str(AUDIOSET_DOG): 0.90, str(AUDIOSET_BARK): 0.04}))
+    assert dog_only["alrmBark"] == pytest.approx(0.04)
+    bark_corrob = score_yamnet_alarms(
+        _scores(**{str(AUDIOSET_DOG): 0.60, str(AUDIOSET_BARK): 0.30})
+    )
+    assert bark_corrob["alrmBark"] == pytest.approx(0.42)
+
+    # alrmBabyCry: Baby cry (20)
+    baby = score_yamnet_alarms(_scores(**{str(AUDIOSET_BABY_CRY): 0.72}))
+    assert baby["alrmBabyCry"] == pytest.approx(0.72)
+
+    # alrmSmoke: Smoke detector (393) and Fire alarm (394)
+    smoke = score_yamnet_alarms(_scores(**{str(AUDIOSET_SMOKE_ALARM): 0.80, str(AUDIOSET_BEEP): 0.25}))
+    assert smoke["alrmSmoke"] == pytest.approx(0.80)
+    assert smoke["alrmCmonx"] == 0.0  # prefer alrmSmoke when stronger on same window
+    fire = score_yamnet_alarms(_scores(**{str(AUDIOSET_FIRE_ALARM): 0.65}))
+    assert fire["alrmSmoke"] == pytest.approx(0.65)
+
+    # alrmCmonx: brief microwave beep stays below conservative 0.65 threshold; strong CO/alarm beep passes
+    microwave = score_yamnet_alarms(_scores(**{str(AUDIOSET_BEEP): 0.70}))
+    assert microwave["alrmCmonx"] < 0.65
+    co_beep = score_yamnet_alarms(
+        _scores(**{str(AUDIOSET_BEEP): 0.78, str(AUDIOSET_SMOKE_ALARM): 0.45})
+    )
+    assert co_beep["alrmCmonx"] >= 0.65
+    co_both_strong = score_yamnet_alarms(
+        _scores(**{str(AUDIOSET_BEEP): 0.72, str(AUDIOSET_SMOKE_ALARM): 0.80})
+    )
+    assert co_both_strong["alrmSmoke"] == pytest.approx(0.80)
+    assert co_both_strong["alrmCmonx"] >= 0.65
+
+    # alrmSiren: all 5 siren classes
+    for idx in (
+        AUDIOSET_POLICE_SIREN,
+        AUDIOSET_AMBULANCE_SIREN,
+        AUDIOSET_FIRE_ENGINE_SIREN,
+        AUDIOSET_SIREN,
+        AUDIOSET_CIVIL_SIREN,
+    ):
+        res = score_yamnet_alarms(_scores(**{str(idx): 0.68}))
+        assert res["alrmSiren"] == pytest.approx(0.68)
+
+    # alrmBurglar: Car alarm (304) and Alarm (382), suppressed when dominated by smoke or siren
+    car_alrm = score_yamnet_alarms(_scores(**{str(AUDIOSET_CAR_ALARM): 0.74}))
+    assert car_alrm["alrmBurglar"] == pytest.approx(0.74)
+    generic_alrm = score_yamnet_alarms(_scores(**{str(AUDIOSET_ALARM): 0.62}))
+    assert generic_alrm["alrmBurglar"] == pytest.approx(0.62)
+    smoke_dom = score_yamnet_alarms(
+        _scores(**{str(AUDIOSET_SMOKE_ALARM): 0.75, str(AUDIOSET_ALARM): 0.55})
+    )
+    assert smoke_dom["alrmSmoke"] == pytest.approx(0.75)
+    assert smoke_dom["alrmBurglar"] == 0.0
+    siren_dom = score_yamnet_alarms(
+        _scores(**{str(AUDIOSET_SIREN): 0.70, str(AUDIOSET_ALARM): 0.60})
+    )
+    assert siren_dom["alrmSiren"] == pytest.approx(0.70)
+    assert siren_dom["alrmBurglar"] == 0.0
+
+    # alrmCarHorn: Vehicle horn (302) and Air horn (312)
+    assert score_yamnet_alarms(_scores(**{str(AUDIOSET_VEHICLE_HORN): 0.61}))[
+        "alrmCarHorn"
+    ] == pytest.approx(0.61)
+    assert score_yamnet_alarms(_scores(**{str(AUDIOSET_AIR_HORN): 0.73}))[
+        "alrmCarHorn"
+    ] == pytest.approx(0.73)
+
+    # alrmGlassBreak: gentle dish clink (Glass only, low impulse) rejected; shatter or Glass+impulse passes
+    dish_clink = score_yamnet_alarms(
+        _scores(**{str(AUDIOSET_GLASS): 0.75, str(AUDIOSET_SHATTER): 0.05}), rms=0.01, peak=0.05
+    )
+    assert dish_clink["alrmGlassBreak"] < 0.20
+    shatter = score_yamnet_alarms(_scores(**{str(AUDIOSET_SHATTER): 0.62}), rms=0.03, peak=0.12)
+    assert shatter["alrmGlassBreak"] >= 0.60
+    glass_impulse = score_yamnet_alarms(
+        _scores(**{str(AUDIOSET_GLASS): 0.65, str(AUDIOSET_SHATTER): 0.12}), rms=0.05, peak=0.35
+    )
+    assert glass_impulse["alrmGlassBreak"] >= 0.55
+
+    with pytest.raises(ValueError, match="Expected 521"):
+        score_yamnet_alarms(np.zeros(10, dtype=np.float32))
+
+
+@pytest.mark.parametrize("alarm_type", list(YAMNET_AUDIO_TYPES))
+def test_audio_event_tracker_lifecycle_for_all_8_yamnet_alarms(alarm_type: str):
+    tracker = AudioEventTracker(
+        CAM, alarm_hangover_ms=2000, alarm_cooldown_ms=3000, heartbeat_interval_ms=60_000
+    )
+    rule = tracker.rules[alarm_type]
+    t = 10_000
+    events: list[dict[str, Any]] = []
+
+    # Feed min_windows - 1 high scores -> must NOT trigger yet
+    for _ in range(rule.min_windows - 1):
+        t += 480
+        events += tracker.update_alarms(
+            {alarm_type: 0.90}, 0.2, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t
+        )
+    assert events == [] and not tracker.active
+
+    # Next high window crosses debounce -> enter
+    t += 480
+    events = tracker.update_alarms(
+        {alarm_type: 0.90}, 0.2, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t
+    )
+    assert len(events) == 1
+    _assert_full_9_key_payload(events[0], {alarm_type: "enter"}, should_close=False)
+    assert tracker.active_alarms == frozenset({alarm_type})
+    assert tracker.events_by_type == {alarm_type: 1}
+
+    # Quiet windows until hangover expires -> leave closes event cleanly
+    leaves: list[dict[str, Any]] = []
+    for _ in range(15):
+        t += 480
+        leaves += tracker.update_alarms(
+            {alarm_type: 0.0}, 0.01, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t
+        )
+        if leaves:
+            break
+    assert len(leaves) == 1
+    _assert_full_9_key_payload(leaves[0], {alarm_type: "leave"}, should_close=True)
+    assert leaves[0]["eventId"] == events[0]["eventId"] == 1
+    assert not tracker.active
+
+
+def test_audio_event_tracker_cmonx_requires_sustained_confirmation():
+    tracker = AudioEventTracker(CAM)
+    t = 5_000
+    # 3 consecutive windows of high CO score (e.g. short appliance beeps) must not trigger
+    for _ in range(3):
+        t += 480
+        assert (
+            tracker.update_alarms(
+                {"alrmCmonx": 0.85}, 0.2, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t
+            )
+            == []
+        )
+    # 4th consecutive window confirms sustained CO pattern
+    t += 480
+    ev = tracker.update_alarms(
+        {"alrmCmonx": 0.85}, 0.2, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t
+    )
+    assert len(ev) == 1
+    _assert_full_9_key_payload(ev[0], {"alrmCmonx": "enter"}, should_close=False)
+
+
+def test_audio_event_tracker_overlapping_alarms_and_protect_termination():
+    """alrmBark enters while alrmSpeak is active; alrmSpeak leaves while alrmBark keeps event open."""
+    tracker = AudioEventTracker(
+        CAM,
+        speak_min_speech_ms=320,
+        speak_hangover_ms=1000,
+        alarm_hangover_ms=1500,
+        alarm_cooldown_ms=2000,
+        heartbeat_interval_ms=60_000,
+    )
+    t = 10_000
+    emitted: list[dict[str, Any]] = []
+
+    # 1. Speech enters -> eventId=1
+    for _ in range(12):
+        t += FRAME_MS
+        emitted += tracker.update_speech(0.9, 0.2, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t)
+    assert len(emitted) == 1
+    _assert_full_9_key_payload(emitted[0], {"alrmSpeak": "enter"}, should_close=False)
+    assert emitted[0]["eventId"] == 1
+
+    # 2. Dog barks while speech is active (2 windows) -> alrmBark=enter, alrmSpeak=moving, same eventId
+    t += 480
+    assert (
+        tracker.update_alarms({"alrmBark": 0.8}, 0.3, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t)
+        == []
+    )
+    t += 480
+    bark_enter = tracker.update_alarms(
+        {"alrmBark": 0.8}, 0.3, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t
+    )
+    assert len(bark_enter) == 1
+    _assert_full_9_key_payload(
+        bark_enter[0], {"alrmSpeak": "moving", "alrmBark": "enter"}, should_close=False
+    )
+    assert bark_enter[0]["eventId"] == 1
+    assert bark_enter[0]["clockMonotonic"] >= emitted[0]["clockMonotonic"]
+
+    # 3. Speech stops and exceeds hangover while alrmBark is still active -> MUST NOT close Protect event!
+    speak_leave: list[dict[str, Any]] = []
+    for _ in range(40):
+        t += FRAME_MS
+        speak_leave += tracker.update_speech(
+            0.02, 0.05, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t
+        )
+        if speak_leave:
+            break
+    assert len(speak_leave) == 1
+    _assert_full_9_key_payload(
+        speak_leave[0], {"alrmSpeak": "leave", "alrmBark": "moving"}, should_close=False
+    )
+    assert speak_leave[0]["eventId"] == 1
+    assert tracker.active_alarms == frozenset({"alrmBark"})
+
+    # 4. Dog stops barking -> alrmBark leaves, all 9 keys now leave/none -> Protect closes event 1
+    bark_leave: list[dict[str, Any]] = []
+    for _ in range(10):
+        t += 480
+        bark_leave += tracker.update_alarms(
+            {"alrmBark": 0.0}, 0.01, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t
+        )
+        if bark_leave:
+            break
+    assert len(bark_leave) == 1
+    _assert_full_9_key_payload(bark_leave[0], {"alrmBark": "leave"}, should_close=True)
+    assert bark_leave[0]["eventId"] == 1
+    assert not tracker.active
+
+    # 5. Cooldown on alrmBark does not block alrmSiren, which opens eventId=2
+    t += 480
+    assert (
+        tracker.update_alarms(
+            {"alrmBark": 0.9, "alrmSiren": 0.8}, 0.2, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t
+        )
+        == []
+    )
+    t += 480
+    siren_ev = tracker.update_alarms(
+        {"alrmBark": 0.9, "alrmSiren": 0.8}, 0.2, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t
+    )
+    assert len(siren_ev) == 1
+    _assert_full_9_key_payload(siren_ev[0], {"alrmSiren": "enter"}, should_close=False)
+    assert siren_ev[0]["eventId"] == 2
+
+    # 6. Selective flush_leave closes only requested type while keeping others active
+    t += 480
+    tracker.update_alarms({"alrmCarHorn": 0.9}, 0.2, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t)
+    assert tracker.active_alarms == frozenset({"alrmSiren", "alrmCarHorn"})
+    partial = tracker.flush_leave(1_000_000 + t, t, t, alarm_types={"alrmCarHorn"})
+    assert partial is not None
+    _assert_full_9_key_payload(
+        partial, {"alrmSiren": "moving", "alrmCarHorn": "leave"}, should_close=False
+    )
+    final = tracker.flush_leave(1_000_000 + t + 100, t + 100, t + 100)
+    assert final is not None
+    _assert_full_9_key_payload(final, {"alrmSiren": "leave"}, should_close=True)
+    assert not tracker.active
+
+
+def test_audio_event_tracker_max_event_and_custom_rules():
+    tracker = AudioEventTracker(
+        CAM,
+        rules={
+            "alrmCarHorn": AlarmRule(
+                threshold=0.4, neg_threshold=0.25, min_windows=1, hangover_ms=5000, max_event_ms=1000, cooldown_ms=1000
+            )
+        },
+        heartbeat_interval_ms=60_000,
+    )
+    t = 10_000
+    ev1 = tracker.update_alarms({"alrmCarHorn": 0.9}, 0.2, wall_ms=t, stream_ms=t, mono_ms=t)
+    assert ev1 and ev1[0]["alrmCarHorn"] == "enter"
+    t += 1200
+    ev2 = tracker.update_alarms({"alrmCarHorn": 0.9}, 0.2, wall_ms=t, stream_ms=t, mono_ms=t)
+    assert ev2 and ev2[0]["alrmCarHorn"] == "leave"
+    assert not tracker.active
+
+
+# --------------------------------------------------------------------------------------------
+# YAMNet ONNX model download, sliding ring buffer & runtime contract
+# --------------------------------------------------------------------------------------------
+
+
+class _TensorSpec:
+    def __init__(self, name: str, shape: list[Any]) -> None:
+        self.name = name
+        self.shape = shape
+
+
+class _FakeYamnetSession:
+    def __init__(self, *, input_rank: int = 1, active_idx: int = AUDIOSET_BARK) -> None:
+        self.input_rank = input_rank
+        self.active_idx = active_idx
+        self.calls: list[tuple[Any, dict[str, np.ndarray]]] = []
+
+    def get_inputs(self) -> list[_TensorSpec]:
+        shape: list[Any] = [1, "N"] if self.input_rank == 2 else ["N"]
+        return [_TensorSpec("waveform", shape)]
+
+    def get_outputs(self) -> list[_TensorSpec]:
+        return [
+            _TensorSpec("output_0", ["frames", YAMNET_NUM_CLASSES]),
+            _TensorSpec("output_1", ["frames", 1024]),
+            _TensorSpec("output_2", ["patches", 64]),
+        ]
+
+    def run(self, outputs: Any, feeds: dict[str, np.ndarray]) -> list[np.ndarray]:
+        self.calls.append((outputs, {k: np.array(v, copy=True) for k, v in feeds.items()}))
+        wav = feeds["waveform"]
+        assert wav.ndim == self.input_rank
+        assert wav.dtype == np.float32
+        assert float(np.abs(wav).max()) <= 1.0
+        scores = np.zeros((1, YAMNET_NUM_CLASSES), dtype=np.float32)
+        if float(np.sqrt(np.mean(wav**2))) > 0.05:
+            scores[0, self.active_idx] = 0.88
+        return [scores]
+
+
+def _write_yamnet_model(dir_: Path, data: bytes = b"fake-yamnet-onnx") -> str:
+    dir_.mkdir(parents=True, exist_ok=True)
+    (dir_ / "yamnet.onnx").write_bytes(data)
+    return hashlib.sha256(data).hexdigest()
+
+
+def test_pinned_yamnet_constants():
+    assert len(audio_mod.YAMNET_COMMIT) == 40
+    assert audio_mod.YAMNET_COMMIT in audio_mod.YAMNET_URL
+    assert audio_mod.YAMNET_URL.startswith("https://huggingface.co/audiomagic/yamnet-onnx/resolve/")
+    assert len(YAMNET_SHA256) == 64
+    assert audio_mod.YAMNET_SIZE == 16_093_355
+
+
+def test_ensure_yamnet_model_sha256_verification_and_atomic_download(tmp_path: Path, monkeypatch):
+    good = b"good-yamnet-bytes"
+    good_sha = hashlib.sha256(good).hexdigest()
+    model_dir = tmp_path / "yamnet"
+
+    # Corrupt cache + auto_download=False -> deleted & FileNotFoundError
+    _write_yamnet_model(model_dir, b"corrupt")
+    with pytest.raises(FileNotFoundError, match="audio_alarms_auto_download"):
+        ensure_yamnet_model(model_dir, auto_download=False, sha256=good_sha)
+    assert not (model_dir / "yamnet.onnx").exists()
+
+    # Tampered download -> RuntimeError, .part cleaned up
+    monkeypatch.setattr(audio_mod, "_download", lambda _u, dest: dest.write_bytes(b"bad"))
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        ensure_yamnet_model(model_dir, auto_download=True, sha256=good_sha)
+    assert list(model_dir.iterdir()) == []
+
+    # Good download lands atomically
+    def good_dl(url: str, dest: Path) -> None:
+        assert url == audio_mod.YAMNET_URL and dest.name.endswith(".part")
+        dest.write_bytes(good)
+
+    monkeypatch.setattr(audio_mod, "_download", good_dl)
+    path = ensure_yamnet_model(model_dir, auto_download=True, sha256=good_sha)
+    assert path.read_bytes() == good
+    # Verified cache hit skips re-download
+    monkeypatch.setattr(audio_mod, "_download", lambda _u, _d: (_ for _ in ()).throw(AssertionError()))
+    assert ensure_yamnet_model(model_dir, auto_download=True, sha256=good_sha) == path
+
+
+def test_yamnet_stream_state_sliding_window_and_hop():
+    st = YamnetStreamState(window_samples=YAMNET_WINDOW_SAMPLES, hop_samples=YAMNET_HOP_SAMPLES)
+    # 3 chunks of 4096 = 12288 < 15600 -> no window yet
+    for _ in range(3):
+        assert st.push(np.ones(4096, dtype=np.float32)) == []
+    # 4th chunk -> 16384 >= 15600 -> 1 window, 784 trailing samples (~49ms), 8704 left in buffer
+    wins = st.push(np.ones(4096, dtype=np.float32))
+    assert len(wins) == 1
+    assert wins[0][0].shape == (YAMNET_WINDOW_SAMPLES,)
+    assert wins[0][1] == round((16384 - YAMNET_WINDOW_SAMPLES) * 1000 / 16000)
+    assert len(st.buf) == 16384 - YAMNET_HOP_SAMPLES
+
+    # Large burst of 2 seconds (32000 samples) yields multiple evenly spaced hops
+    st.reset()
+    burst = st.push(np.arange(32_000, dtype=np.float32))
+    assert len(burst) == 3
+    assert burst[0][1] - burst[1][1] == 480
+    assert burst[1][1] - burst[2][1] == 480
+    assert float(burst[1][0][0]) == float(YAMNET_HOP_SAMPLES)
+
+
+@pytest.mark.parametrize("rank", [1, 2])
+async def test_yamnet_classifier_handles_1d_and_2d_inputs(tmp_path: Path, rank: int):
+    model_dir = tmp_path / f"yamnet_{rank}d"
+    sha = _write_yamnet_model(model_dir)
+    session = _FakeYamnetSession(input_rank=rank, active_idx=AUDIOSET_BARK)
+    clf = YamnetAudioClassifier(
+        model_dir=model_dir, auto_download=False, sha256=sha, session_factory=lambda _p: session
+    )
+    assert not clf.ready
+    await clf.prepare()
+    await clf.prepare()  # idempotent
+    assert clf.ready and clf.last_error is None
+
+    stream = YamnetStreamState()
+    # Values slightly above 1.0 are clipped cleanly to [-1, 1]
+    wav = np.full(YAMNET_WINDOW_SAMPLES, 1.2, dtype=np.float32)
+    results = await clf.process(stream, wav)
+    assert len(results) == 1
+    alarm_scores, win_rms, trailing_ms = results[0]
+    assert trailing_ms == 0 and win_rms > 0.5
+    assert alarm_scores["alrmBark"] == pytest.approx(0.88)
+    assert session.calls[0][0] == ["output_0"]
+    assert clf.windows_inferred == 1
+    st = clf.status()
+    assert st["ready"] is True and st["windowsInferred"] == 1 and "yamnet-onnx@" in st["model"]
+
+
+async def test_yamnet_classifier_rejects_bad_sha_and_bad_output_shape(tmp_path: Path):
+    model_dir = tmp_path / "yamnet_bad"
+    _write_yamnet_model(model_dir, b"wrong")
+    clf_bad_sha = YamnetAudioClassifier(
+        model_dir=model_dir, auto_download=False, sha256="0" * 64, session_factory=lambda _p: _FakeYamnetSession()
+    )
+    with pytest.raises(FileNotFoundError):
+        await clf_bad_sha.prepare()
+    assert not clf_bad_sha.ready and clf_bad_sha.last_error
+
+    sha2 = _write_yamnet_model(model_dir, b"valid-bytes")
+
+    class _BadOutSession(_FakeYamnetSession):
+        def get_outputs(self) -> list[_TensorSpec]:
+            return [_TensorSpec("output_0", ["frames", 10])]
+
+    clf_bad_out = YamnetAudioClassifier(
+        model_dir=model_dir, auto_download=False, sha256=sha2, session_factory=lambda _p: _BadOutSession()
+    )
+    with pytest.raises(RuntimeError, match="Unexpected YAMNet output shape"):
+        await clf_bad_out.prepare()
+    assert not clf_bad_out.ready and clf_bad_out.last_error
+
+
+def _real_yamnet_dir() -> Path | None:
+    raw = os.environ.get("KEYSTONE_TEST_YAMNET_DIR", "")
+    if not raw:
+        return None
+    path = Path(raw) / "yamnet.onnx"
+    if not path.is_file() or audio_mod._sha256_file(path) != YAMNET_SHA256:
+        return None
+    return Path(raw)
+
+
+@pytest.mark.skipif(_real_yamnet_dir() is None, reason="set KEYSTONE_TEST_YAMNET_DIR to a verified model")
+async def test_real_yamnet_model_contract():
+    clf = YamnetAudioClassifier(model_dir=_real_yamnet_dir(), auto_download=False)  # type: ignore[arg-type]
+    await clf.prepare()
+    scores = clf.infer_window_sync(np.zeros(YAMNET_WINDOW_SAMPLES, dtype=np.float32))
+    assert scores.shape == (YAMNET_NUM_CLASSES,)
+    assert scores.dtype == np.float32 and np.all((scores >= 0.0) & (scores <= 1.0))
+
+
+# --------------------------------------------------------------------------------------------
+# AiPortService integration: lazy loading, shared PCM stream, status & dynamic toggling
+# --------------------------------------------------------------------------------------------
+
+
+async def test_lazy_loading_silero_only_vs_yamnet_only_vs_both_shared_ffmpeg(
+    tmp_path: Path, monkeypatch
+):
+    # 1. Construction loads neither model
+    cfg = Config(state_dir=tmp_path / "state_lazy").resolve_defaults()
+    svc_raw = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    assert isinstance(svc_raw.audio_classifier, YamnetAudioClassifier)
+    assert not svc_raw.audio_vad.ready and not svc_raw.audio_classifier.ready
+    assert not svc_raw.audio_vad.model_dir.exists() and not svc_raw.audio_classifier.model_dir.exists()
+
+    # 2. Only alrmSpeak enabled -> loads Silero VAD, does NOT load YAMNet
+    vad1, clf1 = _FakeVad(), _FakeClassifier()
+    svc1 = _service(tmp_path / "speak_only", fake_vad=vad1, fake_classifier=clf1)
+    sent1 = _capture(svc1)
+    cam1 = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/speech-eof", audio=True)
+    svc1._cameras[CAM] = cam1
+    await svc1._dispatch_rpc("ChangeAudioEventsSettings", _settings(speak=1))
+    await _wait_for(lambda: len(_audio(sent1)) >= 2)
+    assert vad1.prepared >= 1 and clf1.prepared == 0
+    st1 = svc1.status()
+    assert st1["audioAlarmsEnabled"] is True
+    assert st1["audioClassifier"]["ready"] is False
+    assert st1["pairedCameras"][0]["enabledAudioTypes"] == ["alrmSpeak"]
+    assert st1["audioEventsByType"] == {"alrmSpeak": 1}
+    assert st1["pairedCameras"][0]["audioEventsByType"] == {"alrmSpeak": 1}
+    await svc1._stop_camera_pipelines(cam1)
+
+    # 3. Only alrmBark enabled -> loads YAMNet, does NOT load Silero VAD
+    vad2, clf2 = _FakeVad(), _FakeClassifier()
+    svc2 = _service(tmp_path / "bark_only", fake_vad=vad2, fake_classifier=clf2)
+    sent2 = _capture(svc2)
+    cam2 = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/speech-hold", audio=True)
+    svc2._cameras[CAM] = cam2
+    await svc2._dispatch_rpc("ChangeAudioEventsSettings", _settings(speak=0, enableAlrmBark=1))
+    await _wait_for(lambda: any(e["alrmBark"] == "enter" for e in _audio(sent2)))
+    assert clf2.prepared >= 1 and vad2.prepared == 0
+    enter_ev = next(e for e in _audio(sent2) if e["alrmBark"] == "enter")
+    _assert_full_9_key_payload(enter_ev, {"alrmBark": "enter"}, should_close=False)
+    st2 = svc2.status()
+    assert st2["audioClassifier"]["ready"] is True
+    assert st2["audioVad"]["ready"] is False
+    assert st2["pairedCameras"][0]["enabledAudioTypes"] == ["alrmBark"]
+    assert st2["audioEventsByType"] == {"alrmBark": 1}
+    await svc2._stop_camera_pipelines(cam2)
+    assert _audio(sent2)[-1]["alrmBark"] == "leave"
+
+    # 4. Both alrmSpeak and alrmBark enabled -> ONE shared ffmpeg process feeds both models
+    spawned: list[int] = []
+    real_exec = asyncio.create_subprocess_exec
+
+    async def counting_exec(*args: Any, **kw: Any):
+        proc = await real_exec(*args, **kw)
+        spawned.append(proc.pid)
+        return proc
+
+    monkeypatch.setattr(aiport_mod.asyncio, "create_subprocess_exec", counting_exec)
+    vad3, clf3 = _FakeVad(), _FakeClassifier()
+    svc3 = _service(tmp_path / "both", fake_vad=vad3, fake_classifier=clf3)
+    sent3 = _capture(svc3)
+    cam3 = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/speech-hold", audio=True)
+    svc3._cameras[CAM] = cam3
+    await svc3._dispatch_rpc("ChangeAudioEventsSettings", _settings(speak=1, enableAlrmBark=1))
+    await _wait_for(
+        lambda: any(e["alrmSpeak"] == "enter" for e in _audio(sent3))
+        and any(e["alrmBark"] == "enter" for e in _audio(sent3))
+    )
+    assert len(spawned) == 1  # single shared 16 kHz PCM ffmpeg process!
+    assert vad3.prepared >= 1 and clf3.prepared >= 1
+    assert svc3.status()["pairedCameras"][0]["enabledAudioTypes"] == ["alrmBark", "alrmSpeak"]
+    assert svc3.status()["audioEventsByType"] == {"alrmSpeak": 1, "alrmBark": 1}
+
+    # Dynamically disable alrmSpeak while alrmBark stays active -> flushes alrmSpeak leave,
+    # keeps alrmBark="moving" and does NOT restart ffmpeg!
+    await svc3._dispatch_rpc("ChangeAudioEventsSettings", _settings(speak=0, enableAlrmBark=1))
+    assert len(spawned) == 1
+    assert cam3.audio_vad_task is not None and not cam3.audio_vad_task.done()
+    assert not cam3.audio_speak_enabled
+    partial_leaves = [e for e in _audio(sent3) if e["alrmSpeak"] == "leave"]
+    assert partial_leaves and partial_leaves[-1]["alrmBark"] == "moving"
+
+    # Stopping camera flushes remaining alrmBark leave (closing event)
+    await svc3._stop_camera_pipelines(cam3)
+    _assert_full_9_key_payload(_audio(sent3)[-1], {"alrmBark": "leave"}, should_close=True)
+
+
+# --------------------------------------------------------------------------------------------
+# FLV relay resilient audio startup timeout & reconnect retry
+# --------------------------------------------------------------------------------------------
+
+
+async def test_flv_relay_audio_timeout_fallback_and_retry_on_reconnect(tmp_path: Path):
+    """Transient audio cold-boot stall falls back to video-only, then retries audio on reconnect."""
+    assert DEFAULT_AUDIO_HEADER_TIMEOUT == 15.0
+
+    avc_seq = bytes.fromhex("170000000001640028ffe100046764002801000468ee06e0")
+    aac_seq = bytes.fromhex("af001190")
+    keyframe = b"\x17\x01\x00\x00\x00\x00\x00\x00\x04\x65\x88\x84\x21"
+    pframe = b"\x27\x01\x00\x00\x00\x00\x00\x00\x04\x41\x9a\x22\x10"
+    audio_pkt = b"\xaf\x01\xde\xad\xbe\xef"
+    meta_body = _amf0_string("onMetaData") + encode_amf0_object(
+        {"width": 1920.0, "streamname": "__KEYSTONE_STREAM__"}
+    )
+
+    state_file = tmp_path / "attempt.txt"
+    log_file = tmp_path / "invocations.txt"
+    fake_ffmpeg = tmp_path / "fake_flv_ffmpeg.py"
+    fake_ffmpeg.write_text(
+        "\n".join(
+            [
+                f"#!{sys.executable}",
+                "import pathlib, sys, time",
+                f"state_path = pathlib.Path({str(state_file)!r})",
+                f"log_path = pathlib.Path({str(log_file)!r})",
+                "attempt = int(state_path.read_text()) if state_path.exists() else 0",
+                "attempt += 1",
+                "state_path.write_text(str(attempt))",
+                "has_audio = '-an' not in sys.argv",
+                "with log_path.open('a') as f:",
+                "    f.write(f'{attempt}:{int(has_audio)}\\n')",
+                f"meta = {build_flv_tag(0x12, meta_body, 0, extended=False)!r}",
+                f"avc = {build_flv_tag(0x09, avc_seq, 0, extended=False)!r}",
+                f"aac = {build_flv_tag(0x08, aac_seq, 0, extended=False)!r}",
+                f"kf = {keyframe!r}",
+                f"pf = {pframe!r}",
+                f"au = {audio_pkt!r}",
+                "def tag(t, payload, ts):",
+                "    sz = len(payload)",
+                "    hdr = bytes([t, (sz>>16)&255, (sz>>8)&255, sz&255, (ts>>16)&255, (ts>>8)&255, ts&255, (ts>>24)&255, 0, 0, 0])",
+                "    return hdr + payload + (11 + sz).to_bytes(4, 'big')",
+                "out = sys.stdout.buffer",
+                "if attempt == 1 and has_audio:",
+                "    # Simulate Scrypted WebRTC cold boot where audio stalls past header timeout",
+                "    time.sleep(30)",
+                "    sys.exit(0)",
+                "flags = 0x05 if has_audio else 0x01",
+                "out.write(bytes([0x46, 0x4c, 0x56, 0x01, flags, 0, 0, 0, 9, 0, 0, 0, 0]))",
+                "out.write(meta + avc + (aac if has_audio else b''))",
+                "out.flush()",
+                "frames = 4 if attempt == 2 else 60",
+                "ts = 0",
+                "for i in range(frames):",
+                "    out.write(tag(0x09, kf if i % 2 == 0 else pf, ts))",
+                "    if has_audio:",
+                "        out.write(tag(0x08, au, ts + 10))",
+                "    out.flush()",
+                "    ts += 40",
+                "    time.sleep(0.02)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    fake_ffmpeg.chmod(fake_ffmpeg.stat().st_mode | stat.S_IXUSR)
+
+    received: list[bytearray] = []
+
+    async def handle_ingest(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        buf = bytearray()
+        received.append(buf)
+        try:
+            while True:
+                chunk = await reader.read(8192)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle_ingest, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    dest = f"tcp://127.0.0.1:{port}"
+
+    relay = FlvStreamRelay(
+        ffmpeg_path=str(fake_ffmpeg),
+        device_id=CAM,
+        rtsp_url="rtsp://127.0.0.1/coldboot",
+        destination=dest,
+        stream_name="COLDBOOT_0",
+        channel="video1",
+        include_audio=True,
+        audio_header_timeout=0.25,
+        audio_retry_cooldown=0.1,
+    )
+    try:
+        relay.start()
+        # Wait until attempt 3 connects WITH audio and delivers AAC sequence header
+        await _wait_for(lambda: any(aac_seq in buf for buf in received), timeout=10.0)
+        lines = log_file.read_text().strip().splitlines()
+        # Attempt 1: audio (timed out); Attempt 2: video-only fallback; Attempt 3: retried audio!
+        assert lines[:3] == ["1:1", "2:0", "3:1"]
+        assert relay.audio_active is True
+        assert relay._audio_timeout_strikes == 0
+        # Attempt 2 delivered video without AAC; Attempt 3 restored AAC!
+        assert any(avc_seq in buf and aac_seq not in buf for buf in received)
+        assert any(avc_seq in buf and aac_seq in buf for buf in received)
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+
+
+async def test_flv_relay_skips_audio_retry_within_cooldown(tmp_path: Path):
+    """While within audio_retry_cooldown, quick reconnects stay video-only instead of re-stalling."""
+    avc_seq = bytes.fromhex("170000000001640028ffe100046764002801000468ee06e0")
+    keyframe = b"\x17\x01\x00\x00\x00\x00\x00\x00\x04\x65\x88\x84\x21"
+    meta_body = _amf0_string("onMetaData") + encode_amf0_object(
+        {"width": 1920.0, "streamname": "__KEYSTONE_STREAM__"}
+    )
+    state_file = tmp_path / "attempt.txt"
+    log_file = tmp_path / "invocations.txt"
+    fake_ffmpeg = tmp_path / "fake_muted_ffmpeg.py"
+    fake_ffmpeg.write_text(
+        "\n".join(
+            [
+                f"#!{sys.executable}",
+                "import pathlib, sys, time",
+                f"state_path = pathlib.Path({str(state_file)!r})",
+                f"log_path = pathlib.Path({str(log_file)!r})",
+                "attempt = int(state_path.read_text()) if state_path.exists() else 0",
+                "attempt += 1",
+                "state_path.write_text(str(attempt))",
+                "has_audio = '-an' not in sys.argv",
+                "with log_path.open('a') as f:",
+                "    f.write(f'{attempt}:{int(has_audio)}\\n')",
+                f"meta = {build_flv_tag(0x12, meta_body, 0, extended=False)!r}",
+                f"avc = {build_flv_tag(0x09, avc_seq, 0, extended=False)!r}",
+                f"kf = {keyframe!r}",
+                "def tag(t, payload, ts):",
+                "    sz = len(payload)",
+                "    hdr = bytes([t, (sz>>16)&255, (sz>>8)&255, sz&255, (ts>>16)&255, (ts>>8)&255, ts&255, (ts>>24)&255, 0, 0, 0])",
+                "    return hdr + payload + (11 + sz).to_bytes(4, 'big')",
+                "out = sys.stdout.buffer",
+                "if has_audio:",
+                "    time.sleep(30)",
+                "    sys.exit(0)",
+                "out.write(b'FLV\\x01\\x01\\x00\\x00\\x00\\x09\\x00\\x00\\x00\\x00')",
+                "out.write(meta + avc + tag(0x09, kf, 0))",
+                "out.flush()",
+                "if attempt >= 3:",
+                "    time.sleep(10)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    fake_ffmpeg.chmod(fake_ffmpeg.stat().st_mode | stat.S_IXUSR)
+
+    async def handle_ingest(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while await reader.read(8192):
+                pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle_ingest, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    relay = FlvStreamRelay(
+        ffmpeg_path=str(fake_ffmpeg),
+        device_id=CAM,
+        rtsp_url="rtsp://127.0.0.1/muted",
+        destination=f"tcp://127.0.0.1:{port}",
+        stream_name="MUTED_0",
+        channel="video1",
+        include_audio=True,
+        audio_header_timeout=0.2,
+        audio_retry_cooldown=60.0,
+    )
+    try:
+        relay.start()
+        await _wait_for(
+            lambda: log_file.exists() and len(log_file.read_text().strip().splitlines()) >= 3,
+            timeout=10.0,
+        )
+        lines = log_file.read_text().strip().splitlines()
+        assert lines[:3] == ["1:1", "2:0", "3:0"]
+        assert relay.audio_active is False
+        assert relay._audio_timeout_strikes == 1
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+
+
+# --------------------------------------------------------------------------------------------
+# Config: audio_alarms_* & flv_audio_header_timeout
+# --------------------------------------------------------------------------------------------
+
+
+def test_config_audio_alarms_and_flv_timeout_defaults_and_env(tmp_path: Path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state").resolve_defaults()
+    ap = cfg.aiport
+    assert ap.audio_alarms_enabled is True and ap.audio_alarms_auto_download is True
+    assert ap.audio_alarms_threads == 1 and ap.audio_alarms_threshold == 0.35
+    assert (ap.audio_alarms_hop_ms, ap.audio_alarms_hangover_ms, ap.audio_alarms_cooldown_ms) == (
+        480,
+        3500,
+        5000,
+    )
+    assert ap.audio_alarms_max_event_seconds == 90.0
+    assert ap.audio_alarms_model_dir == str(cfg.state_dir / "models" / "yamnet")
+    assert ap.flv_audio_header_timeout == 15.0
+
+    monkeypatch.setenv(env_var("STATE_DIR"), str(tmp_path / "s3"))
+    env = {
+        "AIPORT_AUDIO_ALARMS_ENABLED": "false",
+        "AIPORT_AUDIO_ALARMS_MODEL_DIR": str(tmp_path / "yamnet_models"),
+        "AIPORT_AUDIO_ALARMS_AUTO_DOWNLOAD": "0",
+        "AIPORT_AUDIO_ALARMS_THREADS": "2",
+        "AIPORT_AUDIO_ALARMS_THRESHOLD": "0.45",
+        "AIPORT_AUDIO_ALARMS_HOP_MS": "320",
+        "AIPORT_AUDIO_ALARMS_HANGOVER_MS": "4000",
+        "AIPORT_AUDIO_ALARMS_COOLDOWN_MS": "8000",
+        "AIPORT_AUDIO_ALARMS_MAX_EVENT_SECONDS": "120",
+        "AIPORT_FLV_AUDIO_HEADER_TIMEOUT": "20.5",
+    }
+    for key, val in env.items():
+        monkeypatch.setenv(env_var(key), val)
+    cfg = load_config(None)
+    ap = cfg.aiport
+    assert ap.audio_alarms_enabled is False and ap.audio_alarms_auto_download is False
+    assert ap.audio_alarms_model_dir == str(tmp_path / "yamnet_models")
+    assert (ap.audio_alarms_threads, ap.audio_alarms_threshold) == (2, 0.45)
+    assert (ap.audio_alarms_hop_ms, ap.audio_alarms_hangover_ms, ap.audio_alarms_cooldown_ms) == (
+        320,
+        4000,
+        8000,
+    )
+    assert ap.audio_alarms_max_event_seconds == 120.0
+    assert ap.flv_audio_header_timeout == 20.5
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("audio_alarms_threads", 0),
+        ("audio_alarms_threshold", 1.2),
+        ("audio_alarms_hop_ms", 50),
+        ("audio_alarms_hangover_ms", 50),
+        ("audio_alarms_cooldown_ms", -1),
+        ("audio_alarms_max_event_seconds", 1.0),
+        ("flv_audio_header_timeout", 1.0),
+        ("flv_audio_header_timeout", 200.0),
+    ],
+)
+def test_config_rejects_out_of_range_audio_alarms_and_flv_timeout(
+    tmp_path: Path, field: str, value: Any
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    setattr(cfg.aiport, field, value)
+    with pytest.raises(ValueError, match=field):
+        cfg.resolve_defaults()

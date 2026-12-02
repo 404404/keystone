@@ -205,6 +205,10 @@ def normalize_avc_sequence_header(data: bytes) -> bytes:
 _STREAM_NAME_PLACEHOLDER = "__KEYSTONE_STREAM__"
 MAX_GOP_CACHE_BYTES = 4 * 1024 * 1024  # Cap cached current GOP for instant mid-stream channel joins
 MAX_SINK_WRITE_BUFFER = 2 * 1024 * 1024  # Drop a stalled sink before it can backpressure other channels
+DEFAULT_AUDIO_HEADER_TIMEOUT = 15.0  # Tolerates slow Scrypted/WebRTC cold-boot audio startup
+DEFAULT_VIDEO_HEADER_TIMEOUT = 15.0
+DEFAULT_AUDIO_RETRY_COOLDOWN = 60.0  # Retry audio on reconnect after a transient startup timeout
+DEFAULT_AUDIO_RETRY_MAX_COOLDOWN = 300.0
 
 
 def _rewrite_metadata_stream_name(data: bytes, stream_name: str) -> bytes:
@@ -264,6 +268,10 @@ class FlvStreamRelay:
         stream_name: str = "",
         channel: str = "video1",
         include_audio: bool = True,
+        audio_header_timeout: float = DEFAULT_AUDIO_HEADER_TIMEOUT,
+        video_header_timeout: float = DEFAULT_VIDEO_HEADER_TIMEOUT,
+        audio_retry_cooldown: float = DEFAULT_AUDIO_RETRY_COOLDOWN,
+        audio_retry_max_cooldown: float = DEFAULT_AUDIO_RETRY_MAX_COOLDOWN,
         client_ssl_context: ssl.SSLContext | None = None,
         expected_fingerprint: str | None = None,
         clock_offset_ms: Callable[[], int] | None = None,
@@ -275,6 +283,14 @@ class FlvStreamRelay:
         self.stream_name = stream_name
         self.include_audio = include_audio
         self._use_audio = include_audio
+        self.audio_header_timeout = max(0.05, float(audio_header_timeout))
+        self.video_header_timeout = max(0.05, float(video_header_timeout))
+        self.audio_retry_cooldown = max(0.0, float(audio_retry_cooldown))
+        self.audio_retry_max_cooldown = max(
+            self.audio_retry_cooldown, float(audio_retry_max_cooldown)
+        )
+        self._audio_timeout_strikes = 0
+        self._next_audio_retry_mono = 0.0
         self.client_ssl_context = client_ssl_context
         self.expected_fingerprint = (
             normalize_fingerprint(expected_fingerprint) if expected_fingerprint else None
@@ -308,6 +324,10 @@ class FlvStreamRelay:
     @property
     def active_channels(self) -> list[str]:
         return list(self._sinks.keys())
+
+    @property
+    def audio_active(self) -> bool:
+        return bool(self._use_audio)
 
     def channel_status(self) -> dict[str, dict[str, object]]:
         return {
@@ -482,6 +502,9 @@ class FlvStreamRelay:
         if self._task is not None and not self._task.done():
             return
         self._stopped = False
+        self._use_audio = self.include_audio
+        self._audio_timeout_strikes = 0
+        self._next_audio_retry_mono = 0.0
         self._task = asyncio.create_task(self._run_loop(), name=f"keystone-flv-{self.device_id}")
 
     async def stop(self) -> None:
@@ -504,11 +527,25 @@ class FlvStreamRelay:
 
     async def _run_loop(self) -> None:
         backoff = 1.0
+        just_fell_back_to_video = False
         while not self._stopped:
             if not self._sinks:
                 self.running = False
                 await asyncio.sleep(0.2)
                 continue
+            if (
+                self.include_audio
+                and not self._use_audio
+                and not just_fell_back_to_video
+                and time.monotonic() >= self._next_audio_retry_mono
+            ):
+                self._use_audio = True
+                LOG.info(
+                    "FLV relay retrying audio on reconnect for %s (%s)",
+                    self.device_id,
+                    self.stream_name or ",".join(self._sinks),
+                )
+            just_fell_back_to_video = False
             try:
                 await self._stream_once()
                 backoff = 1.0
@@ -516,11 +553,24 @@ class FlvStreamRelay:
                 raise
             except _AudioHeaderTimeoutError:
                 self._use_audio = False
-                self.last_error = "RTSP audio track silent; switched to video-only"
+                just_fell_back_to_video = True
+                self._audio_timeout_strikes += 1
+                retry_wait = min(
+                    self.audio_retry_max_cooldown,
+                    self.audio_retry_cooldown * (2 ** min(self._audio_timeout_strikes - 1, 4)),
+                )
+                self._next_audio_retry_mono = time.monotonic() + retry_wait
+                self.last_error = (
+                    f"RTSP audio track timed out after {self.audio_header_timeout:.1f}s; "
+                    f"using video-only (retrying audio on reconnect after {retry_wait:.0f}s)"
+                )
                 LOG.info(
-                    "FLV header timed out with audio enabled for %s (%s); falling back to video-only",
+                    "FLV header timed out after %.1fs with audio enabled for %s (%s); "
+                    "falling back to video-only (retrying audio on reconnect after %.0fs)",
+                    self.audio_header_timeout,
                     self.device_id,
                     self.stream_name or ",".join(self._sinks),
+                    retry_wait,
                 )
                 backoff = 0.5
             except Exception as exc:
@@ -663,19 +713,25 @@ class FlvStreamRelay:
         stderr_task = asyncio.create_task(self._drain_stderr(proc))
         try:
             # Read 9-byte FLV header + 4-byte PreviousTagSize0; set Protect extendedFormat bit (0x02)
+            header_timeout = (
+                self.audio_header_timeout if self._use_audio else self.video_header_timeout
+            )
             try:
                 flv_head = await asyncio.wait_for(
                     proc.stdout.readexactly(13),
-                    timeout=10.0 if self._use_audio else 15.0,
+                    timeout=header_timeout,
                 )
             except TimeoutError as exc:
                 if self._use_audio:
                     raise _AudioHeaderTimeoutError(
-                        "timed out waiting for FLV header with audio"
+                        f"timed out waiting {header_timeout:.1f}s for FLV header with audio"
                     ) from exc
                 raise
             if not flv_head.startswith(b"FLV"):
                 raise RuntimeError(f"FFmpeg did not emit FLV header: {flv_head[:4]!r}")
+            if self._use_audio:
+                self._audio_timeout_strikes = 0
+                self._next_audio_retry_mono = 0.0
             ext_head = bytes([*flv_head[:4], (flv_head[4] & 0x05) | 0x02, *flv_head[5:]])
             self.last_error = None
 

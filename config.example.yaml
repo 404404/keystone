@@ -33,8 +33,8 @@ aiport:
   stationary_timeout_seconds: 12.0  # Suppress parked/stationary objects after this many motionless seconds
   # Speech detection (Protect alrmSpeak / EventSmartAudio) with the ~2 MB MIT Silero VAD model.
   # Unlocks Protect's speech detection + native Speech-to-Text for audio-capable paired cameras.
-  # Nothing runs (no audio ffmpeg, no model download) until Protect enables speech detection for
-  # a camera with a microphone; then one lightweight 16 kHz audio decoder runs per such camera.
+  # Nothing runs (no audio ffmpeg, no model download) until Protect enables speech or audio alarm
+  # detection for a camera with a microphone; then one shared 16 kHz audio decoder runs per camera.
   audio_vad_enabled: true
   audio_vad_model_dir: ""           # Defaults to <state_dir>/models/silero-vad
   audio_vad_auto_download: true     # Fetch the pinned, SHA-256-verified model on first use
@@ -43,6 +43,19 @@ aiport:
   audio_vad_min_speech_ms: 600      # Sustained speech before "enter" (start time is backdated by this)
   audio_vad_hangover_ms: 2000       # Silence that ends a speech event
   audio_vad_max_event_seconds: 90   # Split very long conversations into separate events
+  # Smart Audio alarms (bark, baby cry, smoke, CO, siren, burglar/car alarm, car horn, glass break)
+  # via the ~16 MB Apache-2.0 Google YAMNet ONNX model. Shares the same 16 kHz PCM stream as Silero
+  # VAD and is lazily loaded only when Protect enables at least one non-speech audio alarm.
+  audio_alarms_enabled: true
+  audio_alarms_model_dir: ""        # Defaults to <state_dir>/models/yamnet
+  audio_alarms_auto_download: true  # Fetch the pinned, SHA-256-verified model on first use
+  audio_alarms_threads: 1           # One shared ONNX session for all cameras
+  audio_alarms_threshold: 0.35      # Baseline alarm score threshold (per-alarm rules adjust for CO/horn/glass)
+  audio_alarms_hop_ms: 480          # Sliding hop (ms) across the 975 ms YAMNet window
+  audio_alarms_hangover_ms: 3500    # Quiet time before ending an active alarm event
+  audio_alarms_cooldown_ms: 5000    # Per-alarm cooldown after an event closes
+  audio_alarms_max_event_seconds: 90
+  flv_audio_header_timeout: 15      # Initial FLV audio header wait (s) before video-only fallback (retried on reconnect)
 
 vision:
   provider: ollama                  # ollama | openai | openai-compatible | anthropic | disabled
