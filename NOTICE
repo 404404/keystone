@@ -23,6 +23,21 @@ Upstream code attribution & third-party model acknowledgments:
   ONNX models from Megvii-BaseDetection/YOLOX
   (https://github.com/Megvii-BaseDetection/YOLOX), verified by SHA-256 on
   download.
+- AI Port package detection (`package` / `packageMaincam`) uses D-FINE Small
+  trained on Objects365 (ustc-community/dfine_s_obj365,
+  https://huggingface.co/ustc-community/dfine_s_obj365; Peterande/D-FINE,
+  https://github.com/Peterande/D-FINE), licensed under the Apache License,
+  Version 2.0. ONNX exports are downloaded lazily at runtime from
+  https://huggingface.co/onnx-community/dfine_s_obj365-ONNX (pinned to commit
+  a61e4cdfe4f9d3188a305d91e37dbf38688ffbb8) and verified by SHA-256 on download
+  and again before every load:
+  * `onnx/model_int8.onnx` (default `aiport.package_quantization: int8`),
+    SHA-256 3355fe77be41bca48937cd5bb100de51e1bfd894e67275f6d398cfda35624838
+  * `onnx/model_fp16.onnx` (`fp16`),
+    SHA-256 0acee6c44082a997bb3b7a70709bcba893e63f9f8337e9a02d0345a7c0e88c1e
+  * `onnx/model.onnx` (`fp32`),
+    SHA-256 372feaa33ac6ba67d7df8589628f6abc395b3c6981c4edc70dfcfe2949751120
+  These weights are NOT included in this repository.
 - Optional speech-to-text uses OpenAI Whisper (MIT License,
   https://github.com/openai/whisper) ONNX exports from the onnx-community
   Hugging Face repos (whisper-tiny / whisper-base / whisper-small,

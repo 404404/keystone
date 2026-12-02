@@ -43,6 +43,18 @@ aiport:
   audio_vad_min_speech_ms: 600      # Sustained speech before "enter" (start time is backdated by this)
   audio_vad_hangover_ms: 2000       # Silence that ends a speech event
   audio_vad_max_event_seconds: 90   # Split very long conversations into separate events
+  # Native Protect Package Detection ("package" + "packageMaincam") via Apache-2.0 D-FINE Small
+  # Objects365 ONNX (~11 MB int8) + optional zero-shot CLIP verification. Lazy: nothing downloads
+  # or loads until Protect enables Package Detection for at least one paired camera.
+  package_enabled: true
+  package_quantization: int8        # int8 (~11 MB, default) | fp16 (~21 MB) | fp32 (~42 MB)
+  package_model_dir: ""             # Defaults to <state_dir>/models/dfine-package
+  package_auto_download: true       # Fetch the pinned, SHA-256-verified ONNX weights on first use
+  package_confidence_threshold: 0.45 # Minimum D-FINE Objects365 Storage box score (+0.10 without CLIP)
+  package_clip_verify: true         # Confirm candidate crops with shared CLIP (rejects bins/planters/chairs)
+  package_clip_min_margin: 0.02     # Required CLIP positive-vs-negative cosine margin
+  package_scan_interval_seconds: 2.0 # Minimum seconds between scans per camera during motion/activity
+  package_threads: 2                # Shared ONNX CPU threads for D-FINE package inference
 
 vision:
   provider: ollama                  # ollama | openai | openai-compatible | anthropic | disabled

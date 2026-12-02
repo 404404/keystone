@@ -259,6 +259,18 @@ class AiPortConfig:
     audio_vad_min_speech_ms: int = 600
     audio_vad_hangover_ms: int = 2000
     audio_vad_max_event_seconds: float = 90.0
+    # Package detection (Protect "package" + "packageMaincam") via Apache-2.0 D-FINE Small
+    # Objects365 ONNX + optional CLIP zero-shot verification. Lazy: nothing downloads or loads
+    # until Protect enables "package" on at least one paired camera.
+    package_enabled: bool = True
+    package_quantization: str = "int8"  # int8 (~11 MB, default) | fp16 (~21 MB) | fp32 (~42 MB)
+    package_model_dir: str = ""  # Defaults to <state_dir>/models/dfine-package
+    package_auto_download: bool = True
+    package_confidence_threshold: float = 0.45
+    package_clip_verify: bool = True
+    package_clip_min_margin: float = 0.02
+    package_scan_interval_seconds: float = 2.0
+    package_threads: int = 2
 
 
 @dataclass
@@ -297,6 +309,8 @@ class Config:
             self.aiport.detector_model_dir = str(self.state_dir / "models" / "yolox")
         if not self.aiport.audio_vad_model_dir:
             self.aiport.audio_vad_model_dir = str(self.state_dir / "models" / "silero-vad")
+        if not self.aiport.package_model_dir:
+            self.aiport.package_model_dir = str(self.state_dir / "models" / "dfine-package")
         if not self.embeddings.model_dir:
             self.embeddings.model_dir = str(self.state_dir / "models" / "clip-vit-l-14")
         if not self.faces.gallery_dir:
@@ -396,6 +410,7 @@ class Config:
             )
         self.aiport.analyze_max_width = width - (width % 2)  # MJPEG/yuv420 needs even widths
         self.validate_aiport_audio()
+        self.validate_aiport_package()
         self.validate_enhance()
 
     def validate_aiport_audio(self) -> None:
@@ -419,6 +434,28 @@ class Config:
         ap.audio_vad_max_event_seconds = float(ap.audio_vad_max_event_seconds)
         if not 5.0 <= ap.audio_vad_max_event_seconds <= 3600.0:
             raise ValueError("aiport.audio_vad_max_event_seconds must be between 5 and 3600")
+
+    def validate_aiport_package(self) -> None:
+        """Normalize and validate aiport.package_* (raises ValueError)."""
+        from .aiport_package import normalize_package_quantization
+
+        ap = self.aiport
+        for key in ("package_enabled", "package_auto_download", "package_clip_verify"):
+            if isinstance(getattr(ap, key), str):
+                setattr(ap, key, _as_bool(getattr(ap, key)))
+        ap.package_quantization = normalize_package_quantization(ap.package_quantization)
+        ap.package_threads = int(ap.package_threads)
+        if not 1 <= ap.package_threads <= 16:
+            raise ValueError("aiport.package_threads must be between 1 and 16")
+        ap.package_confidence_threshold = float(ap.package_confidence_threshold)
+        if not 0.05 <= ap.package_confidence_threshold <= 0.99:
+            raise ValueError("aiport.package_confidence_threshold must be between 0.05 and 0.99")
+        ap.package_clip_min_margin = float(ap.package_clip_min_margin)
+        if not -1.0 <= ap.package_clip_min_margin <= 1.0:
+            raise ValueError("aiport.package_clip_min_margin must be between -1.0 and 1.0")
+        ap.package_scan_interval_seconds = float(ap.package_scan_interval_seconds)
+        if not 0.25 <= ap.package_scan_interval_seconds <= 300.0:
+            raise ValueError("aiport.package_scan_interval_seconds must be between 0.25 and 300")
 
     def validate_enhance(self) -> None:
         """Normalize and validate enhance.* (raises ValueError)."""
@@ -542,6 +579,15 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("AIPORT_AUDIO_VAD_MIN_SPEECH_MS", cfg.aiport, "audio_vad_min_speech_ms", int),
         ("AIPORT_AUDIO_VAD_HANGOVER_MS", cfg.aiport, "audio_vad_hangover_ms", int),
         ("AIPORT_AUDIO_VAD_MAX_EVENT_SECONDS", cfg.aiport, "audio_vad_max_event_seconds", float),
+        ("AIPORT_PACKAGE_ENABLED", cfg.aiport, "package_enabled", _as_bool),
+        ("AIPORT_PACKAGE_QUANTIZATION", cfg.aiport, "package_quantization", str),
+        ("AIPORT_PACKAGE_MODEL_DIR", cfg.aiport, "package_model_dir", str),
+        ("AIPORT_PACKAGE_AUTO_DOWNLOAD", cfg.aiport, "package_auto_download", _as_bool),
+        ("AIPORT_PACKAGE_CONFIDENCE_THRESHOLD", cfg.aiport, "package_confidence_threshold", float),
+        ("AIPORT_PACKAGE_CLIP_VERIFY", cfg.aiport, "package_clip_verify", _as_bool),
+        ("AIPORT_PACKAGE_CLIP_MIN_MARGIN", cfg.aiport, "package_clip_min_margin", float),
+        ("AIPORT_PACKAGE_SCAN_INTERVAL_SECONDS", cfg.aiport, "package_scan_interval_seconds", float),
+        ("AIPORT_PACKAGE_THREADS", cfg.aiport, "package_threads", int),
         ("VISION_PROVIDER", cfg.vision, "provider", str),
         ("VISION_BASE_URL", cfg.vision, "base_url", str),
         ("VISION_MODEL", cfg.vision, "model", str),

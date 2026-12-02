@@ -207,6 +207,10 @@ class ClipOnnxEmbedder:
         self.active_provider: str = "unloaded"
 
     @property
+    def ready(self) -> bool:
+        return self._ready
+
+    @property
     def text_model_loaded(self) -> bool:
         return self._text_sess is not None
 

@@ -45,6 +45,7 @@ from .aiport_detector import (
     parse_protect_zones,
 )
 from .aiport_flv import FlvStreamRelay, redact_credentials, terminate_process
+from .aiport_package import DFinePackageDetector, PackageCameraState
 from .auth import (
     AuthRateLimiter,
     hash_password_sync,
@@ -53,6 +54,7 @@ from .auth import (
 )
 from .config import Config
 from .control import DeviceStateStore
+from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
 from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer
 from .tls import (
@@ -96,15 +98,17 @@ class PairedCameraState:
     faces_detected: int = 0
     lpr_last_mono: float = 0.0
     plates_recognized: int = 0
+    package_state: PackageCameraState | None = None
+    packages_detected: int = 0
 
 
 # Native Protect face scans run at most this often per camera while a person is visible.
 FACE_SCAN_INTERVAL_S = 1.5
 # AI Port LPR runs at most this often per camera while a vehicle is visible.
 LPR_MIN_INTERVAL_S = 1.5
-SMART_DETECT_TYPES = frozenset({"person", "vehicle", "animal"})
+SMART_DETECT_TYPES = frozenset({"person", "vehicle", "animal", "package"})
 # Smart detect object types Protect may enable via ChangeSmartDetectSettings objectTypes.
-SMART_DETECT_OBJECT_TYPES = frozenset({"person", "vehicle", "animal", "licensePlate"})
+SMART_DETECT_OBJECT_TYPES = frozenset({"person", "vehicle", "animal", "licensePlate", "package"})
 
 
 def person_face_regions(
@@ -177,11 +181,14 @@ class AiPortService:
         audio_vad: SileroVadDetector | None = None,
         face_recognizer: FaceRecognizer | None = None,
         lpr: LicensePlateRecognizer | None = None,
+        embedder: Embedder | None = None,
+        package_detector: DFinePackageDetector | None = None,
     ) -> None:
         self.config = config
         # Shared with the AI Key worker (no duplicate model weights in RAM).
         self.face_recognizer = face_recognizer
         self.lpr = lpr
+        self.embedder = embedder
         self.expected_fingerprint = expected_fingerprint
         self.state_dir = config.state_dir / "aiport"
         self.store = DeviceStateStore(self.state_dir, config.aiport.mac)
@@ -204,6 +211,19 @@ class AiPortService:
             ),
             auto_download=config.aiport.audio_vad_auto_download,
             threads=config.aiport.audio_vad_threads,
+        )
+        # Lazy: D-FINE is only fetched/loaded when >=1 paired camera has "package" enabled.
+        self.package_detector = package_detector or DFinePackageDetector(
+            model_dir=Path(
+                config.aiport.package_model_dir or (config.state_dir / "models" / "dfine-package")
+            ),
+            quantization=config.aiport.package_quantization,
+            auto_download=config.aiport.package_auto_download,
+            threads=config.aiport.package_threads,
+            confidence_threshold=config.aiport.package_confidence_threshold,
+            clip_verify=config.aiport.package_clip_verify,
+            clip_min_margin=config.aiport.package_clip_min_margin,
+            embedder=embedder,
         )
 
         self._started_at = time.monotonic()
@@ -233,6 +253,8 @@ class AiPortService:
         self.total_smart_events = 0
         self.total_audio_events = 0
         self.total_faces = 0
+        self.total_packages = 0
+        self._package_retry_after = 0.0
 
     @property
     def native_faces_enabled(self) -> bool:
@@ -306,6 +328,11 @@ class AiPortService:
             "nativeFaces": self.native_faces_enabled,
             "totalFaces": self.total_faces,
             "licensePlateRecognition": self.lpr_advertised,
+            "packageDetection": {
+                "enabled": self.package_advertised,
+                **self.package_detector.status(),
+                "totalPackages": self.total_packages,
+            },
             "pairedCameras": [
                 {
                     "deviceId": cam.device_id,
@@ -326,6 +353,8 @@ class AiPortService:
                     "facesDetected": cam.faces_detected,
                     "licensePlateEnabled": "licensePlate" in cam.enabled_types,
                     "platesRecognized": cam.plates_recognized,
+                    "packageEnabled": self.package_advertised and ("package" in cam.enabled_types),
+                    "packagesDetected": cam.packages_detected,
                 }
                 for cam in self._cameras.values()
             ],
@@ -338,6 +367,11 @@ class AiPortService:
             self.lpr is not None and self.config.lpr.enabled and self.config.lpr.native_protect
         )
 
+    @property
+    def package_advertised(self) -> bool:
+        """Native AI Port package detection (Protect ``package`` + ``packageMaincam``)."""
+        return bool(self.config.aiport.package_enabled)
+
     def _tracker_types(self, cam: PairedCameraState) -> set[str]:
         types = set(cam.enabled_types)
         if "licensePlate" in types and self.lpr_advertised:
@@ -346,6 +380,10 @@ class AiPortService:
 
     def _features_payload(self, *, has_audio: bool = True) -> dict[str, Any]:
         smart_detect = ["person", "vehicle", "animal", "lineCrossing", "lineCrossingCounting"]
+        if self.package_advertised:
+            # Protect 7.4 uses "package" for smartDetectTypes and "packageMaincam" for
+            # hasPackageZoneSupportForPrimaryLens (package zones on the primary camera lens).
+            smart_detect.extend(["package", "packageMaincam"])
         if self.lpr_advertised:
             # Protect excludes AI-Port-paired cameras from AI Key Legacy Camera Enhancement and
             # expects the AI Port itself to emit license plates in EventSmartDetect.
@@ -1298,6 +1336,8 @@ class AiPortService:
                 )
                 allowed = {str(t) for t in obj_types if str(t) in supported}
                 cam.enabled_types = allowed
+                if "package" not in allowed and cam.package_state is not None:
+                    cam.package_state.reset()
                 if cam.tracker is not None:
                     cam.tracker.allowed_types = self._tracker_types(cam)
             if "zones" in payload and isinstance(payload.get("zones"), dict):
@@ -1665,6 +1705,86 @@ class AiPortService:
                     plate.confidence,
                 )
 
+    def _package_enabled_for(self, cam: PairedCameraState) -> bool:
+        return bool(
+            self.package_advertised
+            and "package" in cam.enabled_types
+            and cam.tracker is not None
+        )
+
+    def _get_package_state(self, cam: PairedCameraState) -> PackageCameraState:
+        if cam.package_state is None:
+            cam.package_state = PackageCameraState(
+                scan_interval_seconds=self.config.aiport.package_scan_interval_seconds,
+            )
+        return cam.package_state
+
+    def _package_followup_due(self, cam: PairedCameraState, now_mono: float) -> bool:
+        if not self._package_enabled_for(cam) or cam.package_state is None:
+            return False
+        return cam.package_state.followup_due(now_mono)
+
+    def _update_package_person_state(
+        self, cam: PairedCameraState, dets: list[Any], now_mono: float
+    ) -> None:
+        if not self._package_enabled_for(cam):
+            return
+        person_active = any(d.object_type == "person" for d in dets) or (
+            cam.tracker is not None and cam.tracker.has_active_person()
+        )
+        self._get_package_state(cam).note_person_state(person_active, now_mono)
+
+    async def _maybe_scan_packages(
+        self,
+        cam: PairedCameraState,
+        dets: list[Any],
+        frame: bytes,
+        now_mono: float,
+        *,
+        has_motion: bool = True,
+    ) -> list[Any]:
+        """Throttled lazy D-FINE + optional CLIP package scan with arrival-only suppression."""
+        if not self._package_enabled_for(cam):
+            return []
+        if now_mono < self._package_retry_after:
+            return []
+        assert cam.tracker is not None
+        pkg_state = self._get_package_state(cam)
+        has_person_or_vehicle = any(d.object_type in {"person", "vehicle"} for d in dets)
+        if not pkg_state.should_scan(
+            now_mono,
+            has_motion=has_motion,
+            has_person_or_vehicle=has_person_or_vehicle,
+        ):
+            return []
+
+        pkg_state.mark_scanned(now_mono)
+        try:
+            verified = await self.package_detector.detect(
+                frame, filter_fn=cam.tracker.matches_zone
+            )
+        except Exception as exc:
+            if not self.package_detector.ready:
+                self._package_retry_after = now_mono + 60.0
+                LOG.warning(
+                    "AI Port package detector unavailable (%s); retrying in 60s", exc
+                )
+            else:
+                LOG.debug("AI Port package scan failed for %s: %s", cam.device_id, exc)
+            return []
+
+        arrivals = pkg_state.filter_arrivals(verified, now_mono)
+        if arrivals:
+            cam.packages_detected += len(arrivals)
+            self.total_packages += len(arrivals)
+            LOG.info(
+                "AI Port package arrival cam=%s count=%d bestConf=%.2f",
+                cam.device_id,
+                len(arrivals),
+                max(d.confidence for d in arrivals),
+            )
+        return arrivals
+
     async def _analyze_camera_loop(self, cam: PairedCameraState) -> None:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
         backoff = 1.0
@@ -1743,9 +1863,11 @@ class AiPortService:
                             cam.tracker.seed_baseline(dets, wall_ms=wall_ms)
                             continue
 
+                        package_followup_due = self._package_followup_due(cam, now_mono)
                         should_infer = (
                             cam.tracker.active
                             or has_motion
+                            or package_followup_due
                             or (now_mono - last_forced_infer >= 60.0)
                         )
                         if not should_infer:
@@ -1760,14 +1882,24 @@ class AiPortService:
                             wall_ms = int(time.time() * 1000) + self._clock_offset_ms
                             stream_ms = int((now_mono - self._started_at) * 1000)
 
-                        events = cam.tracker.update(
+                        pkg_dets = await self._maybe_scan_packages(
+                            cam,
                             dets,
+                            frame,
+                            now_mono,
+                            has_motion=has_motion,
+                        )
+                        all_dets = dets + pkg_dets if pkg_dets else dets
+
+                        events = cam.tracker.update(
+                            all_dets,
                             frame,
                             wall_ms=wall_ms,
                             stream_ms=stream_ms,
                             box_motion_fn=motion_gate.box_has_motion,
                             faces=faces,
                         )
+                        self._update_package_person_state(cam, dets, now_mono)
                         for ev_payload in events:
                             await self._send_msg("EventSmartDetect", ev_payload)
                             cam.events_emitted += 1
