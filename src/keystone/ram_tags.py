@@ -53,6 +53,17 @@ _SYNONYMS: dict[str, list[str]] = {
     "chicken": ["chicken", "bird", "animal"],
 }
 
+# Search expansions express alternatives. Keep them out of observed event tags.
+_CARRIERS = ("ups", "usps", "fedex", "amazon", "mail truck", "delivery")
+_SEARCH_ALIASES = {
+    **{word: ["truck", "van", "delivery", "box", "package"] for word in _CARRIERS},
+    "predator": ["coyote", "fox", "owl", "eagle", "raccoon", "wolf", "bear", "snake"],
+    **{word: ["chicken", "hen", "bird"] for word in ("chicken", "chickens", "rooster")},
+    "hawk": ["bird"], "bobcat": ["animal"], "skunk": ["animal"], "opossum": ["animal"],
+    "semi": ["truck", "vehicle"], "ev": ["car", "vehicle"],
+    "jacket": ["jacket", "coat"], "hat": ["hat", "cap"],
+}
+
 # Stopwords we never want to map into noisy RAM tags from free-form sentences.
 _STOPWORDS = frozenset({
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have",
@@ -76,12 +87,14 @@ _OBJECT_FILTER_WORDS: dict[str, frozenset[str]] = {
         "sedan", "van", "vans", "minivan", "pickup", "tesla", "toyota", "honda",
         "ford", "bmw", "mercedes", "audi", "rivian", "subaru", "chevrolet", "jeep",
         "porsche", "nissan", "hyundai", "kia", "volkswagen", "lexus", "mazda",
-        "motorcycle", "motorbike", "scooter", "bike", "bicycle", "bus", "trailer",
+        "motorcycle", "motorbike", "scooter", "bike", "bicycle", "bus", "trailer", "ev", "semi",
     }),
     "animal": frozenset({
         "animal", "animals", "dog", "dogs", "cat", "cats", "pet", "pets", "bird",
         "birds", "deer", "bear", "coyote", "fox", "raccoon", "squirrel", "rabbit",
-        "chicken", "chickens", "hen", "rooster", "puppy", "kitten", "wildlife",
+        "chicken", "chickens", "hen", "rooster", "puppy", "kitten", "wildlife", "predator",
+        "owl", "eagle", "wolf", "snake", "hawk", "bobcat", "opossum", "skunk", "goat",
+        "crow", "duck", "horse", "mouse", "rat", "raven", "turkey",
     }),
     "package": frozenset({
         "package", "packages", "parcel", "parcels", "box", "boxes", "envelope",
@@ -213,6 +226,20 @@ class RamTagVocabulary:
         ranked = sorted(scored.items(), key=lambda kv: (-kv[1], kv[0]))[:max_tags]
         return [{"tag": tag, "confScore": score} for tag, score in ranked]
 
+    def vehicle_tags(self, nickname: str) -> list[str]:
+        """Extract vehicle descriptors from a household name such as Smith's Truck."""
+        tags = self.resolve_single("vehicle")
+        for token in _TOKEN_RE.findall(nickname.lower()):
+            if token in _OBJECT_FILTER_WORDS["vehicle"]:
+                tags.extend(self._query_tags(token))
+        return list(dict.fromkeys(tags))
+
+    def _query_tags(self, word: str) -> list[str]:
+        tags = self.resolve_single(word)
+        for variant in _singular_variants(word):
+            tags.extend(tag for tag in _SEARCH_ALIASES.get(variant, []) if tag in self.tags)
+        return list(dict.fromkeys(tags))
+
     def match_query_tags(self, query: str, *, max_entries: int = 8) -> list[dict[str, Any]]:
         """Extract `keyTags` for Protect NL_PARSE (required by Protect AI Trigger Alarms)."""
         tokens = _TOKEN_RE.findall((query or "").lower())
@@ -225,23 +252,23 @@ class RamTagVocabulary:
         while i < len(tokens):
             if i + 1 < len(tokens):
                 bg = f"{tokens[i]} {tokens[i + 1]}"
-                if bg in self.tags and bg not in seen_words:
+                if (bg in self.tags or bg in _SEARCH_ALIASES or bg in _SYNONYMS) and bg not in seen_words:
                     seen_words.add(bg)
-                    phrase_tags = [bg]
+                    phrase_tags = self._query_tags(bg)
                     for part in (tokens[i], tokens[i + 1]):
                         if part not in _STOPWORDS:
-                            for t in self.resolve_single(part):
+                            for t in self._query_tags(part):
                                 if t not in phrase_tags:
                                     phrase_tags.append(t)
-                    results.append({"matchedWord": bg, "tags": phrase_tags[:5]})
+                    results.append({"matchedWord": bg, "tags": phrase_tags})
                     i += 2
                     continue
             tok = tokens[i]
             if tok not in _STOPWORDS and tok not in seen_words and len(tok) >= 2:
-                matched = self.resolve_single(tok)
+                matched = self._query_tags(tok)
                 if matched:
                     seen_words.add(tok)
-                    results.append({"matchedWord": tok, "tags": matched[:3]})
+                    results.append({"matchedWord": tok, "tags": matched})
             i += 1
             if len(results) >= max_entries:
                 break
@@ -250,7 +277,7 @@ class RamTagVocabulary:
     @staticmethod
     def infer_object_types(query: str) -> list[str]:
         """Infer Protect objectTypes filter (person/vehicle/animal/package) from query words."""
-        words = set(_TOKEN_RE.findall((query or "").lower()))
+        words = {v for w in _TOKEN_RE.findall((query or "").lower()) for v in _singular_variants(w)}
         return [
             kind
             for kind, vocab in _OBJECT_FILTER_WORDS.items()
