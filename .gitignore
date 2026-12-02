@@ -12,6 +12,7 @@ pgdata/
 models/
 config.yaml
 config.local.yaml
+AGENTS.local.md
 .env
 *.crt
 *.key
