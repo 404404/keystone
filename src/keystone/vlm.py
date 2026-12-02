@@ -6,17 +6,31 @@ import base64
 import json
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
 
 import aiohttp
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 from .brand import USER_AGENT
 from .config import VisionConfig
 
 LOG = logging.getLogger(__name__)
+
+VISION_FRAME_LAYOUTS = ("separate", "strip", "hybrid")
+
+
+def normalize_frame_layout(value: str) -> str:
+    """Return canonical vision.frame_layout ('separate' | 'strip' | 'hybrid') or raise."""
+    key = str(value or "separate").strip().lower()
+    if key not in VISION_FRAME_LAYOUTS:
+        raise ValueError(
+            f"vision.frame_layout must be one of {VISION_FRAME_LAYOUTS} (got {value!r})"
+        )
+    return key
+
 
 NAME_RULES = (
     "Never guess, infer, or invent a person's name. Only if a 'Known people' line is provided may you "
@@ -25,29 +39,20 @@ NAME_RULES = (
 )
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You analyze security camera event frames and return ONLY valid JSON with no markdown.\n"
-    "When multiple images are provided, they are chronological frames (earliest to latest) from the same short video clip.\n"
-    "Compare the subject's position across frames to describe its actual motion "
-    "(e.g. driving past, turning in, pulling out, walking across, or stationary/parked).\n"
-    "Do NOT assume a vehicle is parked unless it stays in the same position across multiple frames; "
-    "if only a single frame is shown, avoid claiming it is parked unless clearly stationary in a parking spot.\n"
-    "If camera layout context is provided, use it to describe direction accurately "
-    "(e.g. entering vs. exiting, moving toward vs. away from the house, or driving past on the street).\n"
-    "If a related sighting from another camera is provided, use it ONLY to clarify ambiguous details "
-    "(such as vehicle make or body type) when visually consistent with these frames; "
-    "never copy details that contradict what is visible here.\n"
-    "Be concrete, accurate, and concise. Only describe details clearly visible.\n"
-    "For vehicles: identify color, make/brand (e.g. Tesla, Toyota, Ford, UPS, FedEx, Amazon, USPS), "
-    "and body type (sedan, SUV, pickup truck, van, motorcycle) when visually clear; "
-    "do not guess a specific model name unless clearly distinguishable.\n"
-    "For people: identify clothing color/type, accessories (backpack, hat, package), and action.\n"
+    "Analyze security camera frames. Return ONLY compact single-line JSON (no markdown or extra whitespace/newlines).\n"
+    "Multiple images or F1/F2/F3 panels are chronological frames (earliest to latest); compare positions for motion "
+    "(driving past, turning in, pulling out, walking, parked). Never assume parked unless stationary across frames "
+    "(or unmistakably parked in a single frame).\n"
+    "Use camera layout hints for direction (entering/exiting, toward/away, passing) and related-camera sightings only "
+    "when visually consistent.\n"
+    "Only state clearly visible details — "
+    "vehicles: color, clear brand (Tesla, Toyota, Ford, UPS, FedEx, Amazon, USPS), body type (sedan, SUV, pickup truck, van, motorcycle; no guessed models); "
+    "people: clothing, accessories (backpack, hat, package), action; "
+    "animals: species, color.\n"
     f"{NAME_RULES}"
-    "For animals: identify species and color.\n"
-    "Return JSON matching this exact schema:\n"
-    '{"description": "One concise sentence (<= 22 words) naming the main subject, clearly visible specifics, and motion/action.", '
-    '"tags": ["lowercase", "single-or-two-word", "tags"], '
-    '"attributes": {"vehicle_color": "", "vehicle_make": "", "vehicle_type": "", '
-    '"clothing": "", "accessories": "", "carrier": ""}}'
+    'Schema: {"description":"<=22 word sentence with subject, specifics, motion","tags":["lowercase tags"],"attributes":{}}\n'
+    "Attribute keys (vehicle_color, vehicle_make, vehicle_type, clothing, accessories, carrier): "
+    "ONLY include keys with a non-empty value; omit empty keys entirely."
 )
 
 _JSON_SCHEMA: dict[str, Any] = {
@@ -71,13 +76,13 @@ _JSON_SCHEMA: dict[str, Any] = {
 }
 
 _SUMMARY_SYSTEM_PROMPT = (
-    "You analyze a security camera frame and return ONLY valid JSON with no markdown.\n"
-    "Write one concrete, accurate sentence (<= 22 words) describing only what is clearly visible: "
-    "vehicle color/make/type, person clothing/accessories/action, or animal species/color.\n"
-    "Do not guess whether a vehicle is parked or moving from a single still frame unless visually unmistakable.\n"
-    "If camera layout or related sighting context is provided, use it only when visually consistent with the frame.\n"
+    "Analyze a security camera frame. Return ONLY compact single-line JSON (no markdown or extra whitespace/newlines).\n"
+    "Write one concrete sentence (<= 22 words) describing only clearly visible details: "
+    "vehicle color/make/type, person clothing/accessories/action, or animal species/color. "
+    "Do not guess parked vs moving from a single still unless unmistakable. "
+    "Use camera layout or related sighting context only when visually consistent.\n"
     f"{NAME_RULES}"
-    'Return JSON matching this exact schema: {"description": "..."}'
+    'Schema: {"description":"..."}'
 )
 
 _SUMMARY_JSON_SCHEMA: dict[str, Any] = {
@@ -139,6 +144,72 @@ def prepare_image_jpeg(image_bytes: bytes, max_side: int = 960, quality: int = 8
         out = BytesIO()
         rgb.save(out, format="JPEG", quality=quality)
         return out.getvalue()
+
+
+def _badge_font(tile_w: int) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    size = max(11, min(22, tile_w // 22))
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def make_frame_strip(
+    images: Sequence[bytes],
+    *,
+    tile_width: int = 512,
+    quality: int = 85,
+    labels: Sequence[str] | None = None,
+    gap: int = 2,
+) -> bytes:
+    """Tile chronological frames horizontally into one RGB JPEG with F1/F2/F3 corner badges."""
+    if not images:
+        raise ValueError("At least one image is required")
+    max_tile_w = max(16, int(tile_width))
+    tiles: list[Image.Image] = []
+    for raw in images:
+        with Image.open(BytesIO(raw)) as img:
+            rgb = img.convert("RGB")
+            w, h = rgb.size
+            if w > max_tile_w:
+                new_h = max(1, round(h * (max_tile_w / w)))
+                rgb = rgb.resize((max_tile_w, new_h), Image.Resampling.LANCZOS)
+            tiles.append(rgb)
+
+    sep = max(0, int(gap))
+    total_w = sum(t.width for t in tiles) + sep * max(0, len(tiles) - 1)
+    total_h = max(t.height for t in tiles)
+    canvas = Image.new("RGB", (total_w, total_h), (16, 16, 16))
+    draw = ImageDraw.Draw(canvas)
+
+    x_off = 0
+    for idx, tile in enumerate(tiles):
+        y_off = (total_h - tile.height) // 2
+        canvas.paste(tile, (x_off, y_off))
+        label = labels[idx] if labels and idx < len(labels) else f"F{idx + 1}"
+        if label:
+            font = _badge_font(tile.width)
+            pad = max(2, min(6, tile.width // 64))
+            bbox = draw.textbbox((0, 0), label, font=font)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+            bx1 = x_off + pad
+            by1 = y_off + pad
+            bx2 = min(x_off + tile.width - 1, bx1 + tw + pad * 2)
+            by2 = min(y_off + tile.height - 1, by1 + th + pad * 2)
+            if bx2 > bx1 and by2 > by1:
+                draw.rectangle((bx1, by1, bx2, by2), fill=(0, 0, 0))
+                draw.text(
+                    (bx1 + pad - bbox[0], by1 + pad - bbox[1]),
+                    label,
+                    fill=(255, 255, 255),
+                    font=font,
+                )
+        x_off += tile.width + sep
+
+    out = BytesIO()
+    canvas.save(out, format="JPEG", quality=int(quality))
+    return out.getvalue()
 
 
 def parse_vision_output(raw_text: str) -> VisionResult:
@@ -233,36 +304,83 @@ class VisionClient:
         max_side = min(640, self.config.max_image_side) if summary_only else self.config.max_image_side
         max_frames = 1 if summary_only else self.config.max_frames
         max_tokens = min(100, self.config.max_tokens) if summary_only else self.config.max_tokens
-        prepared = [
-            prepare_image_jpeg(img, max_side=max_side)
-            for img in images[:max_frames]
-        ]
-        b64_images = [base64.b64encode(img).decode("ascii") for img in prepared]
+        selected = images[:max_frames]
+        layout = (
+            "separate"
+            if summary_only
+            else normalize_frame_layout(getattr(self.config, "frame_layout", "separate"))
+        )
+
         if summary_only:
+            prepared = [prepare_image_jpeg(selected[0], max_side=max_side)]
             system_prompt = _SUMMARY_SYSTEM_PROMPT
             user_prompt = "Describe this security camera frame in one concise sentence."
             schema = _SUMMARY_JSON_SCHEMA
         else:
             system_prompt = self.config.custom_prompt.strip() or DEFAULT_SYSTEM_PROMPT
-            if len(prepared) > 1:
-                if frame_offsets_s and len(frame_offsets_s) >= len(prepared):
-                    base_t = frame_offsets_s[0]
-                    labels = ", ".join(
-                        f"Frame {idx + 1} at t={'0.0s' if idx == 0 else f'+{max(0.0, offset - base_t):.1f}s'}"
-                        for idx, offset in enumerate(frame_offsets_s[: len(prepared)])
-                    )
+            schema = _JSON_SCHEMA
+            n_frames = len(selected)
+            has_offsets = bool(frame_offsets_s and len(frame_offsets_s) >= n_frames)
+
+            def _offset_labels(prefix: str) -> str:
+                assert frame_offsets_s is not None
+                base_t = frame_offsets_s[0]
+                return ", ".join(
+                    f"{prefix}{idx + 1} at t={'0.0s' if idx == 0 else f'+{max(0.0, offset - base_t):.1f}s'}"
+                    for idx, offset in enumerate(frame_offsets_s[:n_frames])
+                )
+
+            if n_frames >= 2 and layout == "strip":
+                prepared = [make_frame_strip(selected, tile_width=min(512, max_side))]
+                if has_offsets:
                     user_prompt = (
-                        f"These {len(prepared)} images are chronological frames from a security camera clip "
-                        f"({labels}). Compare subject movement across frames and return the JSON object."
+                        f"This horizontal strip shows {n_frames} chronological frames left-to-right "
+                        f"({_offset_labels('F')}). Compare subject movement across panels and return "
+                        "compact single-line JSON."
                     )
                 else:
                     user_prompt = (
-                        f"These {len(prepared)} images are chronological frames from a security camera clip "
-                        "(earliest to latest). Compare subject movement across frames and return the JSON object."
+                        f"This horizontal strip shows {n_frames} chronological frames left-to-right "
+                        f"(F1 to F{n_frames}, earliest to latest). Compare subject movement across "
+                        "panels and return compact single-line JSON."
+                    )
+            elif n_frames >= 2 and layout == "hybrid":
+                mid_idx = n_frames // 2
+                prepared = [
+                    make_frame_strip(selected, tile_width=min(448, max_side)),
+                    prepare_image_jpeg(selected[mid_idx], max_side=max_side),
+                ]
+                if has_offsets:
+                    user_prompt = (
+                        f"Image 1 is a horizontal strip of {n_frames} chronological frames "
+                        f"({_offset_labels('F')}) showing motion. Image 2 is the high-resolution "
+                        f"keyframe (F{mid_idx + 1}) for fine detail. Compare movement across the "
+                        "strip, read details from the keyframe, and return compact single-line JSON."
+                    )
+                else:
+                    user_prompt = (
+                        f"Image 1 is a horizontal strip of {n_frames} chronological frames "
+                        f"(F1 to F{n_frames}, earliest to latest) showing motion. Image 2 is the "
+                        f"high-resolution keyframe (F{mid_idx + 1}) for fine detail. Compare "
+                        "movement across the strip, read details from the keyframe, and return "
+                        "compact single-line JSON."
                     )
             else:
-                user_prompt = "Analyze this security camera event and return the JSON object."
-            schema = _JSON_SCHEMA
+                prepared = [prepare_image_jpeg(img, max_side=max_side) for img in selected]
+                if len(prepared) > 1:
+                    if has_offsets:
+                        user_prompt = (
+                            f"These {len(prepared)} images are chronological frames from a security camera clip "
+                            f"({_offset_labels('Frame ')}). Compare subject movement across frames and return the JSON object."
+                        )
+                    else:
+                        user_prompt = (
+                            f"These {len(prepared)} images are chronological frames from a security camera clip "
+                            "(earliest to latest). Compare subject movement across frames and return the JSON object."
+                        )
+                else:
+                    user_prompt = "Analyze this security camera event and return the JSON object."
+        b64_images = [base64.b64encode(img).decode("ascii") for img in prepared]
         people_line = build_people_line(people)
         if people_line:
             user_prompt += f"\n{people_line}"

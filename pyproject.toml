@@ -40,6 +40,10 @@ dev = [
 mqtt = [
     "aiomqtt>=2.3,<3",
 ]
+openvino = [
+    "onnxruntime-openvino>=1.21.0",
+    "openvino>=2025.0.0",
+]
 
 [project.scripts]
 keystone = "keystone.cli:main"

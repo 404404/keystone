@@ -84,10 +84,23 @@ class VisionConfig:
     num_ctx: int = 4096
     max_image_side: int = 960
     max_frames: int = 3
+    frame_layout: str = "separate"  # "separate" | "strip" | "hybrid"
     max_concurrency: int = 1
     custom_prompt: str = ""
     cross_camera_context_seconds: int = 90  # 0 disables cross-camera context sharing
     cross_camera_min_similarity: float = 0.62
+
+
+@dataclass
+class AccelerationConfig:
+    """Hardware acceleration for ONNX Runtime (OpenVINO) and AI Port FFmpeg decode (VA-API)."""
+
+    provider: str = "auto"  # "auto" | "cpu" | "openvino"
+    openvino_device: str = "AUTO:GPU,CPU"  # "GPU" | "NPU" | "CPU" | "AUTO:GPU,CPU" | "AUTO:NPU,GPU,CPU"
+    openvino_cache_dir: str = ""  # Defaults to <state_dir>/ov_cache
+    openvino_precision: str = "FP16"  # "FP16" | "FP32" | "ACCURACY" (applied on GPU/NPU)
+    ffmpeg_hwaccel: str = "none"  # "none" | "auto" | "vaapi"
+    ffmpeg_device: str = "/dev/dri/renderD128"
 
 
 @dataclass
@@ -270,6 +283,7 @@ class Config:
     device: DeviceConfig = field(default_factory=DeviceConfig)
     aiport: AiPortConfig = field(default_factory=AiPortConfig)
     vision: VisionConfig = field(default_factory=VisionConfig)
+    acceleration: AccelerationConfig = field(default_factory=AccelerationConfig)
     embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
     faces: FacesConfig = field(default_factory=FacesConfig)
     enhance: EnhanceConfig = field(default_factory=EnhanceConfig)
@@ -305,6 +319,10 @@ class Config:
             self.faces.model_dir = str(self.state_dir / "models" / "face")
         if not self.enhance.model_dir:
             self.enhance.model_dir = str(self.state_dir / "models" / "gfpgan")
+        if not self.acceleration.openvino_cache_dir:
+            self.acceleration.openvino_cache_dir = str(self.state_dir / "ov_cache")
+        self.validate_acceleration()
+        self.validate_vision()
         self.validate_resource_tuning()
         self.validate_stt()
         self.validate_lpr()
@@ -442,6 +460,27 @@ class Config:
         if enh.idle_unload_seconds < 0:
             raise ValueError("enhance.idle_unload_seconds must be >= 0")
 
+    def validate_acceleration(self) -> None:
+        """Normalize and validate acceleration.* (raises ValueError on invalid values)."""
+        from .ort_runtime import (
+            normalize_accel_provider,
+            normalize_ffmpeg_hwaccel,
+            normalize_openvino_precision,
+        )
+
+        acc = self.acceleration
+        acc.provider = normalize_accel_provider(acc.provider)
+        acc.openvino_device = (acc.openvino_device or "AUTO:GPU,CPU").strip() or "AUTO:GPU,CPU"
+        acc.openvino_precision = normalize_openvino_precision(acc.openvino_precision)
+        acc.ffmpeg_hwaccel = normalize_ffmpeg_hwaccel(acc.ffmpeg_hwaccel)
+        acc.ffmpeg_device = (acc.ffmpeg_device or "/dev/dri/renderD128").strip() or "/dev/dri/renderD128"
+
+    def validate_vision(self) -> None:
+        """Normalize and validate vision.* layout settings."""
+        from .vlm import normalize_frame_layout
+
+        self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
+
 
 def _as_bool(val: str) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
@@ -549,8 +588,15 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("VISION_KEEP_ALIVE", cfg.vision, "keep_alive", str),
         ("VISION_TIMEOUT", cfg.vision, "timeout_seconds", float),
         ("VISION_MAX_FRAMES", cfg.vision, "max_frames", int),
+        ("VISION_FRAME_LAYOUT", cfg.vision, "frame_layout", str),
         ("VISION_CROSS_CAMERA_SECONDS", cfg.vision, "cross_camera_context_seconds", int),
         ("VISION_CROSS_CAMERA_MIN_SIMILARITY", cfg.vision, "cross_camera_min_similarity", float),
+        ("ACCEL_PROVIDER", cfg.acceleration, "provider", str),
+        ("ACCEL_OPENVINO_DEVICE", cfg.acceleration, "openvino_device", str),
+        ("ACCEL_OPENVINO_CACHE_DIR", cfg.acceleration, "openvino_cache_dir", str),
+        ("ACCEL_PRECISION", cfg.acceleration, "openvino_precision", str),
+        ("ACCEL_FFMPEG_HWACCEL", cfg.acceleration, "ffmpeg_hwaccel", str),
+        ("ACCEL_FFMPEG_DEVICE", cfg.acceleration, "ffmpeg_device", str),
         ("EMBEDDINGS_ENABLED", cfg.embeddings, "enabled", _as_bool),
         ("EMBEDDINGS_BACKEND", cfg.embeddings, "backend", str),
         ("EMBEDDINGS_MODEL_DIR", cfg.embeddings, "model_dir", str),

@@ -55,6 +55,7 @@ from .config import Config
 from .control import DeviceStateStore
 from .face import DetectedFace, FaceRecognizer
 from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer
+from .ort_runtime import probe_vaapi_device
 from .tls import (
     PinnedTCPConnector,
     build_client_ssl_context,
@@ -96,6 +97,8 @@ class PairedCameraState:
     faces_detected: int = 0
     lpr_last_mono: float = 0.0
     plates_recognized: int = 0
+    vaapi_disabled: bool = False
+    vaapi_active: bool = False
 
 
 # Native Protect face scans run at most this often per camera while a person is visible.
@@ -165,6 +168,45 @@ def analyzer_video_filter(detect_fps: float, max_width: int) -> str:
     return f"fps={detect_fps},scale=w='trunc(min(iw,{width})/2)*2':h=-2"
 
 
+def build_analyzer_ffmpeg_args(
+    *,
+    ffmpeg_path: str,
+    stream_url: str,
+    detect_fps: float,
+    analyze_max_width: int,
+    vaapi_device: str | None = None,
+) -> list[str]:
+    """Build the AI Port analyzer ffmpeg command (with optional VA-API hardware decode)."""
+    args = [
+        ffmpeg_path,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-rtsp_transport",
+        "tcp",
+    ]
+    if vaapi_device:
+        args.extend(["-hwaccel", "vaapi", "-hwaccel_device", vaapi_device])
+    args.extend(
+        [
+            "-i",
+            stream_url,
+            "-an",
+            "-vf",
+            analyzer_video_filter(detect_fps, analyze_max_width),
+            "-q:v",
+            "4",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ]
+    )
+    return args
+
+
 class AiPortService:
     """Emulates a native UniFi UP AI PORT X (0xa5f5) supporting up to 10x 1080p ONVIF cameras."""
 
@@ -195,6 +237,7 @@ class AiPortService:
             auto_download=config.aiport.detector_auto_download,
             threads=config.aiport.detector_threads,
             confidence_threshold=config.aiport.confidence_threshold,
+            acceleration=config.acceleration,
         )
         self.snapshots = SnapshotRingBuffer(max_items=256)
         # Lazy: the Silero model is only fetched/loaded when a camera's VAD loop first starts.
@@ -299,6 +342,7 @@ class AiPortService:
             "connections": self.connections,
             "lastError": self.last_error,
             "totalSmartEvents": self.total_smart_events,
+            "detectorProvider": getattr(self.detector, "active_provider", "unknown"),
             "analyzeMaxWidth": self.config.aiport.analyze_max_width,
             "audioVadEnabled": bool(self.config.aiport.audio_vad_enabled),
             "audioVad": self.audio_vad.status(),
@@ -326,6 +370,7 @@ class AiPortService:
                     "facesDetected": cam.faces_detected,
                     "licensePlateEnabled": "licensePlate" in cam.enabled_types,
                     "platesRecognized": cam.plates_recognized,
+                    "vaapiActive": cam.vaapi_active,
                 }
                 for cam in self._cameras.values()
             ],
@@ -1058,6 +1103,7 @@ class AiPortService:
             self._cameras[dev_id] = cam
         elif cam.stream_url != stream_url:
             cam.stream_url = stream_url
+            cam.vaapi_disabled = False
             url_changed = True
 
         cam.width = int(payload.get("width") or cam.width or 1920)
@@ -1665,6 +1711,16 @@ class AiPortService:
                     plate.confidence,
                 )
 
+    def _should_use_vaapi(self, cam: PairedCameraState) -> bool:
+        if cam.vaapi_disabled:
+            return False
+        mode = (self.config.acceleration.ffmpeg_hwaccel or "none").strip().lower()
+        if mode == "vaapi":
+            return True
+        if mode == "auto":
+            return probe_vaapi_device(self.config.acceleration.ffmpeg_device)
+        return False
+
     async def _analyze_camera_loop(self, cam: PairedCameraState) -> None:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
         backoff = 1.0
@@ -1674,37 +1730,24 @@ class AiPortService:
 
         while self._cameras.get(cam.device_id) is cam:
             proc: asyncio.subprocess.Process | None = None
+            use_vaapi = self._should_use_vaapi(cam)
+            cam.vaapi_active = use_vaapi
+            frames_this_run = 0
+            immediate_retry = False
             try:
-                args = [
-                    self.config.ffmpeg_path,
-                    "-nostdin",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-rtsp_transport",
-                    "tcp",
-                    "-i",
-                    cam.stream_url,
-                    "-an",
-                    "-vf",
-                    analyzer_video_filter(
-                        self.config.aiport.detect_fps, self.config.aiport.analyze_max_width
-                    ),
-                    "-q:v",
-                    "4",
-                    "-f",
-                    "image2pipe",
-                    "-vcodec",
-                    "mjpeg",
-                    "pipe:1",
-                ]
+                args = build_analyzer_ffmpeg_args(
+                    ffmpeg_path=self.config.ffmpeg_path,
+                    stream_url=cam.stream_url,
+                    detect_fps=self.config.aiport.detect_fps,
+                    analyze_max_width=self.config.aiport.analyze_max_width,
+                    vaapi_device=self.config.acceleration.ffmpeg_device if use_vaapi else None,
+                )
                 proc = await asyncio.create_subprocess_exec(
                     *args,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
                 assert proc.stdout is not None
-                backoff = 1.0
                 buf = bytearray()
                 last_forced_infer = 0.0
 
@@ -1727,6 +1770,8 @@ class AiPortService:
                         frame = bytes(buf[soi : eoi + 2])
                         del buf[: eoi + 2]
 
+                        frames_this_run += 1
+                        backoff = 1.0
                         cam.latest_frame = frame
                         cam.frames_analyzed += 1
 
@@ -1792,14 +1837,41 @@ class AiPortService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                LOG.warning(
-                    "AI Port analyzer for %s interrupted (%s); retrying in %.0fs",
-                    cam.device_id,
-                    redact_credentials(str(exc)),
-                    backoff,
-                )
-                backoff = min(15.0, backoff * 2)
+                if use_vaapi and frames_this_run == 0:
+                    cam.vaapi_disabled = True
+                    cam.vaapi_active = False
+                    immediate_retry = True
+                    LOG.warning(
+                        "AI Port VA-API decode failed for %s (%s) with 0 frames decoded; "
+                        "disabling VA-API for this camera and retrying with software decode",
+                        cam.device_id,
+                        redact_credentials(str(exc)),
+                    )
+                else:
+                    LOG.warning(
+                        "AI Port analyzer for %s interrupted (%s); retrying in %.0fs",
+                        cam.device_id,
+                        redact_credentials(str(exc)),
+                        backoff,
+                    )
+                    backoff = min(15.0, backoff * 2)
             finally:
                 await terminate_process(proc)
-            if self._cameras.get(cam.device_id) is cam:
+            if (
+                use_vaapi
+                and frames_this_run == 0
+                and not cam.vaapi_disabled
+                and self._cameras.get(cam.device_id) is cam
+            ):
+                cam.vaapi_disabled = True
+                cam.vaapi_active = False
+                immediate_retry = True
+                rc = proc.returncode if proc is not None else None
+                LOG.warning(
+                    "AI Port VA-API ffmpeg exited (rc=%s) with 0 frames decoded for %s; "
+                    "disabling VA-API for this camera and retrying with software decode",
+                    rc,
+                    cam.device_id,
+                )
+            if self._cameras.get(cam.device_id) is cam and not immediate_retry:
                 await asyncio.sleep(backoff)

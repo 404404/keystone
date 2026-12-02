@@ -54,9 +54,20 @@ vision:
   num_ctx: 4096
   max_image_side: 960
   max_frames: 3
+  frame_layout: separate            # separate (default) | strip (1 labeled tiled image) | hybrid (motion strip + full-res keyframe)
   max_concurrency: 1
   cross_camera_context_seconds: 90  # Share CLIP-verified captions across cameras within this window (0 disables)
   cross_camera_min_similarity: 0.62 # Minimum CLIP cosine similarity required to share context across cameras
+
+# Optional hardware acceleration for ONNX Runtime (OpenVINO) and AI Port FFmpeg decode (VA-API).
+# Install OpenVINO support with: pip install -e ".[openvino]" (or replace onnxruntime with onnxruntime-openvino).
+acceleration:
+  provider: auto                    # auto (uses OpenVINO when available, else CPU) | cpu | openvino
+  openvino_device: "AUTO:GPU,CPU"   # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU
+  # openvino_cache_dir: /state/ov_cache  # Defaults to <state_dir>/ov_cache (persists compiled GPU/NPU blobs)
+  openvino_precision: FP16          # FP16 | FP32 | ACCURACY (applied on GPU/NPU; omitted on CPU)
+  ffmpeg_hwaccel: none              # none | auto (probe device) | vaapi (AI Port analyzer decode; auto-falls back to CPU)
+  ffmpeg_device: /dev/dri/renderD128
 
 # Optional per-camera spatial hints (keyed by UniFi Protect camera ID).
 # Helps the vision model tell entering vs. exiting, toward vs. away from the house, or passing street traffic.

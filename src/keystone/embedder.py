@@ -17,7 +17,8 @@ import numpy as np
 from PIL import Image
 
 from .brand import USER_AGENT
-from .config import EmbeddingsConfig
+from .config import AccelerationConfig, EmbeddingsConfig
+from .ort_runtime import create_onnx_session, extract_openvino_device
 
 LOG = logging.getLogger(__name__)
 
@@ -179,8 +180,14 @@ class ClipOnnxEmbedder:
     model_name = CLIP_MODEL_NAME
     dimensions = CLIP_DIM
 
-    def __init__(self, config: EmbeddingsConfig) -> None:
+    def __init__(
+        self,
+        config: EmbeddingsConfig,
+        *,
+        acceleration: AccelerationConfig | None = None,
+    ) -> None:
         self.config = config
+        self.acceleration = acceleration
         self.model_dir = Path(config.model_dir)
         self.quantization = normalize_quantization(getattr(config, "quantization", "fp32"))
         self.lazy_text_model = bool(getattr(config, "lazy_text_model", False))
@@ -197,14 +204,14 @@ class ClipOnnxEmbedder:
         self._lock = asyncio.Lock()  # guards prepare()/vision load
         self._text_lock = asyncio.Lock()  # guards lazy text load/unload
         self._ready = False
-        self._providers: list[str] = []
-        self._session_opts: Any = None
         self._text_last_used = 0.0
         self._unload_handle: asyncio.TimerHandle | None = None
         self._unload_task: asyncio.Task[None] | None = None
         self.text_model_loads = 0
         self.text_model_unloads = 0
         self.active_provider: str = "unloaded"
+        self.text_active_provider: str = "unloaded"
+        self._openvino_device: str | None = None
 
     @property
     def text_model_loaded(self) -> bool:
@@ -212,6 +219,9 @@ class ClipOnnxEmbedder:
 
     def status(self) -> dict[str, Any]:
         return {
+            "provider": self.active_provider,
+            "textProvider": self.text_active_provider,
+            "openvinoDevice": self._openvino_device,
             "quantization": self.quantization,
             "visionModel": self._vision_path.name,
             "textModel": self._text_path.name,
@@ -254,26 +264,16 @@ class ClipOnnxEmbedder:
     def _ensure_and_load_sync(self) -> None:
         self._ensure_files_sync()
 
-        import onnxruntime as ort
         from tokenizers import Tokenizer
 
-        available = ort.get_available_providers()
-        preferred = [
-            p
-            for p in ("OpenVINOExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider")
-            if p in available
-        ]
-        if not preferred:
-            preferred = ["CPUExecutionProvider"]
-        self._providers = preferred
-
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = max(1, int(self.config.threads))
-        opts.log_severity_level = 3
-        self._session_opts = opts
-
-        self._vision_sess = ort.InferenceSession(str(self._vision_path), opts, providers=preferred)
-        self.active_provider = self._vision_sess.get_providers()[0]
+        self._vision_sess, self.active_provider = create_onnx_session(
+            self._vision_path,
+            threads=self.config.threads,
+            acceleration=self.acceleration,
+            allow_openvino=True,
+            label="clip:vision",
+        )
+        self._openvino_device = extract_openvino_device(self.active_provider)
         self._tokenizer = Tokenizer.from_file(str(self.model_dir / "tokenizer.json"))
         self._tokenizer.no_padding()
         self._tokenizer.enable_truncation(_CLIP_CONTEXT)
@@ -291,20 +291,24 @@ class ClipOnnxEmbedder:
         )
 
     def _load_text_session_sync(self) -> Any:
-        import onnxruntime as ort
-
         if not self._text_path.is_file():
             # Files are fetched in prepare(); re-check in case the cache was pruned since.
             self._ensure_files_sync()
         started = time.monotonic()
-        sess = ort.InferenceSession(
-            str(self._text_path), self._session_opts, providers=self._providers
+        sess, provider = create_onnx_session(
+            self._text_path,
+            threads=self.config.threads,
+            acceleration=self.acceleration,
+            allow_openvino=True,
+            label="clip:text",
         )
+        self.text_active_provider = provider
         self.text_model_loads += 1
         LOG.info(
-            "Loaded CLIP text encoder %s in %.2fs (load #%d)",
+            "Loaded CLIP text encoder %s in %.2fs (provider=%s, load #%d)",
             self._text_path.name,
             time.monotonic() - started,
+            provider,
             self.text_model_loads,
         )
         return sess
@@ -340,6 +344,7 @@ class ClipOnnxEmbedder:
                 return
             # In-flight encodes hold their own session reference, so dropping ours is safe.
             self._text_sess = None
+            self.text_active_provider = "unloaded"
             self.text_model_unloads += 1
             LOG.info("Unloaded idle CLIP text encoder after %.0fs without text queries", idle)
 
@@ -417,6 +422,9 @@ class ClipOnnxEmbedder:
         self._vision_sess = None
         self._tokenizer = None
         self._ready = False
+        self.active_provider = "unloaded"
+        self.text_active_provider = "unloaded"
+        self._openvino_device = None
 
 
 class OllamaTextEmbedder:
@@ -466,10 +474,12 @@ class OllamaTextEmbedder:
         self._session = None
 
 
-def create_embedder(config: EmbeddingsConfig) -> Embedder:
+def create_embedder(
+    config: EmbeddingsConfig, *, acceleration: AccelerationConfig | None = None
+) -> Embedder:
     backend = config.backend.lower()
     if backend == "clip":
-        return ClipOnnxEmbedder(config)
+        return ClipOnnxEmbedder(config, acceleration=acceleration)
     if backend == "ollama":
         return OllamaTextEmbedder(config)
     raise ValueError(f"Unsupported embeddings backend: {config.backend!r}")

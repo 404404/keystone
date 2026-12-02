@@ -37,7 +37,8 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .brand import USER_AGENT
-from .config import FacesConfig
+from .config import AccelerationConfig, FacesConfig
+from .ort_runtime import create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
 
@@ -623,14 +624,12 @@ def ensure_face_model(spec: FaceModelSpec, model_dir: Path, *, auto_download: bo
     return target
 
 
-def _ort_session(path: Path, threads: int) -> Any:
-    import onnxruntime as ort
+def _default_ort_session(path: Path, threads: int) -> Any:
+    sess, _ = create_onnx_session(path, threads=threads, label=f"face:{path.stem}")
+    return sess
 
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = max(1, int(threads))
-    opts.inter_op_num_threads = 1
-    opts.log_severity_level = 3
-    return ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
+
+_ort_session = _default_ort_session
 
 
 # --------------------------------------------------------------------------------------
@@ -764,7 +763,12 @@ class ArcFaceEmbedder:
 class FaceAnalyzer:
     """Reusable face pipeline: ``detect_and_embed()`` is the Phase 2/3 entry point."""
 
-    def __init__(self, config: FacesConfig) -> None:
+    def __init__(
+        self,
+        config: FacesConfig,
+        *,
+        acceleration: AccelerationConfig | None = None,
+    ) -> None:
         if config.detector not in DETECTOR_MODELS:
             raise ValueError(f"Unsupported faces.detector {config.detector!r}; use {sorted(DETECTOR_MODELS)}")
         if config.recognizer not in RECOGNIZER_MODELS:
@@ -772,9 +776,12 @@ class FaceAnalyzer:
                 f"Unsupported faces.recognizer {config.recognizer!r}; use {sorted(RECOGNIZER_MODELS)}"
             )
         self.config = config
+        self.acceleration = acceleration
         self.model_dir = Path(config.model_dir)
         self.detector: ScrfdDetector | None = None
         self.embedder: ArcFaceEmbedder | None = None
+        self.detector_provider: str = "unloaded"
+        self.recognizer_provider: str = "unloaded"
         self._load_lock = threading.Lock()
 
     @property
@@ -798,12 +805,34 @@ class FaceAnalyzer:
                 RECOGNIZER_MODELS[self.config.recognizer], self.model_dir, auto_download=self.config.auto_download
             )
             threads = max(1, int(self.config.threads))
-            self.detector = ScrfdDetector(_ort_session(det_path, threads), input_size=self.config.det_size)
-            self.embedder = ArcFaceEmbedder(_ort_session(rec_path, threads))
+            if _ort_session is _default_ort_session:
+                det_sess, self.detector_provider = create_onnx_session(
+                    det_path,
+                    threads=threads,
+                    acceleration=self.acceleration,
+                    allow_openvino=True,
+                    label=f"face:{self.config.detector}",
+                )
+                rec_sess, self.recognizer_provider = create_onnx_session(
+                    rec_path,
+                    threads=threads,
+                    acceleration=self.acceleration,
+                    allow_openvino=True,
+                    label=f"face:{self.config.recognizer}",
+                )
+            else:
+                det_sess = _ort_session(det_path, threads)
+                rec_sess = _ort_session(rec_path, threads)
+                self.detector_provider = session_provider_label(det_sess)
+                self.recognizer_provider = session_provider_label(rec_sess)
+            self.detector = ScrfdDetector(det_sess, input_size=self.config.det_size)
+            self.embedder = ArcFaceEmbedder(rec_sess)
             LOG.info(
-                "Loaded face models %s + %s from %s (threads=%d)",
+                "Loaded face models %s (%s) + %s (%s) from %s (threads=%d)",
                 self.config.detector,
+                self.detector_provider,
                 self.config.recognizer,
+                self.recognizer_provider,
                 self.model_dir,
                 threads,
             )
@@ -1341,9 +1370,15 @@ def extract_native_identities(
 class FaceRecognizer:
     """Thread-safe facade combining FaceAnalyzer + FaceGallery for event processing."""
 
-    def __init__(self, config: FacesConfig) -> None:
+    def __init__(
+        self,
+        config: FacesConfig,
+        *,
+        acceleration: AccelerationConfig | None = None,
+    ) -> None:
         self.config = config
-        self.analyzer = FaceAnalyzer(config)
+        self.acceleration = acceleration
+        self.analyzer = FaceAnalyzer(config, acceleration=acceleration)
         self.gallery = FaceGallery(config, self.analyzer)
         self.ready = False
         self.last_error: str | None = None
@@ -1441,6 +1476,8 @@ class FaceRecognizer:
             "ready": self.ready,
             "detector": self.config.detector,
             "recognizer": self.config.recognizer,
+            "detectorProvider": self.analyzer.detector_provider,
+            "recognizerProvider": self.analyzer.recognizer_provider,
             "minSimilarity": self.config.min_similarity,
             "minMargin": self.config.min_margin,
             "nativeProtect": self.native_protect,

@@ -31,7 +31,8 @@ import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
 from .brand import USER_AGENT
-from .config import EnhanceConfig
+from .config import AccelerationConfig, EnhanceConfig
+from .ort_runtime import create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
 
@@ -296,14 +297,12 @@ def pillow_enhance(img: Image.Image, max_side: int) -> Image.Image:
 # --------------------------------------------------------------------------------------
 
 
-def _ort_session(path: Path, threads: int) -> Any:
-    import onnxruntime as ort
+def _default_ort_session(path: Path, threads: int) -> Any:
+    session, _ = create_onnx_session(path, threads=threads, label="enhance:gfpgan")
+    return session
 
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = max(1, int(threads))
-    opts.inter_op_num_threads = 1
-    opts.log_severity_level = 3
-    return ort.InferenceSession(str(path), opts, providers=["CPUExecutionProvider"])
+
+_ort_session = _default_ort_session
 
 
 class FaceEnhancer:
@@ -314,8 +313,15 @@ class FaceEnhancer:
     backend so Protect always gets an image; the failure is surfaced in ``status()``.
     """
 
-    def __init__(self, config: EnhanceConfig, *, spec: EnhanceModelSpec = GFPGAN_V14) -> None:
+    def __init__(
+        self,
+        config: EnhanceConfig,
+        *,
+        spec: EnhanceModelSpec = GFPGAN_V14,
+        acceleration: AccelerationConfig | None = None,
+    ) -> None:
         self.config = config
+        self.acceleration = acceleration
         self.backend = normalize_backend(config.backend)
         self.spec = spec
         self.model_dir = Path(config.model_dir).expanduser() if config.model_dir else Path(".")
@@ -330,6 +336,7 @@ class FaceEnhancer:
         self._last_used = 0.0
         self._unload_handle: asyncio.TimerHandle | None = None
 
+        self.active_provider: str = "pillow" if self.backend == "pillow" else "unloaded"
         self.enhanced = 0
         self.failed = 0
         self.fallbacks = 0
@@ -356,7 +363,17 @@ class FaceEnhancer:
             self.spec, self.model_dir, auto_download=bool(self.config.auto_download)
         )
         started = time.monotonic()
-        session = _ort_session(path, self.config.threads)
+        if _ort_session is _default_ort_session:
+            session, provider = create_onnx_session(
+                path,
+                threads=self.config.threads,
+                acceleration=self.acceleration,
+                allow_openvino=True,
+                label="enhance:gfpgan",
+            )
+        else:
+            session = _ort_session(path, self.config.threads)
+            provider = session_provider_label(session)
         inputs = session.get_inputs()
         outputs = session.get_outputs()
         if len(inputs) != 1 or len(outputs) < 1:
@@ -366,11 +383,13 @@ class FaceEnhancer:
             raise RuntimeError(f"Unexpected GFPGAN input shape {shape}")
         self._input_name = inputs[0].name
         self._session = session
+        self.active_provider = provider
         self._load_failed_at = None
         self.loads += 1
         LOG.info(
-            "Loaded face enhancer %s (%d threads) in %.1fs",
+            "Loaded face enhancer %s (provider=%s, %d threads) in %.1fs",
             self.spec.model_id,
+            provider,
             self.config.threads,
             time.monotonic() - started,
         )
@@ -391,6 +410,8 @@ class FaceEnhancer:
             if self._session is None:
                 return False
             self._session = None
+            if self.backend == "gfpgan":
+                self.active_provider = "unloaded"
             self.unloads += 1
             return True
 
@@ -478,6 +499,7 @@ class FaceEnhancer:
         return {
             "enabled": True,
             "backend": self.backend,
+            "provider": self.active_provider,
             "model": self.model_id,
             "modelLoaded": self.loaded,
             "threads": self.config.threads,
