@@ -145,6 +145,27 @@ stt:
   timeout_seconds: 90
   max_audio_seconds: 120
 
+# Native UniFi Protect License Plate Recognition (local YOLOX plate detector + fast-plate-ocr).
+# AI Key: advertises supportLicensePlateRecognition, so Legacy Camera Enhancement -> License Plate
+# Recognition works for older G4/G5 cameras (plates land on the vehicle detection and in
+# "Known Vehicles"). AI Port: advertises "licensePlate" for paired ONVIF/Nest cameras. Both share
+# one ~25 MB model set (Apache-2.0 detector + MIT OCR), downloaded once and SHA-256 verified.
+# Recognized plates are also mapped through `vehicles:` above so captions can say "Alice's sedan".
+lpr:
+  enabled: false
+  native_protect: true              # false = only use plates for captions/identities, never sent to Protect
+  detector: yolox_tiny              # yolox_tiny (open-lpr, 20 MB) | yolox_s (US plates, 36 MB, more accurate)
+  ocr_model: cct_s_v2               # cct_s_v2 (5 MB) | cct_xs_v2 (3 MB, faster)
+  # model_dir: /state/models/lpr    # Defaults to <state_dir>/models/lpr
+  auto_download: true
+  threads: 2
+  min_det_score: 0.45               # Plate detector score
+  min_ocr_confidence: 0.65          # Geometric-mean character confidence of the best read
+  min_plate_chars: 3
+  max_plate_chars: 10
+  min_plate_px: 24                  # Ignore plates whose short side is smaller (source pixels)
+  max_frames: 6                     # Vehicle frames scanned per AI Key event
+
 notifier:
   webhook_url: ""                   # Optional HTTP webhook receiving rich JSON captions + tags
   mqtt_host: ""                     # Optional MQTT broker (requires `pip install -e ".[mqtt]"`)

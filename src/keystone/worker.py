@@ -29,6 +29,12 @@ from .control import CommandError, DeviceStateStore
 from .embedder import Embedder
 from .enhancer import FaceEnhancer
 from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
+from .lpr import (
+    LicensePlateRecognizer,
+    PlateEventResult,
+    build_lpr_inference_payload,
+    vehicle_attrs_from_vlm,
+)
 from .native_face import build_face_inference_payload, deduplicate_event_faces
 from .notifier import EventNotifier
 from .ram_tags import RamTagVocabulary
@@ -358,6 +364,72 @@ def event_may_contain_people(body: dict[str, Any]) -> bool:
     return not kinds or bool(kinds & {"person", "face"})
 
 
+_VEHICLE_META_SOURCES = ("vehicleMeta", "thumbnailMeta", "roiMeta")
+
+
+def collect_vehicle_regions(
+    body: dict[str, Any], start_ms: int, end_ms: int
+) -> dict[int, list[tuple[int, tuple[float, float, float, float], float]]]:
+    """Vehicle boxes per timestamp: ``{ts: [(tracker, (x1, y1, x2, y2) normalized, conf)]}``.
+
+    Every ``vehicleMeta`` ROI counts as a vehicle; ``thumbnailMeta``/``roiMeta`` ROIs only when
+    their objectType is ``vehicle``. One box per (ts, tracker), keeping the most confident.
+    """
+    best: dict[tuple[int, int], tuple[tuple[float, float, float, float], float]] = {}
+    for source in _VEHICLE_META_SOURCES:
+        for tracker, ts, coord, kind, conf in extract_meta_regions(body.get(source)):
+            if not start_ms <= ts <= end_ms:
+                continue
+            if source != "vehicleMeta" and (kind or "").lower() != "vehicle":
+                continue
+            x, y, w, h = coord
+            box = (x / 1000.0, y / 1000.0, min(1.0, (x + w) / 1000.0), min(1.0, (y + h) / 1000.0))
+            key = (ts, tracker)
+            if key not in best or conf > best[key][1]:
+                best[key] = (box, conf)
+    out: dict[int, list[tuple[int, tuple[float, float, float, float], float]]] = {}
+    for (ts, tracker), (box, conf) in sorted(best.items()):
+        out.setdefault(ts, []).append((tracker, box, conf))
+    return out
+
+
+def event_may_contain_vehicles(body: dict[str, Any]) -> bool:
+    if body.get("vehicleMeta"):
+        return True
+    for source in ("thumbnailMeta", "roiMeta"):
+        for _tr, _ts, _coord, kind, _conf in extract_meta_regions(body.get(source)):
+            if (kind or "").lower() == "vehicle":
+                return True
+    smart_types = body.get("smartDetectTypes")
+    return isinstance(smart_types, list) and any(
+        str(t).lower() in {"vehicle", "licenseplate"} for t in smart_types
+    )
+
+
+def select_lpr_timestamps(
+    regions_by_ts: dict[int, list[tuple[int, tuple[float, float, float, float], float]]],
+    max_frames: int,
+) -> list[int]:
+    """Pick up to ``max_frames`` timestamps, covering every vehicle tracker's best frames first."""
+    per_tracker: dict[int, list[tuple[float, float, int]]] = {}
+    for ts, regions in regions_by_ts.items():
+        for tracker, (x1, y1, x2, y2), conf in regions:
+            # Prefer confident, large (close) vehicle boxes: plates are biggest there.
+            per_tracker.setdefault(tracker, []).append((conf, (x2 - x1) * (y2 - y1), ts))
+    for entries in per_tracker.values():
+        entries.sort(key=lambda e: (-e[0], -e[1], e[2]))
+    chosen: list[int] = []
+    rank = 0
+    limit = max(1, max_frames)
+    while len(chosen) < limit and any(rank < len(v) for v in per_tracker.values()):
+        for tracker in sorted(per_tracker):
+            entries = per_tracker[tracker]
+            if rank < len(entries) and entries[rank][2] not in chosen and len(chosen) < limit:
+                chosen.append(entries[rank][2])
+        rank += 1
+    return sorted(chosen)
+
+
 def extract_trigger_objects(body: dict[str, Any]) -> list[str]:
     """Return sorted canonical object classes detected in this Protect event."""
     kinds: set[str] = set()
@@ -596,6 +668,7 @@ class WorkerService:
         faces: FaceRecognizer | None = None,
         enhancer: FaceEnhancer | None = None,
         stt: Transcriber | None = None,
+        lpr: LicensePlateRecognizer | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -608,6 +681,7 @@ class WorkerService:
         self.faces = faces
         self.enhancer = enhancer
         self.stt = stt
+        self.lpr = lpr
 
         # Live jobs (recognizeKeyFrames, describeImage, on_demand, reverify) and retroactive
         # indexImages jobs use separate bounded queues: a retroactive burst can never take a
@@ -647,6 +721,9 @@ class WorkerService:
         self.stt_failed = 0
         self.stt_segments = 0
         self.stt_empty = 0
+        self.lpr_events = 0
+        self.lpr_plates = 0
+        self.lpr_uploads = 0
         self.recent_events: deque[dict[str, Any]] = deque(maxlen=100)
         self._recent_sightings: deque[_RecentSighting] = deque(maxlen=64)
         self._event_identities: OrderedDict[str, list[Identity]] = OrderedDict()
@@ -820,6 +897,65 @@ class WorkerService:
                 break
 
     # ------------------------------------------------------------------ faces / identities
+
+    @property
+    def lpr_active(self) -> bool:
+        return self.lpr is not None and bool(self.config.lpr.enabled)
+
+    async def _scan_plates(
+        self,
+        body: dict[str, Any],
+        frame_cache: dict[int, bytes],
+        mp4_bytes: bytes,
+        *,
+        clip_start: int,
+        clip_end: int,
+        fallback_ts: list[int],
+    ) -> PlateEventResult | None:
+        """Run local LPR over the best vehicle frames of an AI Key event (None when not applicable)."""
+        if not self.lpr_active or not event_may_contain_vehicles(body):
+            return None
+        assert self.lpr is not None
+        regions_by_ts = collect_vehicle_regions(body, clip_start, clip_end)
+        max_frames = max(1, int(self.config.lpr.max_frames))
+        if regions_by_ts:
+            timestamps = select_lpr_timestamps(regions_by_ts, max_frames)
+        else:
+            timestamps = [ts for ts in fallback_ts if clip_start <= ts <= clip_end][:max_frames]
+        frames: list[tuple[int | None, bytes, list[tuple[int, tuple[float, float, float, float]]]]] = []
+        try:
+            for ts in timestamps:
+                # Plates need pixels: decode LPR frames at up to 2560px instead of the 1280px
+                # caption frames (face recognition already keeps frame_cache at native size).
+                if ts in frame_cache and self.faces_active:
+                    data = frame_cache[ts]
+                else:
+                    data = await self._extract_frame(
+                        mp4_bytes, (ts - clip_start) / 1000.0, max_side=2560
+                    )
+                regions = [(tracker, box) for tracker, box, _conf in regions_by_ts.get(ts, [])]
+                frames.append((ts, data, regions))
+            if not frames:
+                return None
+            result = await self.lpr.analyze_frames(frames)
+        except Exception as exc:
+            self.lpr.last_error = f"{type(exc).__name__}: {exc}"
+            LOG.warning("License plate recognition failed (event=%s): %s", body.get("event"), exc)
+            return None
+        self.lpr_events += 1
+        self.lpr_plates += len(result.plates)
+        return result
+
+    def _plate_identities(self, result: PlateEventResult | None) -> list[Identity]:
+        if result is None:
+            return []
+        out: list[Identity] = []
+        for plate in result.plates:
+            label = self.config.vehicles.get(plate.text) or plate.text
+            out.append(
+                Identity(label, "lpr", similarity=plate.confidence, kind="vehicle", plate=plate.text)
+            )
+        return out
 
     @property
     def faces_active(self) -> bool:
@@ -1037,7 +1173,7 @@ class WorkerService:
     @staticmethod
     def _merge_identities(*groups: list[Identity]) -> list[Identity]:
         merged: dict[str, Identity] = {}
-        rank = {"protect": 0, "face": 1, "propagated": 2}
+        rank = {"protect": 0, "face": 1, "lpr": 1, "propagated": 2}
         for group in groups:
             for ident in group:
                 cur = merged.get(ident.name.lower())
@@ -1117,6 +1253,9 @@ class WorkerService:
             "sttFailed": self.stt_failed,
             "sttSegments": self.stt_segments,
             "sttEmpty": self.stt_empty,
+            "lprEvents": self.lpr_events,
+            "lprPlates": self.lpr_plates,
+            "lprUploads": self.lpr_uploads,
         }
 
     async def start(self) -> None:
@@ -1427,7 +1566,9 @@ class WorkerService:
             )
         return "scale=1280:1280:force_original_aspect_ratio=decrease"
 
-    async def _extract_frame(self, mp4_bytes: bytes, offset_s: float) -> bytes:
+    async def _extract_frame(
+        self, mp4_bytes: bytes, offset_s: float, *, max_side: int | None = None
+    ) -> bytes:
         with tempfile.TemporaryDirectory(prefix="keystone-vid-") as tmpdir:
             src = Path(tmpdir) / "clip.mp4"
             dst = Path(tmpdir) / "frame.jpg"
@@ -1450,7 +1591,12 @@ class WorkerService:
                     "-frames:v",
                     "1",
                     "-vf",
-                    self._frame_scale_filter(),
+                    (
+                        f"scale=w=min(iw\\,{max_side}):h=min(ih\\,{max_side}):"
+                        "force_original_aspect_ratio=decrease"
+                        if max_side
+                        else self._frame_scale_filter()
+                    ),
                     "-c:v",
                     "mjpeg",
                     "-pix_fmt",
@@ -1831,9 +1977,30 @@ class WorkerService:
             priority_ts=[*person_target_ts, *chosen],
         )
         self._log_face_result(event_id, camera_id, face_result)
+        t_lpr_start = time.monotonic()
+        plate_result = await self._scan_plates(
+            body,
+            frame_cache,
+            mp4_bytes,
+            clip_start=clip_start,
+            clip_end=clip_end,
+            fallback_ts=chosen,
+        )
+        lpr_total_ms = round((time.monotonic() - t_lpr_start) * 1000)
+        if plate_result is not None and plate_result.plates:
+            LOG.info(
+                "LPR event=%s cam=%s plates=%s (%d frames, %dms)",
+                event_id,
+                camera_id,
+                [f"{p.text}:{p.confidence:.2f}" for p in plate_result.plates],
+                plate_result.frames_scanned,
+                lpr_total_ms,
+            )
         native_identities = extract_native_identities(body, known_vehicles=self.config.vehicles)
         direct_identities = self._merge_identities(
-            native_identities, face_result.identities if face_result else []
+            native_identities,
+            face_result.identities if face_result else [],
+            self._plate_identities(plate_result),
         )
         person_trackers = count_person_trackers(body, clip_start, clip_end)
         # Only single-person events may seed cross-camera identity propagation.
@@ -1997,9 +2164,11 @@ class WorkerService:
         if thumbnail_tags:
             ram_payload["thumbnailTags"] = thumbnail_tags
 
+        indexed_objects = len(thumbnail_tags) + len(snapshot_images)
+        extra_parts: dict[str, dict[str, Any]] = {}
+
         # Native Protect Face Recognition (AI Key supportFaceRecognition): reuse the faces already
         # embedded above (no second inference) and attach a "face" part + per-face JPEGs.
-        extra_parts: dict[str, dict[str, Any]] = {}
         native_faces = self._build_native_face_part(
             body, face_result, camera_id=camera_id, event_id=event_id,
             clip_start=clip_start, clip_end=clip_end,
@@ -2008,6 +2177,36 @@ class WorkerService:
             face_payload, face_images = native_faces
             extra_parts["face"] = face_payload
             snapshot_images.extend(face_images)
+
+        # Native Protect License Plate Recognition (AI Key supportLicensePlateRecognition):
+        # attach an "lpr" part + cropped plate JPEGs (920_000+ tracker range).
+        if (
+            plate_result is not None
+            and plate_result.plates
+            and self.config.lpr.native_protect
+            and (body.get("ramType") == "videoWithRecognition" or body.get("vehicleMeta"))
+        ):
+            vehicle_tids = {p.vehicle_tracker_id for p in plate_result.plates}
+            vlm_vehicle_attrs = vehicle_attrs_from_vlm(vlm_result.attributes)
+            # VLM colour/type describe the scene, so only attach them to a lone vehicle.
+            vehicle_attrs = (
+                {next(iter(vehicle_tids)): vlm_vehicle_attrs}
+                if len(vehicle_tids) == 1 and None not in vehicle_tids and vlm_vehicle_attrs
+                else None
+            )
+            lpr_payload, lpr_images = build_lpr_inference_payload(
+                camera_id,
+                event_id,
+                plate_result.plates,
+                infer_ms=plate_result.infer_ms,
+                pre_process_ms=max(0, lpr_total_ms - plate_result.infer_ms),
+                elapsed_ms=lpr_total_ms,
+                vehicle_attrs=vehicle_attrs,
+            )
+            if lpr_images:
+                extra_parts["lpr"] = lpr_payload
+                snapshot_images.extend(lpr_images)
+                self.lpr_uploads += 1
 
         if extra_parts:
             await self._post_ram_callback(
@@ -2026,7 +2225,7 @@ class WorkerService:
             len(vlm_frames),
             vlm_result.description,
             tag_names[:8],
-            len(thumbnail_tags) + len(snapshot_images),
+            indexed_objects,
             f" identities={[f'{i.name}({i.source})' for i in identities]}" if identities else "",
         )
         self.recent_events.appendleft(
@@ -2039,7 +2238,8 @@ class WorkerService:
                 "attributes": vlm_result.attributes,
                 "identities": identity_dicts,
                 "faces": face_result.to_dict() if face_result else None,
-                "indexedObjects": len(thumbnail_tags) + len(snapshot_images),
+                "plates": plate_result.to_dict() if plate_result else None,
+                "indexedObjects": indexed_objects,
                 "elapsedMs": total_ms,
             }
         )

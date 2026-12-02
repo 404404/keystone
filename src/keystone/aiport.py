@@ -54,6 +54,7 @@ from .auth import (
 from .config import Config
 from .control import DeviceStateStore
 from .face import DetectedFace, FaceRecognizer
+from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer
 from .tls import (
     PinnedTCPConnector,
     build_client_ssl_context,
@@ -93,11 +94,17 @@ class PairedCameraState:
     audio_events_emitted: int = 0
     last_face_scan: float = 0.0  # monotonic seconds of the last native face scan
     faces_detected: int = 0
+    lpr_last_mono: float = 0.0
+    plates_recognized: int = 0
 
 
 # Native Protect face scans run at most this often per camera while a person is visible.
 FACE_SCAN_INTERVAL_S = 1.5
+# AI Port LPR runs at most this often per camera while a vehicle is visible.
+LPR_MIN_INTERVAL_S = 1.5
 SMART_DETECT_TYPES = frozenset({"person", "vehicle", "animal"})
+# Smart detect object types Protect may enable via ChangeSmartDetectSettings objectTypes.
+SMART_DETECT_OBJECT_TYPES = frozenset({"person", "vehicle", "animal", "licensePlate"})
 
 
 def person_face_regions(
@@ -169,10 +176,12 @@ class AiPortService:
         detector: YoloxDetector | None = None,
         audio_vad: SileroVadDetector | None = None,
         face_recognizer: FaceRecognizer | None = None,
+        lpr: LicensePlateRecognizer | None = None,
     ) -> None:
         self.config = config
-        # Shared with the AI Key worker (same SCRFD + ArcFace sessions: no extra model RAM).
+        # Shared with the AI Key worker (no duplicate model weights in RAM).
         self.face_recognizer = face_recognizer
+        self.lpr = lpr
         self.expected_fingerprint = expected_fingerprint
         self.state_dir = config.state_dir / "aiport"
         self.store = DeviceStateStore(self.state_dir, config.aiport.mac)
@@ -296,6 +305,7 @@ class AiPortService:
             "totalAudioEvents": self.total_audio_events,
             "nativeFaces": self.native_faces_enabled,
             "totalFaces": self.total_faces,
+            "licensePlateRecognition": self.lpr_advertised,
             "pairedCameras": [
                 {
                     "deviceId": cam.device_id,
@@ -314,13 +324,32 @@ class AiPortService:
                     ),
                     "audioEventsEmitted": cam.audio_events_emitted,
                     "facesDetected": cam.faces_detected,
+                    "licensePlateEnabled": "licensePlate" in cam.enabled_types,
+                    "platesRecognized": cam.plates_recognized,
                 }
                 for cam in self._cameras.values()
             ],
         }
 
+    @property
+    def lpr_advertised(self) -> bool:
+        """Native AI Port LPR: a shared recognizer is attached and lpr.native_protect is on."""
+        return bool(
+            self.lpr is not None and self.config.lpr.enabled and self.config.lpr.native_protect
+        )
+
+    def _tracker_types(self, cam: PairedCameraState) -> set[str]:
+        types = set(cam.enabled_types)
+        if "licensePlate" in types and self.lpr_advertised:
+            types.add("vehicle")  # Plates are read off tracked vehicles
+        return types
+
     def _features_payload(self, *, has_audio: bool = True) -> dict[str, Any]:
         smart_detect = ["person", "vehicle", "animal", "lineCrossing", "lineCrossingCounting"]
+        if self.lpr_advertised:
+            # Protect excludes AI-Port-paired cameras from AI Key Legacy Camera Enhancement and
+            # expects the AI Port itself to emit license plates in EventSmartDetect.
+            smart_detect.append("licensePlate")
         if has_audio and self.config.aiport.audio_vad_enabled:
             # Protect derives featureFlags.smartDetectAudioTypes from this list (AUDIO_TYPES),
             # which unlocks speech detection and native Speech-to-Text for the paired camera.
@@ -1263,12 +1292,14 @@ class AiPortService:
                 obj_types = payload.get("enableSmartDetect")
             if isinstance(obj_types, list):
                 supported = (
-                    SMART_DETECT_TYPES | {"face"} if self.native_faces_enabled else SMART_DETECT_TYPES
+                    SMART_DETECT_OBJECT_TYPES | {"face"}
+                    if self.native_faces_enabled
+                    else SMART_DETECT_OBJECT_TYPES
                 )
                 allowed = {str(t) for t in obj_types if str(t) in supported}
                 cam.enabled_types = allowed
                 if cam.tracker is not None:
-                    cam.tracker.allowed_types = set(allowed)
+                    cam.tracker.allowed_types = self._tracker_types(cam)
             if "zones" in payload and isinstance(payload.get("zones"), dict):
                 cam.zones = parse_protect_zones(payload["zones"])
                 if cam.tracker is not None:
@@ -1336,7 +1367,7 @@ class AiPortService:
             cam.tracker = SmartDetectTracker(
                 device_id=cam.device_id,
                 snapshots=self.snapshots,
-                allowed_types=set(cam.enabled_types),
+                allowed_types=self._tracker_types(cam),
                 zones=list(cam.zones) if cam.zones is not None else None,
                 exclude_zones=list(cam.exclude_zones),
                 lines=list(cam.lines),
@@ -1590,6 +1621,50 @@ class AiPortService:
             self.total_faces += len(faces)
         return faces
 
+    def _lpr_ready_for(self, cam: PairedCameraState) -> bool:
+        return bool(
+            self.lpr_advertised
+            and self.lpr is not None
+            and self.lpr.ready
+            and "licensePlate" in cam.enabled_types
+            and cam.tracker is not None
+        )
+
+    async def _run_lpr(self, cam: PairedCameraState, frame: bytes, wall_ms: int) -> None:
+        """Read plates on this frame's moving vehicle tracks that have no locked plate yet."""
+        assert self.lpr is not None and cam.tracker is not None
+        candidates = cam.tracker.lpr_candidates(wall_ms, lock_conf=LPR_LOCK_CONFIDENCE)
+        if not candidates:
+            return
+        cam.lpr_last_mono = time.monotonic()
+        for tid, _box in candidates:
+            cam.tracker.note_lpr_attempt(tid)
+        try:
+            plates = await self.lpr.detect_plates_in_frame(
+                frame,
+                [box for _tid, box in candidates],
+                timestamp_ms=wall_ms,
+                vehicle_tracker_ids=[tid for tid, _box in candidates],
+            )
+        except Exception as exc:
+            self.lpr.last_error = f"{type(exc).__name__}: {exc}"
+            LOG.debug("AI Port LPR failed for %s: %s", cam.device_id, exc)
+            return
+        for plate in plates:
+            if plate.vehicle_tracker_id is None:
+                continue
+            if cam.tracker.set_plate(
+                plate.vehicle_tracker_id, plate.text, plate.confidence, plate.candidates
+            ):
+                cam.plates_recognized += 1
+                LOG.info(
+                    "AI Port LPR cam=%s vehicle=%d plate=%s conf=%.2f",
+                    cam.device_id,
+                    plate.vehicle_tracker_id,
+                    plate.text,
+                    plate.confidence,
+                )
+
     async def _analyze_camera_loop(self, cam: PairedCameraState) -> None:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
         backoff = 1.0
@@ -1708,6 +1783,12 @@ class AiPortService:
                                     types,
                                     len(ev_payload.get("smartDetectSnapshots") or []),
                                 )
+                        if (
+                            now_mono - cam.lpr_last_mono >= LPR_MIN_INTERVAL_S
+                            and any(d.object_type == "vehicle" for d in dets)
+                            and self._lpr_ready_for(cam)
+                        ):
+                            await self._run_lpr(cam, frame, wall_ms)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

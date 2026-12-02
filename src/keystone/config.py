@@ -188,6 +188,25 @@ class SttConfig:
 
 
 @dataclass
+class LprConfig:
+    """Local license plate recognition (YOLOX plate detector + fast-plate-ocr) for native Protect LPR."""
+
+    enabled: bool = False  # Off by default: avoids surprise model downloads (~25 MB) and CPU use
+    native_protect: bool = True  # Advertise supportLicensePlateRecognition / AI Port "licensePlate"
+    detector: str = "yolox_tiny"  # yolox_tiny (open-lpr, 20 MB) | yolox_s (Autolane US plates, 36 MB)
+    ocr_model: str = "cct_s_v2"  # cct_s_v2 (5 MB) | cct_xs_v2 (3 MB) fast-plate-ocr global models
+    model_dir: str = ""  # Defaults to <state_dir>/models/lpr
+    auto_download: bool = True
+    threads: int = 2
+    min_det_score: float = 0.45
+    min_ocr_confidence: float = 0.65
+    min_plate_chars: int = 3
+    max_plate_chars: int = 10
+    min_plate_px: int = 24  # Minimum plate box short side (source pixels)
+    max_frames: int = 6  # Frames scanned per AI Key event
+
+
+@dataclass
 class NotifierConfig:
     webhook_url: str = ""
     webhook_headers: dict[str, str] = field(default_factory=dict)
@@ -255,6 +274,7 @@ class Config:
     faces: FacesConfig = field(default_factory=FacesConfig)
     enhance: EnhanceConfig = field(default_factory=EnhanceConfig)
     stt: SttConfig = field(default_factory=SttConfig)
+    lpr: LprConfig = field(default_factory=LprConfig)
     notifier: NotifierConfig = field(default_factory=NotifierConfig)
     web: WebConfig = field(default_factory=WebConfig)
     cameras: dict[str, CameraContextConfig] = field(default_factory=dict)
@@ -287,6 +307,9 @@ class Config:
             self.enhance.model_dir = str(self.state_dir / "models" / "gfpgan")
         self.validate_resource_tuning()
         self.validate_stt()
+        self.validate_lpr()
+        if not self.lpr.model_dir:
+            self.lpr.model_dir = str(self.state_dir / "models" / "lpr")
         if not self.stt.model_dir and self.stt.backend == "onnx":
             self.stt.model_dir = str(self.state_dir / "models" / self.stt.model)
         return self
@@ -312,6 +335,36 @@ class Config:
         stt.max_audio_seconds = float(stt.max_audio_seconds)
         if stt.timeout_seconds <= 0 or stt.max_audio_seconds <= 0:
             raise ValueError("stt.timeout_seconds and stt.max_audio_seconds must be > 0")
+
+    def validate_lpr(self) -> None:
+        """Normalize lpr.* settings (raises ValueError on invalid values)."""
+        from .lpr import normalize_detector, normalize_ocr_model
+
+        lpr = self.lpr
+        for key in ("enabled", "native_protect", "auto_download"):
+            if isinstance(getattr(lpr, key), str):
+                setattr(lpr, key, _as_bool(getattr(lpr, key)))
+        lpr.detector = normalize_detector(lpr.detector)
+        lpr.ocr_model = normalize_ocr_model(lpr.ocr_model)
+        lpr.threads = int(lpr.threads)
+        if not 1 <= lpr.threads <= 16:
+            raise ValueError("lpr.threads must be between 1 and 16")
+        lpr.min_det_score = float(lpr.min_det_score)
+        if not 0.05 <= lpr.min_det_score <= 0.99:
+            raise ValueError("lpr.min_det_score must be between 0.05 and 0.99")
+        lpr.min_ocr_confidence = float(lpr.min_ocr_confidence)
+        if not 0.05 <= lpr.min_ocr_confidence <= 0.99:
+            raise ValueError("lpr.min_ocr_confidence must be between 0.05 and 0.99")
+        lpr.min_plate_chars = int(lpr.min_plate_chars)
+        lpr.max_plate_chars = int(lpr.max_plate_chars)
+        if not 1 <= lpr.min_plate_chars <= lpr.max_plate_chars <= 10:
+            raise ValueError("lpr.min_plate_chars/max_plate_chars must satisfy 1 <= min <= max <= 10")
+        lpr.min_plate_px = int(lpr.min_plate_px)
+        if not 8 <= lpr.min_plate_px <= 512:
+            raise ValueError("lpr.min_plate_px must be between 8 and 512")
+        lpr.max_frames = int(lpr.max_frames)
+        if not 1 <= lpr.max_frames <= 32:
+            raise ValueError("lpr.max_frames must be between 1 and 32")
 
     def validate_resource_tuning(self) -> None:
         """Normalize and validate the low-RAM / CPU tuning knobs (raises ValueError)."""
@@ -553,6 +606,19 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("STT_API_KEY", cfg.stt, "api_key", str),
         ("STT_TIMEOUT", cfg.stt, "timeout_seconds", float),
         ("STT_MAX_AUDIO_SECONDS", cfg.stt, "max_audio_seconds", float),
+        ("LPR_ENABLED", cfg.lpr, "enabled", _as_bool),
+        ("LPR_NATIVE_PROTECT", cfg.lpr, "native_protect", _as_bool),
+        ("LPR_DETECTOR", cfg.lpr, "detector", str),
+        ("LPR_OCR_MODEL", cfg.lpr, "ocr_model", str),
+        ("LPR_MODEL_DIR", cfg.lpr, "model_dir", str),
+        ("LPR_AUTO_DOWNLOAD", cfg.lpr, "auto_download", _as_bool),
+        ("LPR_THREADS", cfg.lpr, "threads", int),
+        ("LPR_MIN_DET_SCORE", cfg.lpr, "min_det_score", float),
+        ("LPR_MIN_OCR_CONFIDENCE", cfg.lpr, "min_ocr_confidence", float),
+        ("LPR_MIN_PLATE_CHARS", cfg.lpr, "min_plate_chars", int),
+        ("LPR_MAX_PLATE_CHARS", cfg.lpr, "max_plate_chars", int),
+        ("LPR_MIN_PLATE_PX", cfg.lpr, "min_plate_px", int),
+        ("LPR_MAX_FRAMES", cfg.lpr, "max_frames", int),
         ("WEBHOOK_URL", cfg.notifier, "webhook_url", str),
         ("MQTT_HOST", cfg.notifier, "mqtt_host", str),
         ("MQTT_PORT", cfg.notifier, "mqtt_port", int),
