@@ -146,6 +146,24 @@ class FacesConfig:
 
 
 @dataclass
+class SttConfig:
+    """Native Protect Speech-to-Text (featureFlag supportTts / speechToText command)."""
+
+    enabled: bool = False  # Off by default: avoids surprise model downloads and RAM use
+    backend: str = "onnx"  # "onnx" (local Whisper via onnxruntime) | "openai" (/v1/audio/transcriptions)
+    model: str = "whisper-base"  # onnx: whisper-tiny | whisper-base | whisper-small; openai: server model id
+    quantization: str = "int8"  # onnx only: int8 (default, ~77 MB for base) | fp32
+    model_dir: str = ""  # Defaults to <state_dir>/models/<model>
+    auto_download: bool = True
+    language: str = ""  # "" / "auto" = detect per 30 s window, or an ISO code such as "en"
+    threads: int = 2
+    base_url: str = ""  # openai backend, e.g. http://127.0.0.1:8000/v1
+    api_key: str = ""
+    timeout_seconds: float = 90.0
+    max_audio_seconds: float = 120.0
+
+
+@dataclass
 class NotifierConfig:
     webhook_url: str = ""
     webhook_headers: dict[str, str] = field(default_factory=dict)
@@ -201,6 +219,7 @@ class Config:
     vision: VisionConfig = field(default_factory=VisionConfig)
     embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
     faces: FacesConfig = field(default_factory=FacesConfig)
+    stt: SttConfig = field(default_factory=SttConfig)
     notifier: NotifierConfig = field(default_factory=NotifierConfig)
     web: WebConfig = field(default_factory=WebConfig)
     cameras: dict[str, CameraContextConfig] = field(default_factory=dict)
@@ -228,7 +247,32 @@ class Config:
         if not self.faces.model_dir:
             self.faces.model_dir = str(self.state_dir / "models" / "face")
         self.validate_resource_tuning()
+        self.validate_stt()
+        if not self.stt.model_dir and self.stt.backend == "onnx":
+            self.stt.model_dir = str(self.state_dir / "models" / self.stt.model)
         return self
+
+    def validate_stt(self) -> None:
+        """Normalize stt.* settings (raises ValueError on invalid values)."""
+        from .stt import STT_BACKENDS, normalize_stt_model, normalize_stt_quantization
+
+        stt = self.stt
+        if isinstance(stt.enabled, str):
+            stt.enabled = _as_bool(stt.enabled)
+        stt.backend = (stt.backend or "onnx").strip().lower()
+        if stt.backend not in STT_BACKENDS:
+            raise ValueError(f"stt.backend must be one of {STT_BACKENDS} (got {stt.backend!r})")
+        if stt.backend == "onnx":
+            stt.model = normalize_stt_model(stt.model)
+            stt.quantization = normalize_stt_quantization(stt.quantization)
+        elif stt.enabled and not stt.base_url:
+            raise ValueError("stt.base_url is required when stt.backend is 'openai'")
+        stt.language = (stt.language or "").strip().lower()
+        stt.threads = max(1, int(stt.threads))
+        stt.timeout_seconds = float(stt.timeout_seconds)
+        stt.max_audio_seconds = float(stt.max_audio_seconds)
+        if stt.timeout_seconds <= 0 or stt.max_audio_seconds <= 0:
+            raise ValueError("stt.timeout_seconds and stt.max_audio_seconds must be > 0")
 
     def validate_resource_tuning(self) -> None:
         """Normalize and validate the low-RAM / CPU tuning knobs (raises ValueError)."""
@@ -370,6 +414,18 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("FACES_THREADS", cfg.faces, "threads", int),
         ("FACES_MIN_SIMILARITY", cfg.faces, "min_similarity", float),
         ("FACES_MIN_MARGIN", cfg.faces, "min_margin", float),
+        ("STT_ENABLED", cfg.stt, "enabled", _as_bool),
+        ("STT_BACKEND", cfg.stt, "backend", str),
+        ("STT_MODEL", cfg.stt, "model", str),
+        ("STT_QUANTIZATION", cfg.stt, "quantization", str),
+        ("STT_MODEL_DIR", cfg.stt, "model_dir", str),
+        ("STT_AUTO_DOWNLOAD", cfg.stt, "auto_download", _as_bool),
+        ("STT_LANGUAGE", cfg.stt, "language", str),
+        ("STT_THREADS", cfg.stt, "threads", int),
+        ("STT_BASE_URL", cfg.stt, "base_url", str),
+        ("STT_API_KEY", cfg.stt, "api_key", str),
+        ("STT_TIMEOUT", cfg.stt, "timeout_seconds", float),
+        ("STT_MAX_AUDIO_SECONDS", cfg.stt, "max_audio_seconds", float),
         ("WEBHOOK_URL", cfg.notifier, "webhook_url", str),
         ("MQTT_HOST", cfg.notifier, "mqtt_host", str),
         ("MQTT_PORT", cfg.notifier, "mqtt_port", int),

@@ -92,6 +92,23 @@ faces:
   propagation_seconds: 90
   propagation_min_similarity: 0.85
 
+# Native Protect Speech-to-Text (event transcripts; Protect featureFlag "supportTts").
+# Off by default. The onnx backend runs OpenAI Whisper locally on CPU with the existing
+# onnxruntime/numpy/tokenizers deps; weights are pinned + SHA-256 verified on first use.
+stt:
+  enabled: false
+  backend: onnx                     # onnx (local Whisper) | openai (POST /v1/audio/transcriptions)
+  model: whisper-base               # onnx: whisper-tiny | whisper-base | whisper-small
+  quantization: int8                # onnx: int8 (base ~77 MB, ~0.3 GiB RAM) | fp32
+  # model_dir: /state/models/whisper-base   # Defaults to <state_dir>/models/<model>
+  auto_download: true
+  language: ""                      # "" = auto-detect, or an ISO code such as "en"
+  threads: 2
+  # base_url: http://gpu-box:8000/v1        # openai backend (speaches, whisper.cpp server, OpenAI…)
+  # api_key: ""
+  timeout_seconds: 90
+  max_audio_seconds: 120
+
 notifier:
   webhook_url: ""                   # Optional HTTP webhook receiving rich JSON captions + tags
   mqtt_host: ""                     # Optional MQTT broker (requires `pip install -e ".[mqtt]"`)
