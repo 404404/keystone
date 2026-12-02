@@ -435,6 +435,7 @@ class WhisperOnnxTranscriber:
         self.last_error: str | None = None
         self.transcriptions = 0
         self.last_elapsed_ms = 0
+        self.total_elapsed_ms = 0
 
     # ---- files ---------------------------------------------------------------------------
     @property
@@ -553,6 +554,9 @@ class WhisperOnnxTranscriber:
             "lastError": self.last_error,
             "transcriptions": self.transcriptions,
             "lastElapsedMs": self.last_elapsed_ms,
+            "avgElapsedMs": round(self.total_elapsed_ms / self.transcriptions)
+            if self.transcriptions
+            else 0,
         }
 
     async def close(self) -> None:
@@ -570,6 +574,7 @@ class WhisperOnnxTranscriber:
         segments = await asyncio.to_thread(self._transcribe_sync, np.asarray(audio, dtype=np.float32))
         self.transcriptions += 1
         self.last_elapsed_ms = int((time.monotonic() - started) * 1000)
+        self.total_elapsed_ms += self.last_elapsed_ms
         return segments
 
     def _transcribe_sync(self, audio: np.ndarray) -> list[SttSegment]:
@@ -799,6 +804,7 @@ class OpenAICompatibleTranscriber:
         self.last_error: str | None = None
         self.transcriptions = 0
         self.last_elapsed_ms = 0
+        self.total_elapsed_ms = 0
 
     @property
     def endpoint(self) -> str:
@@ -823,6 +829,9 @@ class OpenAICompatibleTranscriber:
             "lastError": self.last_error,
             "transcriptions": self.transcriptions,
             "lastElapsedMs": self.last_elapsed_ms,
+            "avgElapsedMs": round(self.total_elapsed_ms / self.transcriptions)
+            if self.transcriptions
+            else 0,
         }
 
     async def close(self) -> None:
@@ -861,6 +870,7 @@ class OpenAICompatibleTranscriber:
         self.last_error = None
         self.transcriptions += 1
         self.last_elapsed_ms = int((time.monotonic() - started) * 1000)
+        self.total_elapsed_ms += self.last_elapsed_ms
         return parse_openai_segments(data, audio.size / SAMPLE_RATE)
 
 

@@ -27,6 +27,7 @@ import threading
 import time
 import urllib.request
 import zipfile
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -1384,6 +1385,7 @@ class FaceRecognizer:
         self.last_error: str | None = None
         self.events_scanned = 0
         self.faces_matched = 0
+        self.rejected_reasons: Counter[str] = Counter()
 
     async def prepare(self) -> None:
         await asyncio.to_thread(self._prepare_sync)
@@ -1462,6 +1464,8 @@ class FaceRecognizer:
         result.elapsed_ms = round((time.monotonic() - started) * 1000)
         self.events_scanned += 1
         self.faces_matched += len(result.matches)
+        if result.rejected_reasons:
+            self.rejected_reasons.update(result.rejected_reasons)
         return result
 
     async def analyze_frames(
@@ -1483,6 +1487,7 @@ class FaceRecognizer:
             "nativeProtect": self.native_protect,
             "eventsScanned": self.events_scanned,
             "facesMatched": self.faces_matched,
+            "rejectedReasons": dict(sorted(self.rejected_reasons.items())),
             "lastError": self.last_error,
             **({"gallery": self.gallery.stats()} if self.ready else {}),
         }

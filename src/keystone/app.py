@@ -30,7 +30,7 @@ from .tls import (
 )
 from .vlm import VisionClient
 from .web_ui import create_status_app
-from .worker import WorkerService
+from .worker import ACTIVITY_MAX_ITEMS, WorkerService
 
 LOG = logging.getLogger(__name__)
 
@@ -114,6 +114,10 @@ class KeystoneRuntime:
                 "model": self.config.vision.model,
                 "baseUrl": self.config.vision.base_url,
                 "frameLayout": self.config.vision.frame_layout,
+                "maxFrames": self.config.vision.max_frames,
+            },
+            "cameras": {
+                cid: cam.name for cid, cam in self.config.cameras.items() if cam.name
             },
             "acceleration": self._acceleration_status(),
             "faces": self.faces.status() if self.faces else {"enabled": False},
@@ -174,6 +178,15 @@ class KeystoneRuntime:
             "ffmpegDevice": accel.ffmpeg_device,
             "activeProviders": active,
         }
+
+    def get_activity(self) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        if self.worker is not None:
+            items.extend(self.worker.recent_activity)
+        if self.aiport is not None:
+            items.extend(self.aiport.recent_activity)
+        items.sort(key=lambda item: int(item.get("timestamp") or 0), reverse=True)
+        return items[:ACTIVITY_MAX_ITEMS]
 
     def _lpr_status(self) -> dict[str, Any]:
         if self.lpr is None:
@@ -338,6 +351,7 @@ class KeystoneRuntime:
             ui_app = create_status_app(
                 self.get_status,
                 lambda: list(self.worker.recent_events) if self.worker else [],
+                self.get_activity,
             )
             self._web_runner = web.AppRunner(ui_app, access_log=None)
             await self._web_runner.setup()

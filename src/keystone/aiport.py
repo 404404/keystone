@@ -16,6 +16,7 @@ import ssl
 import time
 import uuid
 import zlib
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -70,6 +71,7 @@ from .tls import (
     build_server_ssl_context,
     ensure_device_certificate,
 )
+from .worker import ACTIVITY_MAX_ITEMS, append_activity
 
 LOG = logging.getLogger(__name__)
 
@@ -299,6 +301,18 @@ class AiPortService:
         self.total_faces = 0
         self.total_packages = 0
         self._package_retry_after = 0.0
+        self.total_plates = 0
+        self.recent_activity: deque[dict[str, Any]] = deque(maxlen=ACTIVITY_MAX_ITEMS)
+
+    def _camera_name(self, device_id: str) -> str:
+        cam = self.config.cameras.get(device_id)
+        if cam and cam.name:
+            return cam.name
+        norm = device_id.replace(":", "").replace("-", "").strip().upper()
+        for key, entry in self.config.cameras.items():
+            if entry.name and key.replace(":", "").replace("-", "").strip().upper() == norm:
+                return entry.name
+        return ""
 
     @property
     def native_faces_enabled(self) -> bool:
@@ -376,6 +390,7 @@ class AiPortService:
             "nativeFaces": self.native_faces_enabled,
             "totalFaces": self.total_faces,
             "licensePlateRecognition": self.lpr_advertised,
+            "totalPlates": self.total_plates,
             "packageDetection": {
                 "enabled": self.package_advertised,
                 **self.package_detector.status(),
@@ -384,6 +399,7 @@ class AiPortService:
             "pairedCameras": [
                 {
                     "deviceId": cam.device_id,
+                    "name": self._camera_name(cam.device_id),
                     "width": cam.width,
                     "height": cam.height,
                     "fps": cam.fps,
@@ -393,6 +409,7 @@ class AiPortService:
                     "bytesSent": cam.relay.bytes_sent if cam.relay else 0,
                     "framesAnalyzed": cam.frames_analyzed,
                     "eventsEmitted": cam.events_emitted,
+                    "enabledTypes": sorted(cam.enabled_types),
                     "audioSpeakEnabled": cam.audio_speak_enabled,
                     "enabledAudioTypes": sorted(cam.enabled_audio_types),
                     "audioVadRunning": bool(
@@ -1587,6 +1604,25 @@ class AiPortService:
                 payload.get("eventId"),
                 payload.get("leveldB", 0.0),
             )
+            if payload.get("alrmSpeak") == "enter":
+                cam_name = self._camera_name(cam.device_id) or cam.device_id
+                level_db = payload.get("leveldB")
+                level_suffix = f" ({level_db:.1f} dB)" if isinstance(level_db, (int, float)) else ""
+                append_activity(
+                    self.recent_activity,
+                    {
+                        "kind": "audio",
+                        "source": "aiport",
+                        "cameraId": cam.device_id,
+                        "cameraName": cam_name,
+                        "eventId": str(payload.get("eventId") or ""),
+                        "audioType": "alrmSpeak",
+                        "leveldB": round(float(level_db), 1)
+                        if isinstance(level_db, (int, float))
+                        else None,
+                        "description": f"Speech detected via Silero VAD{level_suffix}",
+                    },
+                )
 
     async def _flush_audio_leave(self, cam: PairedCameraState) -> None:
         tracker = cam.audio_tracker
@@ -1809,6 +1845,41 @@ class AiPortService:
         if faces:
             cam.faces_detected += len(faces)
             self.total_faces += len(faces)
+            cam_name = self._camera_name(cam.device_id) or cam.device_id
+            matched_ids = [
+                {"name": f.match.name, "source": "face", "similarity": round(f.match.similarity, 4)}
+                for f in faces
+                if f.match is not None
+            ]
+            thumb_bytes: bytes | None = None
+            try:
+                thumb_bytes = faces[0].crop_jpeg(max_side=128)
+            except Exception:
+                thumb_bytes = None
+            names = ", ".join(m["name"] for m in matched_ids)
+            desc = (
+                f"AI Port face matched: {names}"
+                if names
+                else f"AI Port detected {len(faces)} quality face(s) for Protect"
+            )
+            append_activity(
+                self.recent_activity,
+                {
+                    "kind": "face",
+                    "source": "aiport",
+                    "cameraId": cam.device_id,
+                    "cameraName": cam_name,
+                    "identities": matched_ids,
+                    "faces": {
+                        "framesScanned": 1,
+                        "detections": len(faces),
+                        "qualityFaces": len(faces),
+                        "matches": [f.match.to_dict() for f in faces if f.match is not None],
+                    },
+                    "description": desc,
+                },
+                thumb_jpeg=thumb_bytes,
+            )
         return faces
 
     def _lpr_ready_for(self, cam: PairedCameraState) -> bool:
@@ -1847,6 +1918,30 @@ class AiPortService:
                 plate.vehicle_tracker_id, plate.text, plate.confidence, plate.candidates
             ):
                 cam.plates_recognized += 1
+                self.total_plates += 1
+                cam_name = self._camera_name(cam.device_id) or cam.device_id
+                vehicle_label = self.config.vehicles.get(plate.text) or plate.text
+                append_activity(
+                    self.recent_activity,
+                    {
+                        "kind": "lpr",
+                        "source": "aiport",
+                        "cameraId": cam.device_id,
+                        "cameraName": cam_name,
+                        "identities": [
+                            {
+                                "name": vehicle_label,
+                                "source": "lpr",
+                                "kind": "vehicle",
+                                "plate": plate.text,
+                                "similarity": round(plate.confidence, 4),
+                            }
+                        ],
+                        "plates": {"plates": [plate.to_dict()]},
+                        "description": f"AI Port read plate {plate.text} ({round(plate.confidence * 100)}%)",
+                    },
+                    thumb_jpeg=plate.crop_jpeg or None,
+                )
                 LOG.info(
                     "AI Port LPR cam=%s vehicle=%d plate=%s conf=%.2f",
                     cam.device_id,
@@ -2064,6 +2159,19 @@ class AiPortService:
                                     types,
                                     len(ev_payload.get("smartDetectSnapshots") or []),
                                 )
+                                if ev_payload.get("edgeType") == "enter" and "package" in types:
+                                    cam_name = self._camera_name(cam.device_id) or cam.device_id
+                                    append_activity(
+                                        self.recent_activity,
+                                        {
+                                            "kind": "package",
+                                            "source": "aiport",
+                                            "cameraId": cam.device_id,
+                                            "cameraName": cam_name,
+                                            "tags": ["package"],
+                                            "description": "Package detected on paired ONVIF camera",
+                                        },
+                                    )
                         if (
                             now_mono - cam.lpr_last_mono >= LPR_MIN_INTERVAL_S
                             and any(d.object_type == "vehicle" for d in dets)
