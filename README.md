@@ -24,6 +24,9 @@ It adopts directly inside **UniFi Protect → Devices** just like real Ubiquiti 
 - **Captions that know who's home (optional local face recognition)**
   Drop a few reference photos per person into a local gallery and captions read *"Alex walks up to the front door"* instead of *"A man in a black jacket…"*. Identities are matched on-device (SCRFD + 512-dim ArcFace), carried to other cameras that only see someone from behind, and included in webhook/MQTT payloads. Strangers stay strangers: conservative thresholds, and the vision model is never allowed to guess a name.
 
+- **Native event transcripts (optional speech-to-text)**
+  Keystone answers Protect's built-in Speech-to-Text task, so what was said at the door shows up in the event timeline. It runs OpenAI Whisper locally on CPU (no extra packages; `stt.enabled: true`) or forwards audio to any OpenAI-compatible transcription server (`stt.backend: openai`). Cameras without a microphone return an empty transcript instead of stalling the task.
+
 - **Works with Protect's native filters and alarms**
   Every description automatically maps onto Protect's built-in tag vocabulary (`tesla`, `ups`, `dog`, `backpack`, `red`, …), so Protect's UI filters and Alarm Manager triggers work out of the box.
 
@@ -140,6 +143,7 @@ The `gfpgan` backend runs GFPGAN v1.4 (Apache-2.0) on onnxruntime. It takes abou
 
 - **Keystone host (CPU-only)**: ~3.5–4.5 GiB RAM for CLIP ViT-L/14 + `yolox_m` across 7x 1080p ONVIF cameras (~6% steady-state CPU on an Intel Core Ultra 5 with motion gating at `1.0 fps`, `detector_threads: 2`).
 - **Face recognition (optional)**: `scrfd_2.5g` + `w600k_r50` add ~0.3–0.5 GiB RAM and ~0.1–0.3s CPU per scanned frame; budget ~8 GiB for the container with CLIP + YOLOX + faces.
+- **Speech-to-text (optional)**: `whisper-base` int8 adds ~0.3 GiB RAM and transcribes a 30s clip in well under a second on a modern x86 core; `whisper-tiny` is lighter but less accurate, `whisper-small` more accurate (~1 GiB).
 - **Vision model (Ollama or API)**: Can run on the same machine or on a separate GPU/iGPU box (`vision.base_url`). With `qwen3.5:9b` at 3 frames (`960px`), warm captions take ~24s on an iGPU/NPU host or ~2–5s on a discrete GPU. Set `vision.max_image_side: 640` for ~35–40% faster prompt evaluation.
 
 ### Resource tuning (2–4 GiB hosts: Raspberry Pi, N100 mini-PCs, small LXCs/VMs)
@@ -187,6 +191,7 @@ Progress shows in `/api/status` (`worker.retroactiveQueued`, `retroactiveComplet
 - **AI Key (`UP-AI-KEY`, `0xa5f0`)**: Advertises via Ubiquiti UDP `10001` discovery, serves `/api/info`, `/api/adopt`, and `/api/readopt` over HTTPS (`:8080`), authenticates to Protect via mTLS with pinned controller SHA-256 certificates, handles UCP4 control commands (`:7442`), and syncs rotated passwords to PostgreSQL (`unifi-protect` role) for Protect 7.3+ `isSearchHost` vector search.
 - **Vision pipeline**: Samples 3 chronological frames (`±1.0s` around each event's `keyMoment`, widened to `±2.0s` on clips `≥ 15s`, at `960px`) for motion-aware VLM captions and maps outputs plus class-filtered attributes onto Protect's 5,375-tag `ramTags` vocabulary. Optionally injects per-camera spatial hints (`cameras:` in `config.yaml`) and short-term CLIP-verified cross-camera sightings (`vision.cross_camera_context_seconds`, default `90s`, min similarity `0.65`) so distant angles benefit from closer cameras. Interactive on-demand summaries (`RequestAI` → `:7968/on_demand_inference`) narrow long exports to a 4-second window and run a fast 1-frame `640px` pass to stay inside Protect's UI timeout.
 - **Find Anything (`:7443`)**: Runs local **CLIP ViT-L/14** (768-dim ONNX) for object crop indexing, `NL_PARSE` text queries (with relative time-window parsing), `IMAGE_SEARCH`, and optional CLIP reverification.
+- **Speech-to-Text (`speechToText`, featureFlag `supportTts`)**: Fetches Protect's audio-only MP4 export (`skipVideo=true`, retrying transient `404`s), decodes 16 kHz mono audio with FFmpeg, transcribes with Whisper (log-mel + timestamp-constrained greedy decoding on onnxruntime, with no-speech and leading-silence gating), and POSTs `{camera, event, stt: [{startMs, endMs, text}]}` to `/internal/aiprocessors/speech-to-text`. Timestamps are clip-relative milliseconds; queued/active jobs are reported to Protect as `UI_AUTO_STT`.
 - **Built-in AI Port (`UP AI PORT X`, `0xa5f5`)**: Uses Protect's higher-capacity `0xa5f5` profile (`3.0` capacity points, vs. `1.0` on a standard `UP-AI-Port`) so a single Keystone instance can pair up to **10x 1080p ONVIF cameras** (in Protect's UI it appears as `UP AI PORT X`). Relays video to Protect's `ms` (`:7550`/`:7551`) using zero-video-transcode `extendedFlv` with AVC sequence-header normalization and automatic silent-audio fallback, runs motion-gated Apache-2.0 **YOLOX** ONNX detection, and evaluates Protect's configured polygon `zones` and `excludeZones`, line-crossing tripwires (`lines`, A2B/B2A/both with per-object counts) and loitering zones (`loiterZones`, per-object dwell times; tracks dwelling in a loiter zone are exempt from parked-object suppression until they trigger).
 
 ### Security defaults
@@ -221,6 +226,7 @@ Licensed under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](N
 
 - Portions of Keystone's Protect UCP4 AI Key control, adoption/management, TLS pinning, worker/CLIP reverification, and AI Port adoption code are adapted from [Olli0103/unifi-protect-local-ai](https://github.com/Olli0103/unifi-protect-local-ai) (Apache-2.0) and modified for Keystone; see [NOTICE](NOTICE).
 - Find Anything embeddings use MIT-licensed OpenAI CLIP ViT-L/14 ONNX weights via [Xenova/clip-vit-large-patch14](https://huggingface.co/Xenova/clip-vit-large-patch14) (pinned to an immutable commit and SHA-256 verified on download).
+- Optional speech-to-text uses MIT-licensed [OpenAI Whisper](https://github.com/openai/whisper) ONNX exports from [onnx-community](https://huggingface.co/onnx-community/whisper-base) (pinned to immutable commits and SHA-256 verified on download).
 - Optional face recognition uses [InsightFace](https://github.com/deepinsight/insightface) SCRFD and ArcFace (WebFace600K) ONNX weights, downloaded at runtime and SHA-256 verified; the weights are licensed by InsightFace for non-commercial research purposes only.
 - Optional Face Image Enhancement uses Apache-2.0 [GFPGAN v1.4](https://github.com/TencentARC/GFPGAN) ONNX weights via [neurobytemind/GFPGANv1.4.onnx](https://huggingface.co/neurobytemind/GFPGANv1.4.onnx) (pinned to an immutable commit and SHA-256 verified on download).
 - Optional ONVIF object detection uses Apache-2.0 [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) ONNX weights (SHA-256 verified on download).

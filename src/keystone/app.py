@@ -19,6 +19,7 @@ from .face import FaceRecognizer
 from .notifier import EventNotifier
 from .ram_tags import RamTagVocabulary
 from .search import SearchService
+from .stt import Transcriber, create_transcriber
 from .tls import (
     build_client_ssl_context,
     build_server_ssl_context,
@@ -41,6 +42,7 @@ class KeystoneRuntime:
         *,
         embedder: Embedder | None = None,
         vision: VisionClient | None = None,
+        stt: Transcriber | None = None,
     ) -> None:
         self.config = config.resolve_defaults()
         self.store = DeviceStateStore(self.config.state_dir, self.config.device.mac)
@@ -53,6 +55,9 @@ class KeystoneRuntime:
         )
         self.enhancer: FaceEnhancer | None = (
             FaceEnhancer(self.config.enhance) if self.config.enhance.enabled else None
+        )
+        self.stt: Transcriber | None = (
+            (stt or create_transcriber(self.config.stt)) if self.config.stt.enabled else None
         )
 
         self.control: ControlService | None = None
@@ -95,6 +100,7 @@ class KeystoneRuntime:
             },
             "faces": self.faces.status() if self.faces else {"enabled": False},
             "enhance": self.enhancer.status() if self.enhancer else {"enabled": False},
+            "stt": self._stt_status(),
             "embeddings": {
                 "enabled": self.config.embeddings.enabled,
                 "backend": self.config.embeddings.backend,
@@ -106,6 +112,21 @@ class KeystoneRuntime:
                 "retroactiveBatchDelayMs": self.config.embeddings.retroactive_batch_delay_ms,
                 **(self.embedder.status() if hasattr(self.embedder, "status") else {}),
             },
+        }
+
+    def _stt_status(self) -> dict[str, Any]:
+        if self.stt is None:
+            return {"enabled": False}
+        worker = self.worker.status() if self.worker else {}
+        return {
+            "enabled": True,
+            **self.stt.status(),
+            "queued": worker.get("sttQueued", 0),
+            "active": worker.get("sttActive", 0),
+            "completed": worker.get("sttCompleted", 0),
+            "failed": worker.get("sttFailed", 0),
+            "segments": worker.get("sttSegments", 0),
+            "empty": worker.get("sttEmpty", 0),
         }
 
     async def start(self) -> None:
@@ -168,6 +189,14 @@ class KeystoneRuntime:
                 self.enhancer.last_error = str(exc)
                 LOG.error("Face enhancer preload failed (will retry on demand): %s", exc)
 
+        # Whisper model download/load. Failures are logged; jobs still answer Protect with an
+        # empty transcript (the transcriber retries prepare() lazily on the next job).
+        if self.stt is not None:
+            try:
+                await self.stt.prepare()
+            except Exception as exc:
+                LOG.error("Speech-to-text model not ready: %s", exc)
+
         self.worker = WorkerService(
             self.config,
             self.store,
@@ -179,6 +208,7 @@ class KeystoneRuntime:
             media_fingerprint=control_fp,
             faces=self.faces,
             enhancer=self.enhancer,
+            stt=self.stt,
         )
         self.search = SearchService(
             self.config,
@@ -317,4 +347,6 @@ class KeystoneRuntime:
             await self.enhancer.close()
         await self.vision.close()
         await self.embedder.close()
+        if self.stt is not None:
+            await self.stt.close()
         await self.notifier.close()

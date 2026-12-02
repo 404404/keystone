@@ -65,7 +65,8 @@ def build_task_queue_info(counts: dict[str, int], *, retroactive_enabled: bool) 
     """
     backlog = int(counts.get("queued", 0)) + int(counts.get("active", 0))
     enhance = min(backlog, max(0, int(counts.get("enhance", 0))))
-    ram = max(0, backlog - enhance)
+    stt = min(max(0, backlog - enhance), max(0, int(counts.get("stt", 0))))
+    ram = max(0, backlog - enhance - stt)
     task_num = backlog
     if retroactive_enabled and "retroactiveCapacity" in counts:
         free = max(0, int(counts["retroactiveCapacity"]) - int(counts.get("retroactiveQueued", 0)))
@@ -75,6 +76,7 @@ def build_task_queue_info(counts: dict[str, int], *, retroactive_enabled: bool) 
     out = dict.fromkeys(_QUEUE_FIELDS, 0)
     out["UI_AUTO_RAM"] = ram
     out["UI_AUTO_FACE_ENHANCE"] = enhance
+    out["UI_AUTO_STT"] = stt
     out["UI_TASK_NUM"] = task_num
     return out
 
@@ -212,7 +214,8 @@ class ControlService:
             },
             "supportFaceRecognition": {"enabled": False, "version": "v1"},
             "supportLicensePlateRecognition": {"enabled": False, "version": "v1"},
-            "supportTts": {"enabled": False, "version": "v1"},
+            # Protect maps AI_FEATURE.SPEECH_TO_TEXT to the "supportTts" feature flag.
+            "supportTts": {"enabled": bool(self.config.stt.enabled), "version": "v1"},
             "supportPersonReId": {"enabled": False, "version": "v1"},
             "supportDeepMode": False,
             "supportVlm": False,
@@ -626,6 +629,11 @@ class ControlService:
 
         if action == "recognizeKeyFrames":
             return await self.job_handler({"command": "recognizeKeyFrames", "payload": body})
+
+        if action == "speechToText":
+            if not self.config.stt.enabled:
+                raise CommandError(95, "Speech-to-text is disabled")
+            return await self.job_handler({"command": "speechToText", "payload": body})
 
         if action == "RequestAI":
             return await self.job_handler({"command": "RequestAI", "payload": body})

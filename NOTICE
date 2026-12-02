@@ -23,6 +23,12 @@ Upstream code attribution & third-party model acknowledgments:
   ONNX models from Megvii-BaseDetection/YOLOX
   (https://github.com/Megvii-BaseDetection/YOLOX), verified by SHA-256 on
   download.
+- Optional speech-to-text uses OpenAI Whisper (MIT License,
+  https://github.com/openai/whisper) ONNX exports from the onnx-community
+  Hugging Face repos (whisper-tiny / whisper-base / whisper-small,
+  https://huggingface.co/onnx-community), downloaded at runtime, pinned to
+  immutable commits, and verified by SHA-256. These weights are not included
+  in this repository.
 - Optional local face recognition uses InsightFace SCRFD (det_2.5g / det_500m)
   and ArcFace (w600k_r50 / w600k_mbf) ONNX weights from the official
   deepinsight/insightface v0.7 release

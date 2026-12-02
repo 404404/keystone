@@ -31,6 +31,7 @@ from .enhancer import FaceEnhancer
 from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
 from .notifier import EventNotifier
 from .ram_tags import RamTagVocabulary
+from .stt import Transcriber, build_stt_payload, clean_segments, extract_audio
 from .tls import PinnedTCPConnector
 from .vlm import VisionClient, VisionResult
 
@@ -204,10 +205,18 @@ _PRIORITY_ORDER = {
     "describeImage": 2,
     "recognizeKeyFrames": 2,
     "enhanceImage": 2,
-    "indexImages": 3,
+    "speechToText": 3,  # Ahead of retroactive indexing, behind live captions
+    "indexImages": 4,
 }
 ENHANCE_RES_PATH = "/internal/aiprocessors/image/enhanced"
 _ENHANCE_BUDGET_SECONDS = 90.0
+_STT_BUDGET_SECONDS = 120.0
+_STT_REQUIRED_FIELDS = ("camera", "event", "reqUrl")
+
+
+def _job_category(operation: str) -> str:
+    """Protect getTaskQueueInfo bucket for a worker operation."""
+    return "stt" if operation == "speechToText" else "ram"
 
 
 @dataclass(order=True)
@@ -585,6 +594,7 @@ class WorkerService:
         media_fingerprint: str,
         faces: FaceRecognizer | None = None,
         enhancer: FaceEnhancer | None = None,
+        stt: Transcriber | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -596,6 +606,7 @@ class WorkerService:
         self.media_fingerprint = media_fingerprint
         self.faces = faces
         self.enhancer = enhancer
+        self.stt = stt
 
         # Live jobs (recognizeKeyFrames, describeImage, on_demand, reverify) and retroactive
         # indexImages jobs use separate bounded queues: a retroactive burst can never take a
@@ -629,6 +640,12 @@ class WorkerService:
         self._op_counts: Counter[str] = Counter()  # queued + active jobs per operation
         self.enhance_completed = 0
         self.enhance_failed = 0
+        self._queued_by_category: dict[str, int] = {"ram": 0, "stt": 0}
+        self._active_by_category: dict[str, int] = {"ram": 0, "stt": 0}
+        self.stt_completed = 0
+        self.stt_failed = 0
+        self.stt_segments = 0
+        self.stt_empty = 0
         self.recent_events: deque[dict[str, Any]] = deque(maxlen=100)
         self._recent_sightings: deque[_RecentSighting] = deque(maxlen=64)
         self._event_identities: OrderedDict[str, list[Identity]] = OrderedDict()
@@ -1019,6 +1036,8 @@ class WorkerService:
     def status(self) -> dict[str, int]:
         live_queued = self._queue.qsize()
         retro_queued = self._retro_queue.qsize()
+        stt_queued = self._queued_by_category.get("stt", 0)
+        stt_active = self._active_by_category.get("stt", 0)
         return {
             "queued": live_queued + retro_queued,
             "active": self.active,
@@ -1036,6 +1055,13 @@ class WorkerService:
             "enhance": self._op_counts.get("enhanceImage", 0),
             "enhanceCompleted": self.enhance_completed,
             "enhanceFailed": self.enhance_failed,
+            "stt": stt_queued + stt_active,
+            "sttQueued": stt_queued,
+            "sttActive": stt_active,
+            "sttCompleted": self.stt_completed,
+            "sttFailed": self.stt_failed,
+            "sttSegments": self.stt_segments,
+            "sttEmpty": self.stt_empty,
         }
 
     async def start(self) -> None:
@@ -1128,6 +1154,24 @@ class WorkerService:
             )
         elif cmd == "enhanceImage":
             job = self._admit_enhance(body, now)
+        elif cmd == "speechToText":
+            if self.stt is None:
+                raise ValueError("Speech-to-text is disabled (stt.enabled=false)")
+            missing = [k for k in _STT_REQUIRED_FIELDS if not body.get(k)]
+            if missing:
+                raise ValueError(f"speechToText missing required field(s): {', '.join(missing)}")
+            res_url = self._resolve_controller_url(
+                str(body.get("resUrl") or "/internal/aiprocessors/speech-to-text")
+            )
+            job = _QueuedJob(
+                priority=_PRIORITY_ORDER["speechToText"],
+                seq=next(self._seq),
+                operation="speechToText",
+                payload=body,
+                res_url=res_url,
+                admitted_at=now,
+                deadline=now + _STT_BUDGET_SECONDS,
+            )
         else:
             raise ValueError(f"Unsupported worker command={cmd!r}")
 
@@ -1137,6 +1181,7 @@ class WorkerService:
                 raise RuntimeError("Retroactive queue is full")
             self._retro_queue.put_nowait(job)
             self._op_counts[job.operation] += 1
+            self._queued_by_category[_job_category(job.operation)] += 1
             LOG.debug(
                 "Admitted indexImages (camera=%s event=%s retro_queue=%d/%d)",
                 cam_id,
@@ -1149,6 +1194,7 @@ class WorkerService:
                 raise RuntimeError("Worker queue is full")
             self._queue.put_nowait(job)
             self._op_counts[job.operation] += 1
+            self._queued_by_category[_job_category(job.operation)] += 1
             LOG.info(
                 "Admitted %s (camera=%s event=%s queue=%d)",
                 job.operation,
@@ -1211,6 +1257,9 @@ class WorkerService:
     async def _worker_loop(self) -> None:
         while True:
             job, is_retro = await self._next_job()
+            category = _job_category(job.operation)
+            self._queued_by_category[category] = max(0, self._queued_by_category[category] - 1)
+            self._active_by_category[category] += 1
             self.active += 1
             if is_retro:
                 self.retro_active += 1
@@ -1229,6 +1278,8 @@ class WorkerService:
                         evt_id,
                     )
                     self.failed += 1
+                    if category == "stt":
+                        self.stt_failed += 1
                     continue
                 async with asyncio.timeout(remaining):
                     await self._execute(job)
@@ -1238,6 +1289,8 @@ class WorkerService:
                 raise
             except Exception as exc:
                 self.failed += 1
+                if category == "stt":
+                    self.stt_failed += 1
                 cam_id, evt_id = _job_camera_event(job.payload)
                 LOG.warning(
                     "Job %s failed (camera=%s event=%s): %s",
@@ -1251,6 +1304,7 @@ class WorkerService:
                 self._op_counts[job.operation] -= 1
                 if self._op_counts[job.operation] <= 0:
                     del self._op_counts[job.operation]
+                self._active_by_category[category] = max(0, self._active_by_category[category] - 1)
                 if is_retro:
                     if ok:
                         self.retro_completed += 1
@@ -1539,6 +1593,85 @@ class WorkerService:
             await self._run_on_demand(job)
         elif job.operation == "reverify":
             await self._run_reverify(job)
+        elif job.operation == "speechToText":
+            await self._run_speech_to_text(job)
+
+    async def _run_speech_to_text(self, job: _QueuedJob) -> None:
+        """Protect speechToText: fetch audio-only MP4 export, transcribe, POST JSON segments.
+
+        Always answers Protect (with ``stt: []`` when the clip has no audio track, no speech, or
+        transcription fails) so the event's AI task completes instead of waiting for a timeout.
+        """
+        started = time.monotonic()
+        body = job.payload
+        camera_id = str(body["camera"])
+        event_id = str(body["event"])
+        try:
+            start_ms = int(body.get("start") or 0)
+            end_ms = int(body.get("end") or 0)
+        except (TypeError, ValueError):
+            start_ms = end_ms = 0
+        duration_ms = end_ms - start_ms if end_ms > start_ms else None
+        assert self.stt is not None
+
+        # reqUrl already asks for format=mp4&skipVideo=true; keep every query param (only a
+        # legacy format=ubv is rewritten). _fetch_bytes retries Protect's transient export 404s.
+        media_url = rewrite_export_to_mp4(self._resolve_controller_url(str(body["reqUrl"])))
+        media = await self._fetch_bytes(media_url)
+
+        error: Exception | None = None
+        segments: list[dict[str, Any]] = []
+        audio_seconds = 0.0
+        try:
+            audio = await extract_audio(
+                self.config.ffmpeg_path,
+                media,
+                max_seconds=self.config.stt.max_audio_seconds,
+                timeout=min(60.0, self.config.stt.timeout_seconds),
+            )
+            audio_seconds = audio.size / 16_000
+            if audio.size:
+                raw = await asyncio.wait_for(
+                    self.stt.transcribe(audio), timeout=self.config.stt.timeout_seconds
+                )
+                if duration_ms is None:
+                    duration_ms = int(audio_seconds * 1000)
+                segments = clean_segments(raw, duration_ms)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # still close out the Protect task below
+            error = exc
+            segments = []
+
+        await self._post_json_callback(job.res_url, build_stt_payload(camera_id, event_id, segments))
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        if error is not None:
+            raise RuntimeError(f"speech-to-text failed, posted empty transcript: {_format_exc(error)}")
+        self.stt_completed += 1
+        self.stt_segments += len(segments)
+        if not segments:
+            self.stt_empty += 1
+        LOG.info(
+            "STT camera=%s event=%s audio=%.1fs segments=%d (%d ms)",
+            camera_id,
+            event_id,
+            audio_seconds,
+            len(segments),
+            elapsed_ms,
+        )
+        transcript = " ".join(seg["text"] for seg in segments)[:500]
+        self.recent_events.appendleft(
+            {
+                "timestamp": int(time.time() * 1000),
+                "cameraId": camera_id,
+                "eventId": event_id,
+                "type": "speechToText",
+                "description": f"Speech: {transcript}" if transcript else "Speech: (none)",
+                "transcript": transcript,
+                "sttSegments": len(segments),
+                "elapsedMs": elapsed_ms,
+            }
+        )
 
     async def _run_recognize_keyframes(self, job: _QueuedJob) -> None:
         started = time.monotonic()
