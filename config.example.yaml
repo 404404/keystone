@@ -92,6 +92,20 @@ faces:
   propagation_seconds: 90
   propagation_min_similarity: 0.85
 
+enhance:
+  # Native Protect "Face Image Enhancement" (supportFaceEnhancement / enhanceImage). Protect sends
+  # face crops; Keystone restores them and posts the JPEG back to Protect's enhancedImages table.
+  enabled: false
+  backend: gfpgan                   # gfpgan (GFPGAN v1.4 ONNX, Apache-2.0, ~340 MB download, ~1 s/face
+                                    # on 2 CPU threads) | pillow (zero-download Lanczos + sharpen; 2 GiB hosts)
+  # model_dir: /state/models/gfpgan # Defaults to <state_dir>/models/gfpgan
+  auto_download: true               # Pinned HF commit, SHA-256 verified before loading
+  preload: false                    # false = load on the first enhanceImage request
+  threads: 2
+  max_output_side: 512              # Keeps Protect's enhancedImages rows lean
+  jpeg_quality: 92
+  idle_unload_seconds: 300          # Free the model's RAM after 5 idle minutes (0 = keep resident)
+
 notifier:
   webhook_url: ""                   # Optional HTTP webhook receiving rich JSON captions + tags
   mqtt_host: ""                     # Optional MQTT broker (requires `pip install -e ".[mqtt]"`)

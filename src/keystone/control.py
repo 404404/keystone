@@ -172,7 +172,10 @@ class ControlService:
                 "enabled": clip_on and self.config.embeddings.retroactive_processing,
                 "version": "v1",
             },
-            "supportFaceEnhancement": {"enabled": False, "version": "v1"},
+            "supportFaceEnhancement": {
+                "enabled": bool(self.config.enhance.enabled),
+                "version": "v1",
+            },
             "supportFaceRecognition": {"enabled": False, "version": "v1"},
             "supportLicensePlateRecognition": {"enabled": False, "version": "v1"},
             "supportTts": {"enabled": False, "version": "v1"},
@@ -499,8 +502,10 @@ class ControlService:
         if action == "getTaskQueueInfo":
             counts = self.queue_status()
             active_total = int(counts.get("queued", 0)) + int(counts.get("active", 0))
+            enhance = min(active_total, max(0, int(counts.get("enhance", 0))))
             out = dict.fromkeys(_QUEUE_FIELDS, 0)
-            out["UI_AUTO_RAM"] = active_total
+            out["UI_AUTO_RAM"] = active_total - enhance
+            out["UI_AUTO_FACE_ENHANCE"] = enhance
             out["UI_TASK_NUM"] = active_total
             return out
 
@@ -595,6 +600,11 @@ class ControlService:
 
         if action == "RequestAI":
             return await self.job_handler({"command": "RequestAI", "payload": body})
+
+        if action == "enhanceImage":
+            if not self.config.enhance.enabled:
+                raise CommandError(95, "Face enhancement is disabled")
+            return await self.job_handler({"command": "enhanceImage", "payload": body})
 
         LOG.info("Unhandled Protect control action=%s (returning code 95)", action)
         raise CommandError(95, f"Unsupported command: {action}")

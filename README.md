@@ -123,6 +123,19 @@ Model weights are fetched at runtime from the official InsightFace v0.7 release 
 
 > **Biometric & privacy notice:** When `faces.enabled: true`, Keystone computes a temporary face embedding for every quality face detected in person events (not only people in your gallery) in order to compare against the gallery. You are responsible for complying with applicable local biometric and privacy laws — such as the Illinois Biometric Information Privacy Act (BIPA) or GDPR — especially where cameras cover public or shared spaces.
 
+## Face Image Enhancement
+
+Keystone answers Protect's native **Enhance Face** requests (`supportFaceEnhancement` / `enhanceImage`). Protect sends a face crop, Keystone restores it locally, and the JPEG is posted back to Protect, which stores it alongside the detection.
+
+```yaml
+enhance:
+  enabled: true
+  backend: gfpgan          # or "pillow" for a zero-download, near-zero-RAM upscale + sharpen
+  idle_unload_seconds: 300 # release the ~340 MB model when no faces are being enhanced
+```
+
+The `gfpgan` backend runs GFPGAN v1.4 (Apache-2.0) on onnxruntime. It takes about 1 s per face on 2 CPU threads. The model is downloaded on first use from a Hugging Face commit pinned in code and verified by SHA-256 before it is loaded. If the model can't be loaded, requests fall back to the `pillow` backend, so Protect still gets an image. Enhancement jobs show up in Protect's task queue as `UI_AUTO_FACE_ENHANCE`.
+
 ## Hardware & sizing
 
 - **Keystone host (CPU-only)**: ~3.5–4.5 GiB RAM for CLIP ViT-L/14 + `yolox_m` across 7x 1080p ONVIF cameras (~6% steady-state CPU on an Intel Core Ultra 5 with motion gating at `1.0 fps`, `detector_threads: 2`).
@@ -190,6 +203,7 @@ Licensed under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](N
 - Portions of Keystone's Protect UCP4 AI Key control, adoption/management, TLS pinning, worker/CLIP reverification, and AI Port adoption code are adapted from [Olli0103/unifi-protect-local-ai](https://github.com/Olli0103/unifi-protect-local-ai) (Apache-2.0) and modified for Keystone; see [NOTICE](NOTICE).
 - Find Anything embeddings use MIT-licensed OpenAI CLIP ViT-L/14 ONNX weights via [Xenova/clip-vit-large-patch14](https://huggingface.co/Xenova/clip-vit-large-patch14) (pinned to an immutable commit and SHA-256 verified on download).
 - Optional face recognition uses [InsightFace](https://github.com/deepinsight/insightface) SCRFD and ArcFace (WebFace600K) ONNX weights, downloaded at runtime and SHA-256 verified; the weights are licensed by InsightFace for non-commercial research purposes only.
+- Optional Face Image Enhancement uses Apache-2.0 [GFPGAN v1.4](https://github.com/TencentARC/GFPGAN) ONNX weights via [neurobytemind/GFPGANv1.4.onnx](https://huggingface.co/neurobytemind/GFPGANv1.4.onnx) (pinned to an immutable commit and SHA-256 verified on download).
 - Optional ONVIF object detection uses Apache-2.0 [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) ONNX weights (SHA-256 verified on download).
 
 ---

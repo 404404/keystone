@@ -14,6 +14,7 @@ from .config import Config
 from .control import ControlService, DeviceStateStore
 from .discovery import DiscoveryService, DiscoveryTarget
 from .embedder import Embedder, create_embedder
+from .enhancer import FaceEnhancer
 from .face import FaceRecognizer
 from .notifier import EventNotifier
 from .ram_tags import RamTagVocabulary
@@ -49,6 +50,9 @@ class KeystoneRuntime:
         self.notifier = EventNotifier(self.config.notifier)
         self.faces: FaceRecognizer | None = (
             FaceRecognizer(self.config.faces) if self.config.faces.enabled else None
+        )
+        self.enhancer: FaceEnhancer | None = (
+            FaceEnhancer(self.config.enhance) if self.config.enhance.enabled else None
         )
 
         self.control: ControlService | None = None
@@ -90,6 +94,7 @@ class KeystoneRuntime:
                 "baseUrl": self.config.vision.base_url,
             },
             "faces": self.faces.status() if self.faces else {"enabled": False},
+            "enhance": self.enhancer.status() if self.enhancer else {"enabled": False},
             "embeddings": {
                 "enabled": self.config.embeddings.enabled,
                 "backend": self.config.embeddings.backend,
@@ -150,6 +155,14 @@ class KeystoneRuntime:
                 self.faces.last_error = str(exc)
                 LOG.error("Face recognition disabled: %s", exc)
 
+        # Face enhancement loads lazily on the first enhanceImage unless preload is requested.
+        if self.enhancer is not None and self.config.enhance.preload:
+            try:
+                await self.enhancer.prepare()
+            except Exception as exc:
+                self.enhancer.last_error = str(exc)
+                LOG.error("Face enhancer preload failed (will retry on demand): %s", exc)
+
         self.worker = WorkerService(
             self.config,
             self.store,
@@ -160,6 +173,7 @@ class KeystoneRuntime:
             client_ssl_context=client_ssl,
             media_fingerprint=control_fp,
             faces=self.faces,
+            enhancer=self.enhancer,
         )
         self.search = SearchService(
             self.config,
@@ -294,6 +308,8 @@ class KeystoneRuntime:
         if self._web_runner is not None:
             await self._web_runner.cleanup()
             self._web_runner = None
+        if self.enhancer is not None:
+            await self.enhancer.close()
         await self.vision.close()
         await self.embedder.close()
         await self.notifier.close()

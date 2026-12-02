@@ -146,6 +146,21 @@ class FacesConfig:
 
 
 @dataclass
+class EnhanceConfig:
+    """Protect Face Image Enhancement (``enhanceImage``) served locally."""
+
+    enabled: bool = False
+    backend: str = "gfpgan"  # "gfpgan" (GFPGAN v1.4 ONNX, ~340 MB) | "pillow" (zero-download)
+    model_dir: str = ""  # Defaults to <state_dir>/models/gfpgan
+    auto_download: bool = True
+    preload: bool = False  # Load the model at startup instead of on the first enhanceImage
+    threads: int = 2
+    max_output_side: int = 512  # Long side of the JPEG stored in Protect's enhancedImages
+    jpeg_quality: int = 92
+    idle_unload_seconds: int = 300  # 0 keeps the model resident once loaded
+
+
+@dataclass
 class NotifierConfig:
     webhook_url: str = ""
     webhook_headers: dict[str, str] = field(default_factory=dict)
@@ -201,6 +216,7 @@ class Config:
     vision: VisionConfig = field(default_factory=VisionConfig)
     embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
     faces: FacesConfig = field(default_factory=FacesConfig)
+    enhance: EnhanceConfig = field(default_factory=EnhanceConfig)
     notifier: NotifierConfig = field(default_factory=NotifierConfig)
     web: WebConfig = field(default_factory=WebConfig)
     cameras: dict[str, CameraContextConfig] = field(default_factory=dict)
@@ -227,6 +243,8 @@ class Config:
             self.faces.gallery_dir = str(self.state_dir / "faces")
         if not self.faces.model_dir:
             self.faces.model_dir = str(self.state_dir / "models" / "face")
+        if not self.enhance.model_dir:
+            self.enhance.model_dir = str(self.state_dir / "models" / "gfpgan")
         self.validate_resource_tuning()
         return self
 
@@ -247,6 +265,29 @@ class Config:
                 f"aiport.analyze_max_width must be >= {MIN_ANALYZE_WIDTH} (got {width})"
             )
         self.aiport.analyze_max_width = width - (width % 2)  # MJPEG/yuv420 needs even widths
+        self.validate_enhance()
+
+    def validate_enhance(self) -> None:
+        """Normalize and validate enhance.* (raises ValueError)."""
+        from .enhancer import normalize_backend
+
+        enh = self.enhance
+        for key in ("enabled", "auto_download", "preload"):
+            if isinstance(getattr(enh, key), str):
+                setattr(enh, key, _as_bool(getattr(enh, key)))
+        enh.backend = normalize_backend(enh.backend)
+        enh.threads = int(enh.threads)
+        if enh.threads < 1:
+            raise ValueError("enhance.threads must be >= 1")
+        enh.max_output_side = int(enh.max_output_side)
+        if not 64 <= enh.max_output_side <= 2048:
+            raise ValueError("enhance.max_output_side must be between 64 and 2048")
+        enh.jpeg_quality = int(enh.jpeg_quality)
+        if not 50 <= enh.jpeg_quality <= 100:
+            raise ValueError("enhance.jpeg_quality must be between 50 and 100")
+        enh.idle_unload_seconds = int(enh.idle_unload_seconds or 0)
+        if enh.idle_unload_seconds < 0:
+            raise ValueError("enhance.idle_unload_seconds must be >= 0")
 
 
 def _as_bool(val: str) -> bool:
@@ -370,6 +411,15 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("FACES_THREADS", cfg.faces, "threads", int),
         ("FACES_MIN_SIMILARITY", cfg.faces, "min_similarity", float),
         ("FACES_MIN_MARGIN", cfg.faces, "min_margin", float),
+        ("ENHANCE_ENABLED", cfg.enhance, "enabled", _as_bool),
+        ("ENHANCE_BACKEND", cfg.enhance, "backend", str),
+        ("ENHANCE_MODEL_DIR", cfg.enhance, "model_dir", str),
+        ("ENHANCE_AUTO_DOWNLOAD", cfg.enhance, "auto_download", _as_bool),
+        ("ENHANCE_PRELOAD", cfg.enhance, "preload", _as_bool),
+        ("ENHANCE_THREADS", cfg.enhance, "threads", int),
+        ("ENHANCE_MAX_OUTPUT_SIDE", cfg.enhance, "max_output_side", int),
+        ("ENHANCE_JPEG_QUALITY", cfg.enhance, "jpeg_quality", int),
+        ("ENHANCE_IDLE_UNLOAD_SECONDS", cfg.enhance, "idle_unload_seconds", int),
         ("WEBHOOK_URL", cfg.notifier, "webhook_url", str),
         ("MQTT_HOST", cfg.notifier, "mqtt_host", str),
         ("MQTT_PORT", cfg.notifier, "mqtt_port", int),
