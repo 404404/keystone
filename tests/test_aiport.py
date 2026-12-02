@@ -622,3 +622,55 @@ def test_stationary_parked_vehicle_suppression_and_wakeup():
     assert fresh.active is False
     assert fresh.update([det_parked_jitter], frame_b, wall_ms=2_000, stream_ms=2_000) == []
     assert fresh.active is False
+
+
+def test_inbox_motion_gate_blocks_static_ir_false_positives():
+    """Uniform IR/exposure shift must not confirm static background boxes; real local motion passes."""
+    from PIL import ImageDraw
+
+    def _jpeg_with_box(bg: int, rect: tuple[int, int, int, int] | None = None, fg: int = 220) -> bytes:
+        img = Image.new("RGB", (320, 180), (bg, bg, bg))
+        if rect is not None:
+            ImageDraw.Draw(img).rectangle(rect, fill=(fg, fg, fg))
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    gate = MotionGate(threshold=2.0)
+    base = _jpeg_with_box(50)
+    ir_brighter = _jpeg_with_box(85)  # uniform +35 exposure/IR shift, nothing moved locally
+    person_frame = _jpeg_with_box(85, rect=(220, 40, 290, 160), fg=230)
+
+    assert gate.has_motion(base) is True
+    assert gate.has_motion(ir_brighter) is True
+    # Exposure-compensated box_has_motion rejects static background regions
+    assert gate.box_has_motion((0.35, 0.08, 0.50, 0.28)) is False
+
+    snaps = SnapshotRingBuffer(max_items=8)
+    tracker = SmartDetectTracker(device_id="AABBCCDDEEFF", snapshots=snaps, confirm_hits=2)
+    static_shed = Detection("vehicle", 0.59, (368, 83, 131, 195), (0.368, 0.083, 0.499, 0.278), "car")
+    static_tree = Detection("person", 0.71, (749, 284, 56, 301), (0.749, 0.284, 0.805, 0.585))
+    assert tracker.update(
+        [static_shed, static_tree], ir_brighter, wall_ms=1000, stream_ms=1000, box_motion_fn=gate.box_has_motion
+    ) == []
+    assert tracker.active is False
+
+    # Real person walks into right side of frame -> local motion inside person box passes, static shed still blocked
+    assert gate.has_motion(person_frame) is True
+    assert gate.box_has_motion((0.68, 0.20, 0.92, 0.90)) is True
+    assert gate.box_has_motion((0.35, 0.08, 0.50, 0.28)) is False
+
+    real_person = Detection("person", 0.88, (690, 220, 210, 670), (0.69, 0.22, 0.90, 0.89))
+    ev = tracker.update(
+        [static_shed, real_person], person_frame, wall_ms=2000, stream_ms=2000, box_motion_fn=gate.box_has_motion
+    )
+    assert [e["edgeType"] for e in ev] == ["enter"]
+    assert [d["objectType"] for d in ev[0]["descriptors"]] == ["person"]
+
+    # Once confirmed, pausing briefly motionless keeps the active track alive
+    assert gate.has_motion(person_frame) is False
+    assert gate.box_has_motion((0.69, 0.22, 0.90, 0.89)) is False
+    ev_move = tracker.update(
+        [real_person], person_frame, wall_ms=3000, stream_ms=3000, box_motion_fn=gate.box_has_motion
+    )
+    assert [e["edgeType"] for e in ev_move] == ["moving"]

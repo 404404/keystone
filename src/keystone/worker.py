@@ -391,6 +391,50 @@ def select_vlm_timestamps(
     return deduped
 
 
+def resolve_caption_moments(
+    moments: list[int],
+    thumb_regions: list[tuple[int, float]],
+    start_ms: int,
+    end_ms: int,
+    caption_window_ms: int,
+    *,
+    max_drift_ms: int = 2000,
+) -> tuple[list[int], tuple[int, int] | None]:
+    """Choose caption anchor timestamps and optional clip window.
+
+    Protect's frame selector for AI Port cameras frequently places its single
+    ``keyMoment`` at the ``leave`` edge (3.5s+ after the subject exited frame).
+    When ``thumbnailMeta`` detections exist and every Protect ``keyMoment`` is
+    more than ``max_drift_ms`` away from them, re-anchor on the highest-confidence
+    ``thumbnailMeta`` timestamp so VLM frames and face scans capture the active
+    subject instead of an empty post-exit tail.
+    """
+    eff_moments = list(moments) if moments else [(start_ms + end_ms) // 2]
+    valid_thumbs = [(ts, conf) for ts, conf in thumb_regions if start_ms <= ts <= end_ms]
+
+    if valid_thumbs and len(eff_moments) == 1:
+        nearest = min(abs(eff_moments[0] - ts) for ts, _ in valid_thumbs)
+        if nearest > max_drift_ms:
+            best_ts = max(valid_thumbs, key=lambda item: (item[1], -item[0]))[0]
+            eff_moments = [best_ts]
+
+    if end_ms - start_ms > caption_window_ms:
+        anchor = eff_moments[0]
+        w_start = max(start_ms, anchor - caption_window_ms // 2)
+        w_end = min(end_ms, w_start + caption_window_ms)
+        w_start = max(start_ms, w_end - caption_window_ms)
+        if valid_thumbs and not any(w_start <= ts <= w_end for ts, _ in valid_thumbs):
+            anchor = max(valid_thumbs, key=lambda item: (item[1], -item[0]))[0]
+            w_start = max(start_ms, anchor - caption_window_ms // 2)
+            w_end = min(end_ms, w_start + caption_window_ms)
+            w_start = max(start_ms, w_end - caption_window_ms)
+        window = (w_start, w_end)
+        in_win = [m for m in eff_moments if w_start <= m <= w_end] or [anchor]
+        return in_win, window
+
+    return eff_moments, None
+
+
 def rewrite_export_to_mp4(url: str, window: tuple[int, int] | None = None) -> str:
     """Rewrite Protect /internal/aiprocessors/video/export format=ubv -> format=mp4 (+ optional window)."""
     parsed = urlsplit(url)
@@ -444,6 +488,7 @@ class WorkerService:
         self._session: aiohttp.ClientSession | None = None
         self._vlm_sem = asyncio.Semaphore(max(1, config.vision.max_concurrency))
         self._verify_vectors: dict[str, list[float]] | None = None
+        self._export_retry_delays: tuple[float, ...] = (0.0, 3.0, 6.0)
 
         self.active = 0
         self.completed = 0
@@ -969,12 +1014,41 @@ class WorkerService:
 
     async def _fetch_bytes(self, url: str) -> bytes:
         assert self._session is not None
-        async with self._session.get(
-            url, headers=self._controller_headers(), allow_redirects=False
-        ) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"Protect media GET {urlsplit(url).path} returned HTTP {resp.status}")
-            return await resp.read()
+        path = urlsplit(url).path
+        is_video_export = path == "/internal/aiprocessors/video/export"
+        delays = self._export_retry_delays if is_video_export else (0.0,)
+        last_err: Exception | None = None
+        for attempt, delay in enumerate(delays, start=1):
+            if delay > 0:
+                await asyncio.sleep(delay)
+            try:
+                async with self._session.get(
+                    url, headers=self._controller_headers(), allow_redirects=False
+                ) as resp:
+                    if resp.status == 200:
+                        return await resp.read()
+                    err = RuntimeError(f"Protect media GET {path} returned HTTP {resp.status}")
+                    retryable = (
+                        (is_video_export and resp.status == 404)
+                        or resp.status == 429
+                        or resp.status >= 500
+                    )
+                    if not retryable or attempt >= len(delays):
+                        raise err
+                    last_err = err
+            except (aiohttp.ClientError, TimeoutError) as exc:
+                if not is_video_export or attempt >= len(delays):
+                    raise
+                last_err = exc
+            LOG.warning(
+                "Transient media fetch failure for %s (attempt %d/%d): %s",
+                path,
+                attempt,
+                len(delays),
+                last_err,
+            )
+        assert last_err is not None
+        raise last_err
 
     def _frame_scale_filter(self) -> str:
         if self.faces_active:
@@ -1151,29 +1225,19 @@ class WorkerService:
             moments = [(start_ms + end_ms) // 2]
         primary_key_moment_ms = moments[0]
 
-        # Bound long video downloads to a focused window around the first key moment.
-        # If Protect's keyMoment landed outside all thumbnailMeta detections (for example at the
-        # tail of a long event), re-center the window on the highest-confidence thumbnailMeta
-        # detection so VLM frames and embeddings see the active subject instead of an empty tail.
-        window: tuple[int, int] | None = None
-        if end_ms - start_ms > self.config.caption_window_ms:
-            anchor = moments[0]
-            w_end = min(end_ms, anchor + self.config.caption_window_ms // 2)
-            w_start = max(start_ms, w_end - self.config.caption_window_ms)
-            thumb_regions = [
-                (ts, conf)
-                for _tr, ts, _coord, _kind, conf in extract_meta_regions(body.get("thumbnailMeta"))
-                if start_ms <= ts <= end_ms
-            ]
-            if thumb_regions and not any(w_start <= ts <= w_end for ts, _ in thumb_regions):
-                anchor = max(thumb_regions, key=lambda item: (item[1], -item[0]))[0]
-                w_end = min(end_ms, anchor + self.config.caption_window_ms // 2)
-                w_start = max(start_ms, w_end - self.config.caption_window_ms)
-            window = (w_start, w_end)
-            clip_start, clip_end = w_start, w_end
-            moments = [m for m in moments if clip_start <= m <= clip_end] or [anchor]
-        else:
-            clip_start, clip_end = start_ms, end_ms
+        thumb_regions = [
+            (ts, conf)
+            for _tr, ts, _coord, _kind, conf in extract_meta_regions(body.get("thumbnailMeta"))
+            if start_ms <= ts <= end_ms
+        ]
+        moments, window = resolve_caption_moments(
+            moments,
+            thumb_regions,
+            start_ms,
+            end_ms,
+            self.config.caption_window_ms,
+        )
+        clip_start, clip_end = window if window is not None else (start_ms, end_ms)
 
         media_url = rewrite_export_to_mp4(
             self._resolve_controller_url(str(body["reqUrl"])), window=window

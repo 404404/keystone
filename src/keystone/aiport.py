@@ -1224,7 +1224,11 @@ class AiPortService:
                             stream_ms = int((now_mono - self._started_at) * 1000)
 
                         events = cam.tracker.update(
-                            dets, frame, wall_ms=wall_ms, stream_ms=stream_ms
+                            dets,
+                            frame,
+                            wall_ms=wall_ms,
+                            stream_ms=stream_ms,
+                            box_motion_fn=motion_gate.box_has_motion,
                         )
                         for ev_payload in events:
                             await self._send_msg("EventSmartDetect", ev_payload)

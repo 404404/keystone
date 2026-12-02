@@ -400,3 +400,94 @@ def test_camera_hints_and_cross_camera_clip_context(tmp_path):
     assert "Man in dark shirt and shorts arrives at front door." in kitchen_hint
     assert "White Tesla" not in kitchen_hint
     assert "No people or vehicles" not in kitchen_hint
+
+
+async def test_resolve_caption_moments_and_404_video_retry(tmp_path):
+    from aiohttp import web
+
+    from keystone.config import Config
+    from keystone.control import DeviceStateStore
+    from keystone.notifier import EventNotifier
+    from keystone.worker import WorkerService, resolve_caption_moments
+
+    # Short 11.7s AI Port clip: Protect keyMoment landed at leave tail (+9s), real person at +5s
+    moments, window = resolve_caption_moments(
+        [109_000],
+        [(105_000, 92.0), (104_000, 87.0)],
+        start_ms=100_000,
+        end_ms=111_700,
+        caption_window_ms=15_000,
+    )
+    assert moments == [105_000]
+    assert window is None
+
+    # 16.7s clip: keyMoment at +14s, real person at +2s (within 15s window yet >2s away)
+    moments_long, window_long = resolve_caption_moments(
+        [114_000],
+        [(102_000, 93.0)],
+        start_ms=100_000,
+        end_ms=116_700,
+        caption_window_ms=15_000,
+    )
+    assert moments_long == [102_000]
+    assert window_long == (100_000, 115_000)
+
+    # Native camera clip: keyMoment within 1.2s of thumbnailMeta stays untouched
+    moments_native, window_native = resolve_caption_moments(
+        [109_400],
+        [(108_200, 95.0)],
+        start_ms=102_000,
+        end_ms=114_000,
+        caption_window_ms=15_000,
+    )
+    assert moments_native == [109_400]
+    assert window_native is None
+
+    # Transient HTTP 404 on /video/export retries and succeeds once Protect flushes the clip
+    import aiohttp
+
+    attempts = {"n": 0}
+
+    async def export_handler(_request: web.Request) -> web.Response:
+        attempts["n"] += 1
+        if attempts["n"] < 2:
+            return web.Response(status=404, text="not flushed yet")
+        return web.Response(body=b"mp4-ok")
+
+    app = web.Application()
+    app.router.add_get("/internal/aiprocessors/video/export", export_handler)
+    app.router.add_get("/internal/aiprocessors/image/img1", export_handler)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.resolve_defaults()
+    worker = WorkerService(
+        cfg,
+        DeviceStateStore(cfg.state_dir),
+        vision=None,  # type: ignore[arg-type]
+        embedder=None,  # type: ignore[arg-type]
+        vocab=RamTagVocabulary(),
+        notifier=EventNotifier(cfg.notifier),
+        client_ssl_context=None,  # type: ignore[arg-type]
+        media_fingerprint="0" * 64,
+    )
+    worker._export_retry_delays = (0.0, 0.01, 0.02)
+    worker._session = aiohttp.ClientSession()
+    try:
+        url = f"http://127.0.0.1:{port}/internal/aiprocessors/video/export"
+        data = await worker._fetch_bytes(url)
+        assert data == b"mp4-ok"
+        assert attempts["n"] == 2
+
+        attempts["n"] = 0
+        img_url = f"http://127.0.0.1:{port}/internal/aiprocessors/image/img1"
+        with pytest.raises(RuntimeError, match="HTTP 404"):
+            await worker._fetch_bytes(img_url)
+        assert attempts["n"] == 1
+    finally:
+        await worker._session.close()
+        await runner.cleanup()

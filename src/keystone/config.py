@@ -185,7 +185,7 @@ class AiPortConfig:
     detect_fps: float = 1.0
     analyze_max_width: int = 960  # Analyzer frame width cap (never upscales); min 320
     motion_threshold: float = 1.8
-    confidence_threshold: float = 0.45
+    confidence_threshold: float = 0.55
     leave_grace_seconds: float = 3.5
     stationary_timeout_seconds: float = 12.0
 

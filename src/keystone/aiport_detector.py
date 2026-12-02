@@ -7,6 +7,7 @@ import logging
 import math
 import urllib.request
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -302,6 +303,7 @@ class MotionGate:
         self.pixel_delta = pixel_delta
         self.active_fraction = active_fraction
         self._prev: np.ndarray | None = None
+        self._last_local_diff: np.ndarray | None = None
 
     def has_motion(self, jpeg_bytes: bytes) -> bool:
         with Image.open(BytesIO(jpeg_bytes)) as img:
@@ -311,12 +313,40 @@ class MotionGate:
             )
         if self._prev is None:
             self._prev = gray
+            self._last_local_diff = None
             return True
-        diff = np.abs(gray - self._prev)
+        delta = gray - self._prev
         self._prev = gray
+        diff = np.abs(delta)
+        # Exposure/IR-compensated local motion map for per-detection gating
+        self._last_local_diff = np.abs(delta - float(np.median(delta)))
         if float(np.mean(diff)) >= self.threshold:
             return True
         return float(np.mean(diff >= self.pixel_delta)) >= self.active_fraction
+
+    def box_has_motion(
+        self,
+        box_norm: tuple[float, float, float, float],
+        *,
+        pixel_delta: float = 18.0,
+        min_active_fraction: float = 0.04,
+        min_mean: float = 3.0,
+    ) -> bool:
+        """Return True if local (exposure-compensated) motion occurred inside box_norm."""
+        diff = self._last_local_diff
+        if diff is None:
+            return True
+        h, w = diff.shape
+        x1 = max(0, min(w - 1, int(box_norm[0] * w)))
+        y1 = max(0, min(h - 1, int(box_norm[1] * h)))
+        x2 = max(x1 + 1, min(w, int(math.ceil(box_norm[2] * w))))
+        y2 = max(y1 + 1, min(h, int(math.ceil(box_norm[3] * h))))
+        roi = diff[y1:y2, x1:x2]
+        if roi.size == 0:
+            return False
+        if float(np.mean(roi)) >= min_mean:
+            return True
+        return float(np.mean(roi >= pixel_delta)) >= min_active_fraction
 
 
 class SnapshotRingBuffer:
@@ -448,7 +478,7 @@ class SmartDetectTracker:
     zones: list[SmartZone] | None = None
     exclude_zones: list[SmartZone] = field(default_factory=list)
     confirm_hits: int = 2
-    instant_confirm_conf: float = 0.70
+    instant_confirm_conf: float = 0.80
     leave_grace_ms: int = 3500
     max_event_ms: int = 60_000
     moving_interval_ms: int = 500
@@ -529,6 +559,7 @@ class SmartDetectTracker:
         *,
         wall_ms: int,
         stream_ms: int,
+        box_motion_fn: Callable[[tuple[float, float, float, float]], bool] | None = None,
     ) -> list[dict[str, Any]]:
         """Process one frame's detections; returns 0..2 EventSmartDetect payload dicts."""
         filtered: list[tuple[Detection, list[int]]] = []
@@ -595,8 +626,13 @@ class SmartDetectTracker:
                     matched_tids.add(best_tid)
                     continue
 
-                if tr.hits >= self.confirm_hits or det.confidence >= self.instant_confirm_conf:
-                    tr.confirmed = True
+                if not tr.confirmed:
+                    if box_motion_fn is None or box_motion_fn(det.box_norm):
+                        if tr.hits >= self.confirm_hits or det.confidence >= self.instant_confirm_conf:
+                            tr.confirmed = True
+                    else:
+                        # Static background artifact (e.g. IR shed wall / tree trunk): do not confirm
+                        tr.hits = max(1, tr.hits - 1)
 
                 iou_anchor = _iou_norm(tr.anchor_box_norm, det.box_norm)
                 shift_anchor = _box_center_shift(tr.anchor_box_norm, det.box_norm)
@@ -623,6 +659,9 @@ class SmartDetectTracker:
                     tr.best_frame_bytes = frame_bytes
                 matched_tids.add(best_tid)
             else:
+                if box_motion_fn is not None and not box_motion_fn(det.box_norm):
+                    # Ignore static background false positives that show no local pixel motion
+                    continue
                 tid = self._next_id
                 self._next_id += 1
                 confirmed = det.confidence >= self.instant_confirm_conf or self.confirm_hits <= 1
