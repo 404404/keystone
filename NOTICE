@@ -29,6 +29,15 @@ Upstream code attribution & third-party model acknowledgments:
   https://huggingface.co/onnx-community), downloaded at runtime, pinned to
   immutable commits, and verified by SHA-256. These weights are not included
   in this repository.
+- AI Port speech detection (`alrmSpeak`) uses the Silero VAD v6.3 ONNX model
+  (snakers4/silero-vad, https://github.com/snakers4/silero-vad), licensed under
+  the MIT License (Copyright (c) 2020-present Silero Team). It is downloaded
+  at runtime from
+  https://raw.githubusercontent.com/snakers4/silero-vad/63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01/src/silero_vad/data/silero_vad.onnx
+  (pinned to commit 63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01) and verified by
+  SHA-256 (f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31)
+  on download and before every load. The weights are NOT included in this
+  repository.
 - Optional local face recognition uses InsightFace SCRFD (det_2.5g / det_500m)
   and ArcFace (w600k_r50 / w600k_mbf) ONNX weights from the official
   deepinsight/insightface v0.7 release

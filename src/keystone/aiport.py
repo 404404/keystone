@@ -25,6 +25,13 @@ from urllib.parse import urlsplit
 import aiohttp
 from aiohttp import web
 
+from .aiport_audio import (
+    FRAME_MS,
+    SileroVadDetector,
+    SileroVadStreamState,
+    SpeechEventTracker,
+    pcm_s16le_to_float32,
+)
 from .aiport_detector import (
     MotionGate,
     SmartDetectTracker,
@@ -78,6 +85,34 @@ class PairedCameraState:
     latest_frame: bytes = b""
     events_emitted: int = 0
     frames_analyzed: int = 0
+    audio_speak_enabled: bool = False  # Protect ChangeAudioEventsSettings enableAlrmSpeak
+    audio_vad_task: asyncio.Task[None] | None = None
+    audio_tracker: SpeechEventTracker | None = None
+    audio_events_emitted: int = 0
+
+
+# Audio VAD reads 8 Silero frames (256 ms of 16 kHz s16le mono) per inference batch.
+AUDIO_VAD_BATCH_FRAMES = 8
+AUDIO_VAD_BATCH_BYTES = AUDIO_VAD_BATCH_FRAMES * 512 * 2
+AUDIO_VAD_FIRST_READ_TIMEOUT = 15.0  # No PCM at all within this -> treat the mic as silent
+AUDIO_VAD_READ_TIMEOUT = 30.0
+AUDIO_VAD_SILENT_BACKOFFS = (30.0, 60.0)
+
+
+def _flag_enabled(value: Any) -> bool:
+    """Protect sends 0/1 ints, but tolerate bools, numeric strings and None."""
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if value in {"true", "yes", "on"}:
+            return True
+        try:
+            return bool(int(float(value or 0)))
+        except ValueError:
+            return False
+    try:
+        return bool(int(value or 0))
+    except (TypeError, ValueError):
+        return False
 
 
 def analyzer_video_filter(detect_fps: float, max_width: int) -> str:
@@ -101,6 +136,7 @@ class AiPortService:
         *,
         expected_fingerprint: str,
         detector: YoloxDetector | None = None,
+        audio_vad: SileroVadDetector | None = None,
     ) -> None:
         self.config = config
         self.expected_fingerprint = expected_fingerprint
@@ -118,6 +154,14 @@ class AiPortService:
             confidence_threshold=config.aiport.confidence_threshold,
         )
         self.snapshots = SnapshotRingBuffer(max_items=256)
+        # Lazy: the Silero model is only fetched/loaded when a camera's VAD loop first starts.
+        self.audio_vad = audio_vad or SileroVadDetector(
+            model_dir=Path(
+                config.aiport.audio_vad_model_dir or (config.state_dir / "models" / "silero-vad")
+            ),
+            auto_download=config.aiport.audio_vad_auto_download,
+            threads=config.aiport.audio_vad_threads,
+        )
 
         self._started_at = time.monotonic()
         self._lock = asyncio.Lock()
@@ -144,6 +188,7 @@ class AiPortService:
         self.last_error: str | None = None
         self.command_counts: dict[str, int] = {}
         self.total_smart_events = 0
+        self.total_audio_events = 0
 
     @property
     def mac(self) -> str:
@@ -203,6 +248,9 @@ class AiPortService:
             "lastError": self.last_error,
             "totalSmartEvents": self.total_smart_events,
             "analyzeMaxWidth": self.config.aiport.analyze_max_width,
+            "audioVadEnabled": bool(self.config.aiport.audio_vad_enabled),
+            "audioVad": self.audio_vad.status(),
+            "totalAudioEvents": self.total_audio_events,
             "pairedCameras": [
                 {
                     "deviceId": cam.device_id,
@@ -214,20 +262,24 @@ class AiPortService:
                     "bytesSent": cam.relay.bytes_sent if cam.relay else 0,
                     "framesAnalyzed": cam.frames_analyzed,
                     "eventsEmitted": cam.events_emitted,
+                    "audioSpeakEnabled": cam.audio_speak_enabled,
+                    "audioVadRunning": bool(
+                        cam.audio_vad_task is not None and not cam.audio_vad_task.done()
+                    ),
+                    "audioEventsEmitted": cam.audio_events_emitted,
                 }
                 for cam in self._cameras.values()
             ],
         }
 
     def _features_payload(self, *, has_audio: bool = True) -> dict[str, Any]:
+        smart_detect = ["person", "vehicle", "animal", "lineCrossing", "lineCrossingCounting"]
+        if has_audio and self.config.aiport.audio_vad_enabled:
+            # Protect derives featureFlags.smartDetectAudioTypes from this list (AUDIO_TYPES),
+            # which unlocks speech detection and native Speech-to-Text for the paired camera.
+            smart_detect.append("alrmSpeak")
         return {
-            "smartDetect": [
-                "person",
-                "vehicle",
-                "animal",
-                "lineCrossing",
-                "lineCrossingCounting",
-            ],
+            "smartDetect": smart_detect,
             "motionDetect": ["enhanced", "stable"],
             "smartDetectZones": True,
             "smartDetectLines": True,
@@ -816,6 +868,10 @@ class AiPortService:
             async with self._cameras_lock:
                 return await self._handle_change_video_settings(payload)
 
+        if fn == "ChangeAudioEventsSettings":
+            async with self._cameras_lock:
+                return await self._handle_change_audio_events_settings(payload)
+
         if fn == "GetRequest":
             return await self._handle_get_request(payload)
 
@@ -924,6 +980,8 @@ class AiPortService:
         cam.audio = bool(payload.get("audio", True))
 
         if url_changed:
+            # Close any open speech event on the old stream; _sync_audio_vad restarts below.
+            await self._stop_audio_vad(cam)
             if cam.relay is not None and cam.destination:
                 await cam.relay.stop()
                 cam.relay = FlvStreamRelay(
@@ -945,6 +1003,7 @@ class AiPortService:
                 cam.analyzer_task = None
 
         self._ensure_analyzer(cam)
+        await self._sync_audio_vad(cam)
         used_points = len(self._cameras) * 3
         LOG.info(
             "AI Port paired ONVIF camera %s (%dx%d@%dfps, audio=%s, usedPoints=%d)",
@@ -981,7 +1040,7 @@ class AiPortService:
                 "deviceID": dev_id,
                 "isStreaming": True,
                 "isSmartDetectReady": True,
-                "isAudioEventReady": False,
+                "isAudioEventReady": bool(cam.audio and self.config.aiport.audio_vad_enabled),
             },
         )
         LOG.info("Emitted EventFeatureFlagsUpdated + EventAIPortStatus ready for %s", dev_id)
@@ -1206,7 +1265,206 @@ class AiPortService:
                 name=f"keystone-detect-{cam.device_id}",
             )
 
+    async def _handle_change_audio_events_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        dev_id = str(payload.get("deviceID") or "").strip().upper()
+        cam = self._cameras.get(dev_id) if dev_id else None
+        if cam is None:
+            LOG.debug("ChangeAudioEventsSettings for unknown camera %r", dev_id)
+            return payload
+        speak_enabled = _flag_enabled(payload.get("enableAlrmSpeak"))
+        if speak_enabled != cam.audio_speak_enabled:
+            LOG.info(
+                "Protect %s speech detection (alrmSpeak) for %s",
+                "enabled" if speak_enabled else "disabled",
+                dev_id,
+            )
+        cam.audio_speak_enabled = speak_enabled
+        await self._sync_audio_vad(cam)
+        return payload
+
+    def _audio_vad_wanted(self, cam: PairedCameraState) -> bool:
+        return bool(
+            self.config.aiport.audio_vad_enabled
+            and cam.audio
+            and cam.audio_speak_enabled
+            and self._cameras.get(cam.device_id) is cam
+        )
+
+    def _new_audio_tracker(self, cam: PairedCameraState) -> SpeechEventTracker:
+        ap = self.config.aiport
+        return SpeechEventTracker(
+            cam.device_id,
+            threshold=ap.audio_vad_threshold,
+            min_speech_ms=ap.audio_vad_min_speech_ms,
+            hangover_ms=ap.audio_vad_hangover_ms,
+            max_event_seconds=ap.audio_vad_max_event_seconds,
+        )
+
+    async def _sync_audio_vad(self, cam: PairedCameraState) -> None:
+        """Start or stop the camera's audio VAD loop to match config, SDP audio and Protect."""
+        if self._audio_vad_wanted(cam):
+            if cam.audio_vad_task is None or cam.audio_vad_task.done():
+                if cam.audio_tracker is None:
+                    cam.audio_tracker = self._new_audio_tracker(cam)
+                cam.audio_vad_task = asyncio.create_task(
+                    self._audio_vad_camera_loop(cam), name=f"keystone-vad-{cam.device_id}"
+                )
+        else:
+            await self._stop_audio_vad(cam)
+
+    async def _stop_audio_vad(self, cam: PairedCameraState) -> None:
+        task = cam.audio_vad_task
+        cam.audio_vad_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await self._flush_audio_leave(cam)
+
+    def _audio_clocks(self, cam: PairedCameraState) -> tuple[int, int, int]:
+        now_mono = time.monotonic()
+        if cam.relay is not None:
+            wall_ms, stream_ms = cam.relay.current_clocks()
+        else:
+            wall_ms = int(time.time() * 1000) + self._clock_offset_ms
+            stream_ms = int((now_mono - self._started_at) * 1000)
+        return wall_ms, stream_ms, int(now_mono * 1000)
+
+    async def _emit_audio_event(self, cam: PairedCameraState, payload: dict[str, Any]) -> None:
+        await self._send_msg("EventSmartAudio", payload)
+        cam.audio_events_emitted += 1
+        self.total_audio_events += 1
+        if payload.get("alrmSpeak") in {"enter", "leave"}:
+            LOG.info(
+                "AI Port EventSmartAudio alrmSpeak=%s cam=%s eventId=%s level=%.1fdB",
+                payload.get("alrmSpeak"),
+                cam.device_id,
+                payload.get("eventId"),
+                payload.get("leveldB", 0.0),
+            )
+
+    async def _flush_audio_leave(self, cam: PairedCameraState) -> None:
+        tracker = cam.audio_tracker
+        if tracker is None or not tracker.active:
+            return
+        payload = tracker.flush_leave(*self._audio_clocks(cam))
+        if payload is not None:
+            await self._emit_audio_event(cam, payload)
+
+    async def _audio_vad_camera_loop(self, cam: PairedCameraState) -> None:
+        """Decode 16 kHz mono PCM from RTSP, run Silero VAD, and emit EventSmartAudio."""
+        backoff = 2.0
+        silent_strikes = 0
+        if cam.audio_tracker is None:
+            cam.audio_tracker = self._new_audio_tracker(cam)
+        tracker = cam.audio_tracker
+
+        while self._audio_vad_wanted(cam):
+            try:
+                await self.audio_vad.prepare()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.warning("Silero VAD unavailable (%s); speech detection retries in 60s", exc)
+                await asyncio.sleep(60.0)
+                continue
+
+            proc: asyncio.subprocess.Process | None = None
+            got_audio = False
+            try:
+                args = [
+                    self.config.ffmpeg_path,
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-rtsp_transport",
+                    "tcp",
+                    "-i",
+                    cam.stream_url,
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-f",
+                    "s16le",
+                    "pipe:1",
+                ]
+                proc = await asyncio.create_subprocess_exec(
+                    *args,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                assert proc.stdout is not None
+                stream = SileroVadStreamState()
+                while self._audio_vad_wanted(cam):
+                    timeout = AUDIO_VAD_READ_TIMEOUT if got_audio else AUDIO_VAD_FIRST_READ_TIMEOUT
+                    try:
+                        chunk = await asyncio.wait_for(
+                            proc.stdout.readexactly(AUDIO_VAD_BATCH_BYTES), timeout=timeout
+                        )
+                        eof = False
+                    except asyncio.IncompleteReadError as exc:
+                        chunk, eof = exc.partial, True
+                    except TimeoutError:
+                        if not got_audio:
+                            break  # silent mic: handled below with a long backoff
+                        raise
+                    if chunk:
+                        if not got_audio:
+                            got_audio = True
+                            silent_strikes = 0
+                            backoff = 2.0
+                            LOG.info("AI Port speech detection receiving audio for %s", cam.device_id)
+                        probs, rms = await self.audio_vad.process(stream, pcm_s16le_to_float32(chunk))
+                        wall_ms, stream_ms, mono_ms = self._audio_clocks(cam)
+                        n = len(probs)
+                        for i in range(n):
+                            back = (n - 1 - i) * FRAME_MS
+                            for payload in tracker.update(
+                                float(probs[i]),
+                                float(rms[i]),
+                                wall_ms=wall_ms - back,
+                                stream_ms=stream_ms - back,
+                                mono_ms=mono_ms - back,
+                            ):
+                                await self._emit_audio_event(cam, payload)
+                    if eof:
+                        break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.warning(
+                    "AI Port speech detection for %s interrupted (%s); retrying in %.0fs",
+                    cam.device_id,
+                    redact_credentials(str(exc)),
+                    backoff,
+                )
+            finally:
+                await terminate_process(proc)
+                with contextlib.suppress(Exception):
+                    await self._flush_audio_leave(cam)
+
+            if not self._audio_vad_wanted(cam):
+                break
+            if got_audio:
+                delay = backoff
+                backoff = min(15.0, backoff * 2)
+            else:
+                delay = AUDIO_VAD_SILENT_BACKOFFS[min(silent_strikes, len(AUDIO_VAD_SILENT_BACKOFFS) - 1)]
+                level = logging.INFO if silent_strikes == 0 else logging.DEBUG
+                LOG.log(
+                    level,
+                    "AI Port speech detection: no audio from %s (muted mic?); retrying in %.0fs",
+                    cam.device_id,
+                    delay,
+                )
+                silent_strikes += 1
+            await asyncio.sleep(delay)
+
     async def _stop_camera_pipelines(self, cam: PairedCameraState) -> None:
+        await self._stop_audio_vad(cam)
         if cam.relay is not None:
             await cam.relay.stop()
             cam.relay = None

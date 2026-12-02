@@ -226,6 +226,16 @@ class AiPortConfig:
     confidence_threshold: float = 0.55
     leave_grace_seconds: float = 3.5
     stationary_timeout_seconds: float = 12.0
+    # Speech detection (Protect alrmSpeak / EventSmartAudio) via Silero VAD. Costs nothing until
+    # Protect enables speech detection for an audio-capable camera (enableAlrmSpeak=1).
+    audio_vad_enabled: bool = True
+    audio_vad_model_dir: str = ""  # Defaults to <state_dir>/models/silero-vad
+    audio_vad_auto_download: bool = True
+    audio_vad_threads: int = 1
+    audio_vad_threshold: float = 0.55
+    audio_vad_min_speech_ms: int = 600
+    audio_vad_hangover_ms: int = 2000
+    audio_vad_max_event_seconds: float = 90.0
 
 
 @dataclass
@@ -261,6 +271,8 @@ class Config:
             self.aiport.mac = normalize_mac(self.aiport.mac)
         if not self.aiport.detector_model_dir:
             self.aiport.detector_model_dir = str(self.state_dir / "models" / "yolox")
+        if not self.aiport.audio_vad_model_dir:
+            self.aiport.audio_vad_model_dir = str(self.state_dir / "models" / "silero-vad")
         if not self.embeddings.model_dir:
             self.embeddings.model_dir = str(self.state_dir / "models" / "clip-vit-l-14")
         if not self.faces.gallery_dir:
@@ -326,7 +338,30 @@ class Config:
                 f"aiport.analyze_max_width must be >= {MIN_ANALYZE_WIDTH} (got {width})"
             )
         self.aiport.analyze_max_width = width - (width % 2)  # MJPEG/yuv420 needs even widths
+        self.validate_aiport_audio()
         self.validate_enhance()
+
+    def validate_aiport_audio(self) -> None:
+        """Normalize and validate aiport.audio_vad_* (raises ValueError)."""
+        ap = self.aiport
+        for key in ("audio_vad_enabled", "audio_vad_auto_download"):
+            if isinstance(getattr(ap, key), str):
+                setattr(ap, key, _as_bool(getattr(ap, key)))
+        ap.audio_vad_threads = int(ap.audio_vad_threads)
+        if not 1 <= ap.audio_vad_threads <= 16:
+            raise ValueError("aiport.audio_vad_threads must be between 1 and 16")
+        ap.audio_vad_threshold = float(ap.audio_vad_threshold)
+        if not 0.05 <= ap.audio_vad_threshold <= 0.99:
+            raise ValueError("aiport.audio_vad_threshold must be between 0.05 and 0.99")
+        ap.audio_vad_min_speech_ms = int(ap.audio_vad_min_speech_ms)
+        if not 32 <= ap.audio_vad_min_speech_ms <= 10_000:
+            raise ValueError("aiport.audio_vad_min_speech_ms must be between 32 and 10000")
+        ap.audio_vad_hangover_ms = int(ap.audio_vad_hangover_ms)
+        if not 100 <= ap.audio_vad_hangover_ms <= 60_000:
+            raise ValueError("aiport.audio_vad_hangover_ms must be between 100 and 60000")
+        ap.audio_vad_max_event_seconds = float(ap.audio_vad_max_event_seconds)
+        if not 5.0 <= ap.audio_vad_max_event_seconds <= 3600.0:
+            raise ValueError("aiport.audio_vad_max_event_seconds must be between 5 and 3600")
 
     def validate_enhance(self) -> None:
         """Normalize and validate enhance.* (raises ValueError)."""
@@ -442,6 +477,14 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("AIPORT_DETECTOR_VARIANT", cfg.aiport, "detector_variant", str),
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
         ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),
+        ("AIPORT_AUDIO_VAD_ENABLED", cfg.aiport, "audio_vad_enabled", _as_bool),
+        ("AIPORT_AUDIO_VAD_MODEL_DIR", cfg.aiport, "audio_vad_model_dir", str),
+        ("AIPORT_AUDIO_VAD_AUTO_DOWNLOAD", cfg.aiport, "audio_vad_auto_download", _as_bool),
+        ("AIPORT_AUDIO_VAD_THREADS", cfg.aiport, "audio_vad_threads", int),
+        ("AIPORT_AUDIO_VAD_THRESHOLD", cfg.aiport, "audio_vad_threshold", float),
+        ("AIPORT_AUDIO_VAD_MIN_SPEECH_MS", cfg.aiport, "audio_vad_min_speech_ms", int),
+        ("AIPORT_AUDIO_VAD_HANGOVER_MS", cfg.aiport, "audio_vad_hangover_ms", int),
+        ("AIPORT_AUDIO_VAD_MAX_EVENT_SECONDS", cfg.aiport, "audio_vad_max_event_seconds", float),
         ("VISION_PROVIDER", cfg.vision, "provider", str),
         ("VISION_BASE_URL", cfg.vision, "base_url", str),
         ("VISION_MODEL", cfg.vision, "model", str),

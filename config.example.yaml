@@ -31,6 +31,18 @@ aiport:
   analyze_max_width: 960            # Analyzer frame width cap (never upscales, min 320); 640 saves CPU on small hosts
   confidence_threshold: 0.55        # Minimum YOLOX score (0.55 reduces IR-night foliage/shadow false positives)
   stationary_timeout_seconds: 12.0  # Suppress parked/stationary objects after this many motionless seconds
+  # Speech detection (Protect alrmSpeak / EventSmartAudio) with the ~2 MB MIT Silero VAD model.
+  # Unlocks Protect's speech detection + native Speech-to-Text for audio-capable paired cameras.
+  # Nothing runs (no audio ffmpeg, no model download) until Protect enables speech detection for
+  # a camera with a microphone; then one lightweight 16 kHz audio decoder runs per such camera.
+  audio_vad_enabled: true
+  audio_vad_model_dir: ""           # Defaults to <state_dir>/models/silero-vad
+  audio_vad_auto_download: true     # Fetch the pinned, SHA-256-verified model on first use
+  audio_vad_threads: 1              # One shared ONNX session for all cameras
+  audio_vad_threshold: 0.55         # Speech probability needed to start (and keep, minus 0.15) an event
+  audio_vad_min_speech_ms: 600      # Sustained speech before "enter" (start time is backdated by this)
+  audio_vad_hangover_ms: 2000       # Silence that ends a speech event
+  audio_vad_max_event_seconds: 90   # Split very long conversations into separate events
 
 vision:
   provider: ollama                  # ollama | openai | openai-compatible | anthropic | disabled
