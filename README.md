@@ -314,7 +314,7 @@ keystone faces test -c config.yaml frame.jpg clip.mp4 # test matches and scores
 Off by default so existing installs don't kick off a multi-hour backfill unexpectedly. On Protect 7.3.74+, set `embeddings.retroactive_processing: true` (or `KEYSTONE_EMBEDDINGS_RETROACTIVE=true`) and restart Keystone.
 
 - Protect sends historical events in batches and marks each done as Keystone indexes it.
-- **Live events always come first:** Backfill uses its own separate queue and pauses whenever live camera events are waiting.
+- Backfill uses a separate queue. Live jobs are dispatched first. On macOS, historical thumbnails are encoded in smaller batches so live jobs and camera analyzers have more frequent opportunities to run.
 - **Low-power hosts:** Set `embeddings.retroactive_batch_delay_ms: 200` (or `500`) on a Raspberry Pi or N100 mini PC to leave CPU headroom during long backfills.
 - Track progress on the dashboard's **Find Anything** card or in `/api/status`.
 
@@ -400,11 +400,17 @@ acceleration:
   ffmpeg_hwaccel: auto
 ```
 
-With these settings, `auto` selects CoreML for SCRFD at 640 px and ArcFace `w600k_r50`. In local Apple Silicon tests with an already compiled cache, SCRFD 2.5G went from about 36 ms to 11 ms per image and ArcFace R50 from 28 ms to 16 ms, with about 180 MiB more resident memory for ArcFace. CoreML can schedule those models on CPU and the Neural Engine, leaving the GPU available for captions. Set `coreml_compute_units: ALL` to also allow CoreML on the tested AI Port YOLOX variants, plate detectors and GFPGAN v1.4. These models benefited most when CoreML could use the GPU, so evaluate `ALL` alongside your VLM workload. CLIP, plate OCR, Whisper, D-FINE and audio models use CPU on macOS.
+With these settings, `auto` selects CoreML for SCRFD at 640 px and ArcFace `w600k_r50`. In local Apple Silicon tests with an already compiled cache, SCRFD 2.5G went from about 36 ms to 11 ms per image and ArcFace R50 from 28 ms to 16 ms, with about 180 MiB more resident memory for ArcFace. CoreML can schedule those models on CPU and the Neural Engine, leaving the GPU available for captions. Set `coreml_compute_units: ALL` to also allow CoreML on the tested AI Port YOLOX variants, plate detectors and GFPGAN v1.4. These models benefited most when CoreML could use the GPU, so evaluate `ALL` alongside your VLM workload. CLIP text, plate OCR, Whisper, D-FINE and audio models use CPU on macOS.
 
 `provider: coreml` explicitly requests CoreML for eligible models, and `provider: cpu` opts out of ONNX acceleration. Keystone retries a CoreML initialization or inference failure on CPU, including non-finite inference results. The `MLProgram` format is the benchmarked default. CoreML keeps compiled `.mlmodelc` artifacts in `<state_dir>/coreml_cache` across restarts. The related environment variables are `KEYSTONE_ACCEL_PROVIDER`, `KEYSTONE_ACCEL_COREML_COMPUTE_UNITS`, `KEYSTONE_ACCEL_COREML_MODEL_FORMAT` and `KEYSTONE_ACCEL_COREML_CACHE_DIR`.
 
-On macOS, `keystone macos setup` starts with `ffmpeg_hwaccel: none` (software decode); set `ffmpeg_hwaccel: auto` to check for VideoToolbox in the configured FFmpeg. On Linux it probes the VA-API device. VideoToolbox decodes the camera stream onto hardware surfaces and FFmpeg samples (`fps`), downloads (`hwdownload`), and scales the frames before JPEG encoding. A camera with a decoder failure falls back to software decode. The dashboard shows each camera's decode backend and the active ONNX provider for loaded models. Set `ffmpeg_hwaccel: none` to use software decode everywhere.
+To run an individual model on CPU, add its label from the `inference` section of `/api/status` to `acceleration.cpu_models`, for example `["face:w600k_r50"]`. The environment equivalent is the comma-separated `KEYSTONE_ACCEL_CPU_MODELS`.
+
+On macOS, `keystone macos setup` starts with `ffmpeg_hwaccel: none` (software decode); set `ffmpeg_hwaccel: auto` to check for VideoToolbox in the configured FFmpeg. On Linux it probes the VA-API device. VideoToolbox samples frames on hardware surfaces, then downloads the selected frames in NV12 or P010 before scaling and JPEG encoding. A camera with a decoder failure falls back to software decode. The dashboard shows each camera's decode backend and the active inference provider for loaded models. Set `ffmpeg_hwaccel: none` to use software decode everywhere.
+
+Use the [Apple Silicon inference benchmark](docs/macos-inference-benchmark.md) to compare CLIP, detection and caption latency, CPU use and memory on your Mac.
+
+On Apple Silicon with macOS 27 or newer, the optional [Core AI CLIP image encoder](docs/coreai-clip.md) can speed up Find Anything indexing, including historical backfill. It uses the same CLIP ViT-L/14 embedding space and keeps the ONNX encoder available for CPU fallback.
 
 #### Mac mini sizing for local captions
 

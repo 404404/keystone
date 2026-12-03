@@ -240,6 +240,9 @@ function detectAccelerationBase(status: KeystoneStatus): AccelView {
       const where = device ? ` on ${device.toUpperCase()}` : ""
       return { ...base, label: active, detail: pretty ? `${pretty}${where}` : active, hardware: !active.toUpperCase().startsWith("CPU") }
     }
+    if (models.some((m) => m.provider === "CoreAI · GPU")) {
+      return { ...base, label: "CoreAI · GPU", detail: "Core AI CLIP vision encoder", hardware: true }
+    }
     if (coremlActive || (!accel.activeProviders && lb.includes("coreml"))) {
       const units = str(accel.coremlComputeUnits)
       const target = COREML_UNITS[units]

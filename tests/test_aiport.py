@@ -1124,6 +1124,51 @@ async def test_videotoolbox_falls_back_after_decoder_stalls(tmp_path, monkeypatc
     assert cam.hwaccel_disabled
 
 
+@pytest.mark.parametrize("alternate_works", [True, False])
+async def test_videotoolbox_retries_with_p010_before_using_software(
+    tmp_path, monkeypatch, alternate_works
+):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.ffmpeg_hwaccel = "videotoolbox"
+    monkeypatch.setattr(aiport.sys, "platform", "darwin")
+    monkeypatch.setattr(aiport, "probe_videotoolbox", lambda _path: True)
+
+    def decoder(*, pixel_format=None):
+        stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
+        if pixel_format:
+            stderr.feed_data(f"Invalid output format {pixel_format} for hwframe download.\n".encode())
+        else:
+            stdout.feed_data(_make_jpeg())
+        stdout.feed_eof()
+        stderr.feed_eof()
+        returncode = int(bool(pixel_format))
+        return SimpleNamespace(
+            stdout=stdout, stderr=stderr, returncode=returncode, wait=AsyncMock(return_value=returncode)
+        )
+
+    launch = AsyncMock(
+        side_effect=[
+            decoder(pixel_format="nv12"),
+            decoder(pixel_format=None if alternate_works else "p010le"),
+            asyncio.CancelledError,
+        ]
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    with pytest.raises(asyncio.CancelledError):
+        await svc._analyze_camera_loop(cam)
+
+    commands = [call.args for call in launch.await_args_list]
+    assert "format=nv12" in commands[0][commands[0].index("-vf") + 1]
+    assert "format=p010le" in commands[1][commands[1].index("-vf") + 1]
+    assert ("-hwaccel" in commands[2]) == alternate_works
+    if alternate_works:
+        assert commands[2] == commands[1]
+        assert cam.frames_analyzed == 1
+    assert cam.hwaccel_disabled == (not alternate_works)
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
 async def test_max_snapshot_upload_preserves_source_resolution(tmp_path, monkeypatch):
     svc, cam = _analyzer_camera(tmp_path)
