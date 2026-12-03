@@ -103,6 +103,7 @@ class AccelerationConfig:
     """Hardware acceleration for ONNX inference and AI Port video decode."""
 
     provider: str = "auto"  # "auto" | "cpu" | "openvino" | "coreml"
+    cpu_models: list[str] = field(default_factory=list)  # Per-model overrides by inference label
     openvino_device: str = "AUTO:GPU,CPU"  # "GPU" | "NPU" | "CPU" | "AUTO:GPU,CPU" | "AUTO:NPU,GPU,CPU"
     openvino_cache_dir: str = ""  # Defaults to <state_dir>/ov_cache
     openvino_precision: str = "FP16"  # "FP16" | "FP32" | "ACCURACY" (applied on GPU/NPU)
@@ -138,6 +139,8 @@ class EmbeddingsConfig:
     hf_repo: str = "Xenova/clip-vit-large-patch14"
     # CLIP ONNX weights: fp32 (default) | int8 (recommended for 2-4 GiB hosts) | fp16 | uint8 | q4 | q4f16
     quantization: str = "fp32"
+    coreai_vision_model: str = ""  # Optional ViT-L/14 .aimodel package on Apple Silicon
+    coreai_python: str = ""  # Optional separate Python environment with coreai-core
     lazy_text_model: bool = True  # Load the CLIP text encoder on the first text query, not at startup
     text_model_idle_unload_seconds: int = 0  # >0 unloads the idle text encoder again (lazy mode only)
     threads: int = 4
@@ -456,6 +459,14 @@ class Config:
         from .embedder import normalize_quantization
 
         self.embeddings.quantization = normalize_quantization(self.embeddings.quantization)
+        coreai_model = str(self.embeddings.coreai_vision_model or "").strip()
+        self.embeddings.coreai_vision_model = (
+            str(Path(coreai_model).expanduser().resolve()) if coreai_model else ""
+        )
+        coreai_python = str(self.embeddings.coreai_python or "").strip()
+        self.embeddings.coreai_python = (
+            str(Path(coreai_python).expanduser().absolute()) if coreai_python else ""
+        )
         if isinstance(self.embeddings.lazy_text_model, str):
             self.embeddings.lazy_text_model = _as_bool(self.embeddings.lazy_text_model)
         idle = int(self.embeddings.text_model_idle_unload_seconds or 0)
@@ -594,6 +605,11 @@ class Config:
 
         acc = self.acceleration
         acc.provider = normalize_accel_provider(acc.provider)
+        if not isinstance(acc.cpu_models, list) or any(
+            not isinstance(label, str) or not label.strip() for label in acc.cpu_models
+        ):
+            raise ValueError("acceleration.cpu_models must be a list of model labels")
+        acc.cpu_models = [label.strip() for label in acc.cpu_models]
         acc.openvino_device = (acc.openvino_device or "AUTO:GPU,CPU").strip() or "AUTO:GPU,CPU"
         acc.openvino_precision = normalize_openvino_precision(acc.openvino_precision)
         acc.openvino_gpu_large_allocations = (
@@ -802,6 +818,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ),
         ("VISION_CROSS_CAMERA_MAX_SIGHTINGS", cfg.vision, "cross_camera_max_sightings", int),
         ("ACCEL_PROVIDER", cfg.acceleration, "provider", str),
+        ("ACCEL_CPU_MODELS", cfg.acceleration, "cpu_models", lambda value: value.split(",")),
         ("ACCEL_OPENVINO_DEVICE", cfg.acceleration, "openvino_device", str),
         ("ACCEL_OPENVINO_CACHE_DIR", cfg.acceleration, "openvino_cache_dir", str),
         ("ACCEL_PRECISION", cfg.acceleration, "openvino_precision", str),
@@ -822,6 +839,8 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("EMBEDDINGS_AUTO_DOWNLOAD", cfg.embeddings, "auto_download", _as_bool),
         ("EMBEDDINGS_THREADS", cfg.embeddings, "threads", int),
         ("EMBEDDINGS_QUANTIZATION", cfg.embeddings, "quantization", str),
+        ("EMBEDDINGS_COREAI_VISION_MODEL", cfg.embeddings, "coreai_vision_model", str),
+        ("EMBEDDINGS_COREAI_PYTHON", cfg.embeddings, "coreai_python", str),
         ("EMBEDDINGS_LAZY_TEXT_MODEL", cfg.embeddings, "lazy_text_model", _as_bool),
         (
             "EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS",

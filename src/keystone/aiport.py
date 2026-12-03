@@ -19,6 +19,7 @@ import time
 import uuid
 import zlib
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -180,7 +181,7 @@ _NETWORK_FAILURE = re.compile(
     re.IGNORECASE,
 )
 _HARDWARE_FAILURE = re.compile(
-    r"va-?api|hwaccel|hwdownload|renderd|\bihd|libva|device creation failed|"
+    r"va-?api|hwaccel|hwdownload|hwframe download|renderd|\bihd|libva|device creation failed|"
     r"videotoolbox|vtdecoder|cvpixelbuffer|scale_vt|hardware accelerator failed|"
     r"no such filter|impossible to convert between the formats",
     re.IGNORECASE,
@@ -195,6 +196,7 @@ def analyzer_video_filter(
     *,
     vaapi: bool = False,
     hwaccel: str | None = None,
+    videotoolbox_format: str = "nv12",
 ) -> str:
     """ffmpeg -vf chain for the detector sampler: cap width at max_width, never upscale.
 
@@ -205,7 +207,7 @@ def analyzer_video_filter(
     When ``vaapi=True`` (or ``hwaccel="vaapi"``), frames stay on GPU surfaces through ``fps`` and
     ``scale_vaapi`` so only the downscaled ``detect_fps`` frames are copied to system RAM. When
     ``hwaccel="videotoolbox"``, frames stay on VideoToolbox surfaces through ``fps`` before
-    ``hwdownload,format=nv12`` and scaling; forcing ``videotoolbox_vld`` output also makes FFmpeg
+    ``hwdownload`` and scaling; forcing ``videotoolbox_vld`` output also makes FFmpeg
     fail instead of silently falling back to software decode while Keystone reports VideoToolbox.
     """
     width = max(2, int(max_width))
@@ -215,9 +217,10 @@ def analyzer_video_filter(
             f"fps={detect_fps},scale_vaapi=w='trunc(min(iw,{width})/2)*2':h=-2:format=nv12,"
             "hwdownload,format=nv12"
         )
+    software_scale = f"scale=w='trunc(min(iw,{width})/2)*2':h=-2"
     if hwaccel == "videotoolbox":
-        return f"fps={detect_fps},hwdownload,format=nv12,scale=w='trunc(min(iw,{width})/2)*2':h=-2"
-    return f"fps={detect_fps},scale=w='trunc(min(iw,{width})/2)*2':h=-2"
+        return f"fps={detect_fps},hwdownload,format={videotoolbox_format},{software_scale}"
+    return f"fps={detect_fps},{software_scale}"
 
 
 def build_analyzer_ffmpeg_args(
@@ -228,6 +231,7 @@ def build_analyzer_ffmpeg_args(
     analyze_max_width: int,
     vaapi_device: str | None = None,
     hwaccel_backend: str | None = None,
+    videotoolbox_format: str = "nv12",
 ) -> list[str]:
     """Build the AI Port analyzer ffmpeg command (with optional hardware decode)."""
     args = [
@@ -268,7 +272,12 @@ def build_analyzer_ffmpeg_args(
             stream_url,
             "-an",
             "-vf",
-            analyzer_video_filter(detect_fps, analyze_max_width, hwaccel=filter_hwaccel),
+            analyzer_video_filter(
+                detect_fps,
+                analyze_max_width,
+                hwaccel=filter_hwaccel,
+                videotoolbox_format=videotoolbox_format,
+            ),
             "-q:v",
             "4",
             "-f",
@@ -354,6 +363,9 @@ class AiPortService:
         self._started_at = time.monotonic()
         self._lock = asyncio.Lock()
         self._cameras_lock = asyncio.Lock()
+        self._active_detections = 0
+        self._detection_idle = asyncio.Event()
+        self._detection_idle.set()
         self._wake = asyncio.Event()
         self._auth_limiter = AuthRateLimiter()
         self._msg_id = 1
@@ -2308,12 +2320,29 @@ class AiPortService:
         if self.history is not None:
             await self.history.record_async(*activities, emitted_by=cam.device_id)
 
+    @contextlib.contextmanager
+    def _live_detection(self) -> Iterator[None]:
+        self._active_detections += 1
+        self._detection_idle.clear()
+        try:
+            yield
+        finally:
+            self._active_detections -= 1
+            if self._active_detections == 0:
+                self._detection_idle.set()
+
+    async def wait_for_detection_idle(self) -> None:
+        while self._active_detections:
+            await self._detection_idle.wait()
+
     async def _analyze_camera_loop(self, cam: PairedCameraState) -> None:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
         backoff = 1.0
         motion_gate = MotionGate(threshold=self.config.aiport.motion_threshold)
         zero_frame_failures = 0
         baseline_seeded = False
+        videotoolbox_format = "nv12"
+        retrying_videotoolbox_format = False
         assert cam.tracker is not None
 
         while self._cameras.get(cam.device_id) is cam:
@@ -2332,6 +2361,7 @@ class AiPortService:
                     analyze_max_width=self.config.aiport.analyze_max_width,
                     vaapi_device=self.config.acceleration.ffmpeg_device if hwaccel == "vaapi" else None,
                     hwaccel_backend=hwaccel,
+                    videotoolbox_format=videotoolbox_format,
                 )
                 proc = await asyncio.create_subprocess_exec(
                     *args,
@@ -2366,6 +2396,7 @@ class AiPortService:
 
                         if frames_this_run == 0:
                             cam.hwaccel_backend = hwaccel
+                            retrying_videotoolbox_format = False
                         frames_this_run += 1
                         backoff = 1.0
                         cam.latest_frame = frame
@@ -2376,7 +2407,8 @@ class AiPortService:
                         if not baseline_seeded:
                             baseline_seeded = True
                             last_forced_infer = now_mono
-                            dets = await self.detector.detect(frame)
+                            with self._live_detection():
+                                dets = await self.detector.detect(frame)
                             if cam.relay is not None:
                                 wall_ms, _ = cam.relay.current_clocks()
                             else:
@@ -2395,56 +2427,57 @@ class AiPortService:
                             continue
                         last_forced_infer = now_mono
 
-                        dets = await self.detector.detect(frame)
-                        faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
-                        if cam.relay is not None:
-                            wall_ms, stream_ms = cam.relay.current_clocks()
-                        else:
-                            wall_ms = int(time.time() * 1000) + self._clock_offset_ms
-                            stream_ms = int((now_mono - self._started_at) * 1000)
+                        with self._live_detection():
+                            dets = await self.detector.detect(frame)
+                            faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
+                            if cam.relay is not None:
+                                wall_ms, stream_ms = cam.relay.current_clocks()
+                            else:
+                                wall_ms = int(time.time() * 1000) + self._clock_offset_ms
+                                stream_ms = int((now_mono - self._started_at) * 1000)
 
-                        pkg_dets = await self._maybe_scan_packages(
-                            cam,
-                            dets,
-                            frame,
-                            now_mono,
-                            has_motion=has_motion,
-                        )
-                        all_dets = dets + pkg_dets
+                            pkg_dets = await self._maybe_scan_packages(
+                                cam,
+                                dets,
+                                frame,
+                                now_mono,
+                                has_motion=has_motion,
+                            )
+                            all_dets = dets + pkg_dets
 
-                        has_vehicle = any(d.object_type == "vehicle" for d in dets)
-                        if (
-                            not has_vehicle
-                            and has_motion
-                            and self._lpr_ready_for(cam)
-                            and now_mono - cam.lpr_last_mono >= LPR_MOTION_INTERVAL_S
-                        ):
-                            for plate in await self._scan_plates(cam, frame, wall_ms, []):
-                                det = Detection(
-                                    "licensePlate", plate.det_score, plate.box_1000,
-                                    plate.box_norm, plate=plate,
-                                )
-                                if cam.tracker.matches_zone(det):
-                                    all_dets.append(det)
-                                    await self._record_plate(cam, plate)
+                            has_vehicle = any(d.object_type == "vehicle" for d in dets)
+                            if (
+                                not has_vehicle
+                                and has_motion
+                                and self._lpr_ready_for(cam)
+                                and now_mono - cam.lpr_last_mono >= LPR_MOTION_INTERVAL_S
+                            ):
+                                for plate in await self._scan_plates(cam, frame, wall_ms, []):
+                                    det = Detection(
+                                        "licensePlate", plate.det_score, plate.box_1000,
+                                        plate.box_norm, plate=plate,
+                                    )
+                                    if cam.tracker.matches_zone(det):
+                                        all_dets.append(det)
+                                        await self._record_plate(cam, plate)
 
-                        events = cam.tracker.update(
-                            all_dets,
-                            frame,
-                            wall_ms=wall_ms,
-                            stream_ms=stream_ms,
-                            box_motion_fn=motion_gate.box_has_motion,
-                            faces=faces,
-                        )
-                        self._update_package_person_state(cam, dets, now_mono)
-                        for ev_payload in events:
-                            await self._emit_smart_event(cam, ev_payload)
-                        if (
-                            now_mono - cam.lpr_last_mono >= LPR_MIN_INTERVAL_S
-                            and has_vehicle
-                            and self._lpr_ready_for(cam)
-                        ):
-                            await self._run_lpr(cam, frame, wall_ms)
+                            events = cam.tracker.update(
+                                all_dets,
+                                frame,
+                                wall_ms=wall_ms,
+                                stream_ms=stream_ms,
+                                box_motion_fn=motion_gate.box_has_motion,
+                                faces=faces,
+                            )
+                            self._update_package_person_state(cam, dets, now_mono)
+                            for ev_payload in events:
+                                await self._emit_smart_event(cam, ev_payload)
+                            if (
+                                now_mono - cam.lpr_last_mono >= LPR_MIN_INTERVAL_S
+                                and has_vehicle
+                                and self._lpr_ready_for(cam)
+                            ):
+                                await self._run_lpr(cam, frame, wall_ms)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -2471,6 +2504,17 @@ class AiPortService:
             # VideoToolbox may log errors without exiting, leaving stdout stalled.
             stalled_hardware = hwaccel == "videotoolbox" and network_timeout and hardware_failure
             if hwaccel and not network_error and (local_error or stalled_hardware):
+                # FFmpeg cannot negotiate a download format from the VideoToolbox surface.
+                # Try the other bit depth once before giving up on hardware decode.
+                if (
+                    hwaccel == "videotoolbox"
+                    and not retrying_videotoolbox_format
+                    and f"invalid output format {videotoolbox_format} for hwframe download"
+                    in diagnostic.lower()
+                ):
+                    videotoolbox_format = "p010le" if videotoolbox_format == "nv12" else "nv12"
+                    retrying_videotoolbox_format = True
+                    continue
                 zero_frame_failures = zero_frame_failures + 1 if frames_this_run == 0 else 0
                 if hardware_failure or zero_frame_failures >= 3:
                     cam.hwaccel_disabled = True

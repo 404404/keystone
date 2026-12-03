@@ -35,6 +35,7 @@ from keystone.config import (
     SttConfig,
     load_config,
 )
+from keystone.coreai_clip import COREAI_PROVIDER
 from keystone.embedder import CLIP_DIM, ClipOnnxEmbedder, clip_model_files
 from keystone.enhancer import GFPGAN_SIZE, FaceEnhancer
 from keystone.face import DETECTOR_MODELS, RECOGNIZER_MODELS, FaceRecognizer
@@ -1106,12 +1107,12 @@ def test_clip_embedder_falls_back_to_cpu_when_hardware_outputs_non_finite(
         acceleration: Any = None,
         allow_openvino: bool = True,
         label: str = "",
-    ) -> tuple[_FakeSess, str]:
+    ) -> tuple[ort_runtime.GuardedSession, str]:
         calls.append((label, allow_openvino))
         in_name = "pixel_values" if "vision" in label else "input_ids"
-        if allow_openvino:
-            return _FakeSess(in_name, finite=False), provider
-        return _FakeSess(in_name, finite=True), "CPUExecutionProvider"
+        active = provider if allow_openvino else CPU_EP
+        session = _FakeSess(in_name, finite=not allow_openvino)
+        return ort_runtime.guard_session(session, label=label, provider=active), active
 
     class _FakeTokenizer:
         def no_padding(self) -> None:
@@ -1217,6 +1218,70 @@ def test_invalid_coreml_configuration(monkeypatch, setting):
     monkeypatch.setenv(f"KEYSTONE_ACCEL_{setting}", "bogus")
     with pytest.raises(ValueError, match=setting.lower()):
         load_config()
+
+
+def test_cpu_model_override_does_not_disable_other_coreml_models(monkeypatch):
+    _install_fake_ort(monkeypatch, available_providers=[COREML_EP, CPU_EP])
+    monkeypatch.setattr(ort_runtime.sys, "platform", "darwin")
+    monkeypatch.setenv("KEYSTONE_ACCEL_PROVIDER", "coreml")
+    monkeypatch.setenv("KEYSTONE_ACCEL_CPU_MODELS", "face:w600k_r50 , aiport:yolox_tiny")
+    acc = load_config().acceleration
+    for model, expected in [("face:w600k_r50", CPU_EP), ("face:scrfd_2.5g", COREML_EP)]:
+        _, provider = create_onnx_session("model.onnx", acceleration=acc, allow_coreml=True, label=model)
+        assert provider == expected
+
+
+@pytest.mark.parametrize("mode", ["coreai", "cpu", "startup_failure", "runtime_failure"])
+async def test_clip_coreai_opt_in_and_cpu_fallback(monkeypatch, tmp_path, mode):
+    class Cpu:
+        def run(self, _outputs, inputs):
+            return [np.ones((len(next(iter(inputs.values()))), CLIP_DIM), dtype=np.float32)]
+
+    class CoreAI:
+        def __init__(self, model, python):
+            assert mode != "cpu"
+            assert model == tmp_path / "image_encoder.aimodel"
+            assert python == "/opt/coreai/bin/python"
+            if mode == "startup_failure":
+                raise FileNotFoundError(model)
+
+        def run(self, _outputs, inputs):
+            if mode == "runtime_failure":
+                raise EOFError("Core AI worker exited")
+            return [np.eye(len(inputs["pixel_values"]), CLIP_DIM, dtype=np.float32)]
+
+        def close(self):
+            pass
+
+    env = _install_fake_ort(monkeypatch, available_providers=[CPU_EP], session_factory=lambda _: Cpu())
+    monkeypatch.setattr("keystone.embedder.CoreAIVisionSession", CoreAI)
+    emb = ClipOnnxEmbedder(
+        EmbeddingsConfig(
+            model_dir=str(tmp_path),
+            coreai_vision_model=str(tmp_path / "image_encoder.aimodel"),
+            coreai_python="/opt/coreai/bin/python",
+        ),
+        acceleration=AccelerationConfig(provider="cpu" if mode == "cpu" else "auto"),
+    )
+    emb._vision_sess = emb._load_vision_session()
+    emb._ready = True
+    initial = COREAI_PROVIDER if mode in {"coreai", "runtime_failure"} else CPU_EP
+    assert emb.active_provider == initial
+    try:
+        vectors = await emb.embed_images_batch([_make_jpeg(), b"invalid JPEG", _make_jpeg()])
+        assert vectors[1] is None
+        assert len(vectors[0]) == len(vectors[2]) == CLIP_DIM
+        assert emb.status()["provider"] == (COREAI_PROVIDER if mode == "coreai" else CPU_EP)
+        assert len(env.calls) == (0 if mode == "coreai" else 1)
+        if mode == "coreai":
+            assert vectors[0][:2] == [1.0, 0.0]
+            assert vectors[2][:2] == [0.0, 1.0]
+        text_session, provider = emb._load_clip_session(tmp_path / "text.onnx", encoder="text")
+        assert provider == CPU_EP
+        assert text_session.get_providers() == [CPU_EP]
+    finally:
+        await emb.close()
+    assert emb.active_provider == "unloaded"
 
 
 @pytest.mark.parametrize("failure", ["missing", "init", "silent", "run", "nan"])

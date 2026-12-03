@@ -404,6 +404,7 @@ class KeystoneRuntime:
                 embedder=self.embedder if self.config.embeddings.enabled else None,
             )
             self.worker.detector = getattr(self.aiport, "detector", None)
+            self.worker.wait_for_live_detection = self.aiport.wait_for_detection_idle
             await self.aiport.start()
 
         if self.config.device.discovery_enabled:

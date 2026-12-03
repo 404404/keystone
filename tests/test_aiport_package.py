@@ -918,6 +918,9 @@ async def test_app_wires_embedder_into_aiport_service(tmp_path: Path, monkeypatc
         async def start(self) -> None:
             return None
 
+        async def wait_for_detection_idle(self) -> None:
+            return None
+
         async def stop(self) -> None:
             return None
 
@@ -974,6 +977,7 @@ async def test_app_wires_embedder_into_aiport_service(tmp_path: Path, monkeypatc
         rt = KeystoneRuntime(cfg, embedder=fake_emb)  # type: ignore[arg-type]
         await rt.start()
         try:
+            assert rt.worker.wait_for_live_detection == rt.aiport.wait_for_detection_idle
             assert captured[-1] is (fake_emb if emb_enabled else None)
         finally:
             await rt.stop()

@@ -130,6 +130,7 @@ export function providerLabel(raw: unknown): string {
   const s = str(raw)
   if (!s) return "—"
   if (s.toLowerCase() === "unloaded") return "Unloaded"
+  if (s === "CoreAI") return "Core AI"
   const m = /^([A-Za-z]+?)(?:ExecutionProvider)?(?:\((.+)\))?$/.exec(s)
   if (!m) return s
   const base = m[1] === "CPU" ? "CPU" : m[1].replace(/^Openvino$/i, "OpenVINO")
@@ -138,7 +139,7 @@ export function providerLabel(raw: unknown): string {
 
 export function providerIsHardware(raw: unknown): boolean {
   const s = str(raw).toLowerCase()
-  if (!s || s === "unloaded" || s.startsWith("cpu")) return false
+  if (!s || s === "unloaded" || s === "coreai" || s.startsWith("cpu")) return false
   return !s.includes("(cpu)")
 }
 
@@ -253,6 +254,9 @@ function detectAccelerationBase(status: KeystoneStatus): AccelView {
     if (openvinoActive || lb.includes("openvino") || accel.openvino) {
       const d = (device || "AUTO").toUpperCase()
       return { ...base, label: `OpenVINO · ${d}`, detail: `OpenVINO on ${d}`, hardware: d !== "CPU" }
+    }
+    if (models.some((m) => m.provider === "Core AI")) {
+      return { ...base, label: "Core AI", detail: "CLIP vision encoder with GPU preference", hardware: false }
     }
     if (lb.includes("cuda")) return { ...base, label: "CUDA · GPU", detail: backend, hardware: true }
     if (lb.includes("tensorrt")) return { ...base, label: "TensorRT · GPU", detail: backend, hardware: true }

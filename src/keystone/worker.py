@@ -13,10 +13,11 @@ import logging
 import math
 import re
 import ssl
+import sys
 import tempfile
 import time
 from collections import Counter, OrderedDict, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -261,6 +262,9 @@ _VERIFY_PROMPTS = {
 _RETRO_EXEC_BUDGET_S = 300.0
 # Concurrent thumbnail downloads per retroactive event.
 _RETRO_FETCH_CONCURRENCY = 4
+# Bound each historical inference on macOS, where the CPU and GPU share memory bandwidth.
+_MACOS_RETRO_EMBED_BATCH = 2
+_MACOS_RETRO_FOREGROUND_WAIT_S = 0.25
 # Protect smart-detect attribute keys worth turning into RAM tags (color, vehicle type, ...).
 _RETRO_ATTR_KEY_RE = re.compile(
     r"colou?r|type|make|brand|model|carrier|clothing|accessor", re.IGNORECASE
@@ -1135,6 +1139,7 @@ class WorkerService:
         self.stt = stt
         self.lpr = lpr
         self.detector = detector
+        self.wait_for_live_detection: Callable[[], Awaitable[None]] | None = None
         self.history = history
         self.wildlife = WildlifeClassifier(embedder, vocab)
 
@@ -1148,6 +1153,9 @@ class WorkerService:
             maxsize=max(1, int(config.embeddings.retroactive_max_queued))
         )
         self._work_ready = asyncio.Event()
+        self._live_queue_empty = asyncio.Event()
+        self._live_queue_empty.set()
+        self._retro_embed_batch = _MACOS_RETRO_EMBED_BATCH if sys.platform == "darwin" else None
         # At most one retroactive job runs at a time so the remaining workers stay free for
         # live events (worker_count >= 2).
         self._retro_concurrency = 1
@@ -2650,6 +2658,7 @@ class WorkerService:
             if self._queue.full():
                 raise RuntimeError("Worker queue is full")
             self._queue.put_nowait(job)
+            self._live_queue_empty.clear()
             self._op_counts[job.operation] += 1
             self._queued_by_category[_job_category(job.operation)] += 1
             LOG.info(
@@ -2713,7 +2722,10 @@ class WorkerService:
     def _take_job(self) -> tuple[_QueuedJob, bool] | None:
         """Pop the next runnable job: live first; retroactive only when no live job waits."""
         if not self._queue.empty():
-            return self._queue.get_nowait(), False
+            job = self._queue.get_nowait()
+            if self._queue.empty():
+                self._live_queue_empty.set()
+            return job, False
         if self.retro_active < self._retro_concurrency and not self._retro_queue.empty():
             return self._retro_queue.get_nowait(), True
         return None
@@ -2736,11 +2748,17 @@ class WorkerService:
             self.active += 1
             if is_retro:
                 self.retro_active += 1
-                job.deadline = time.monotonic() + _RETRO_EXEC_BUDGET_S
             else:
                 self.live_active += 1
             ok = False
             try:
+                if is_retro:
+                    grace = 0.0
+                    if self._retro_embed_batch:
+                        max_images = max(0, int(self.config.embeddings.max_objects_per_event))
+                        max_batches = math.ceil(max_images / self._retro_embed_batch)
+                        grace = max_batches * _MACOS_RETRO_FOREGROUND_WAIT_S
+                    job.deadline = time.monotonic() + _RETRO_EXEC_BUDGET_S + grace
                 remaining = job.deadline - time.monotonic()
                 if remaining <= 1.0:
                     cam_id, evt_id = _job_camera_event(job.payload)
@@ -4172,6 +4190,27 @@ class WorkerService:
             return None
         return data
 
+    async def _embed_retro_thumbnails(self, images: list[bytes]) -> list[list[float] | None]:
+        if self._retro_embed_batch is None:
+            return await self._embed_thumbnails(images)
+
+        vectors: list[list[float] | None] = []
+        for start in range(0, len(images), self._retro_embed_batch):
+            try:
+                async with asyncio.timeout(_MACOS_RETRO_FOREGROUND_WAIT_S):
+                    while True:
+                        await self._live_queue_empty.wait()
+                        if self.wait_for_live_detection is not None:
+                            await self.wait_for_live_detection()
+                        if self._live_queue_empty.is_set():
+                            break
+            except TimeoutError:
+                # Sustained camera activity must not stall the historical event forever.
+                pass
+            batch = images[start : start + self._retro_embed_batch]
+            vectors.extend(await self._embed_thumbnails(batch))
+        return vectors
+
     async def _embed_thumbnails(self, images: list[bytes]) -> list[list[float] | None]:
         """Whole-image CLIP vectors, batched when the embedder supports it; None = unusable."""
         batch_fn = getattr(self.embedder, "embed_images_batch", None)
@@ -4206,7 +4245,7 @@ class WorkerService:
     async def _run_index_images(self, job: _QueuedJob) -> None:
         """Retroactive Find Anything indexing of one historical event (ramType=multipleImages).
 
-        Every usable thumbnail is fetched (in parallel) and embedded in one batched CLIP pass.
+        Every usable thumbnail is fetched in parallel and embedded in CLIP batches.
         Missing, pruned (404/410) or corrupt thumbnails are skipped individually, and the
         success callback is always posted, since Protect closes the task only on that callback.
         """
@@ -4267,7 +4306,7 @@ class WorkerService:
         pre_ms = round((time.monotonic() - t_pre) * 1000)
 
         t_infer = time.monotonic()
-        vectors = await self._embed_thumbnails([data for _c, data in ready]) if ready else []
+        vectors = await self._embed_retro_thumbnails([data for _c, data in ready]) if ready else []
         thumb_tags: list[dict[str, Any]] = []
         for ((_url, tracker, key_ms, entry), _data), vec in zip(ready, vectors, strict=True):
             if vec is None:

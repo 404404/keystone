@@ -47,6 +47,12 @@ describe("formatters", () => {
 })
 
 describe("acceleration", () => {
+  it("shows Core AI without assuming which compute unit is active", () => {
+    expect(detectAcceleration({
+      acceleration: { activeProviders: { embeddingsVision: "CoreAI" } },
+    })).toMatchObject({ label: "Core AI", hardware: false, models: [{ provider: "Core AI", hardware: false }] })
+  })
+
   it("shows active CoreML compute units and reflects CPU fallback", () => {
     const acceleration = {
       provider: "auto",

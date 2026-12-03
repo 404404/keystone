@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import sys
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,8 @@ import pytest
 from aiohttp import web
 from PIL import Image
 
+from keystone import worker as worker_module
+from keystone.aiport import AiPortService
 from keystone.config import Config, EmbeddingsConfig, load_config
 from keystone.control import (
     PROTECT_RETRO_BUDGET_PER_PROCESSOR,
@@ -406,6 +409,25 @@ async def test_retro_jobs_do_not_expire_while_waiting_behind_live_work(tmp_path:
     assert worker.status()["retroactiveFailed"] == 0
 
 
+async def test_invalid_retroactive_thumbnail_limit_releases_backfill_slot(tmp_path: Path):
+    cfg = _config(tmp_path)
+    cfg.embeddings.max_objects_per_event = "auto"  # type: ignore[assignment]
+    worker = _worker(cfg)
+    worker._retro_embed_batch = 2
+    await worker.submit(_retro_envelope("r1"))
+    await worker.submit(_retro_envelope("r2"))
+
+    task = asyncio.create_task(worker._worker_loop())
+    try:
+        await asyncio.wait_for(worker._retro_queue.join(), timeout=1)
+        assert worker.retro_active == 0
+        assert worker.retro_failed == 2
+        assert not task.done()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_batch_delay_paces_retro_jobs_without_blocking_live(tmp_path: Path):
     cfg = _config(tmp_path, retroactive_batch_delay_ms=200)
     worker = _worker(cfg)
@@ -599,12 +621,78 @@ async def test_index_images_prefers_req_url_and_skips_bad_thumbnails(tmp_path: P
     assert "abc123" not in vehicle_tags
     assert "animal" in {t["tag"] for t in tags[1]["tags"]}
 
-    # One batched forward pass covering every fetched thumbnail (a, c-corrupt, e).
-    assert embedder.batch_calls == [3]
+    assert embedder.batch_calls == ([2, 1] if sys.platform == "darwin" else [3])
     assert embedder.crop_calls == 0
     st = worker.status()
     assert st["retroactiveImagesIndexed"] == 2
     assert st["retroactiveImagesSkipped"] == 9
+
+
+async def test_retroactive_batches_yield_to_live_detection_and_queued_jobs(tmp_path: Path, monkeypatch):
+    embedder = _BatchEmbedder()
+    first_batch = asyncio.Event()
+    release_batch = asyncio.Event()
+    detection_started = asyncio.Event()
+    release_detection = asyncio.Event()
+    monkeypatch.setattr(worker_module, "_MACOS_RETRO_FOREGROUND_WAIT_S", 5.0)
+
+    async def embed_batch(images):
+        if not first_batch.is_set():
+            first_batch.set()
+            await release_batch.wait()
+        return await original_embed_batch(images)
+
+    original_embed_batch = embedder.embed_images_batch
+    monkeypatch.setattr(embedder, "embed_images_batch", embed_batch)
+    config = _config(tmp_path)
+    worker = _worker(config, embedder)
+    worker._retro_embed_batch = 2
+    aiport = AiPortService(config, expected_fingerprint="0" * 64)
+    worker.wait_for_live_detection = aiport.wait_for_detection_idle
+
+    async def detect():
+        with aiport._live_detection():
+            detection_started.set()
+            await release_detection.wait()
+
+    frame = _jpeg()
+    backfill = asyncio.create_task(worker._embed_retro_thumbnails([frame] * 5))
+    detection = None
+    try:
+        await asyncio.wait_for(first_batch.wait(), timeout=5)
+        detection = asyncio.create_task(detect())
+        await asyncio.wait_for(detection_started.wait(), timeout=5)
+        release_batch.set()
+        await asyncio.sleep(0)
+        assert embedder.batch_calls == [2]
+        assert not backfill.done()
+        await worker.submit(_live_image("new-event"))
+        release_detection.set()
+        await asyncio.wait_for(detection, timeout=5)
+        assert embedder.batch_calls == [2]
+        taken = worker._take_job()
+        assert taken is not None and _event_of(taken[0]) == "new-event"
+        assert len(await asyncio.wait_for(backfill, timeout=5)) == 5
+        assert embedder.batch_calls == [2, 2, 1]
+    finally:
+        release_detection.set()
+        backfill.cancel()
+        if detection is not None:
+            await asyncio.gather(detection, return_exceptions=True)
+        await asyncio.gather(backfill, return_exceptions=True)
+
+
+async def test_retroactive_batches_progress_under_sustained_live_detection(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker_module, "_MACOS_RETRO_FOREGROUND_WAIT_S", 0.005)
+    config = _config(tmp_path)
+    worker = _worker(config)
+    worker._retro_embed_batch = 2
+    aiport = AiPortService(config, expected_fingerprint="0" * 64)
+    worker.wait_for_live_detection = aiport.wait_for_detection_idle
+
+    with aiport._live_detection():
+        vectors = await asyncio.wait_for(worker._embed_retro_thumbnails([_jpeg()] * 3), timeout=5)
+    assert len(vectors) == 3
 
 
 async def test_index_images_empty_or_all_pruned_still_posts_success(tmp_path: Path):
@@ -744,7 +832,8 @@ async def test_clip_embedder_wired_into_index_images(tmp_path: Path):
     await worker._run_index_images(
         _job([{"imageId": k, "trackerId": i, "objectType": "person"} for i, k in enumerate("abc")])
     )
-    assert sess.batches == [(2, 3, 224, 224)]
+    one_image = (1, 3, 224, 224)
+    assert sess.batches == ([one_image, one_image] if sys.platform == "darwin" else [(2, 3, 224, 224)])
     assert [t["trackerID"] for t in posted[0][1]["thumbnailTags"]] == [0, 2]
 
 
