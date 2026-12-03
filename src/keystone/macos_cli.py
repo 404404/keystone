@@ -189,7 +189,7 @@ def _plists(
                 "SockFamily": "IPv4",
                 "SockType": "stream",
                 "SockProtocol": "TCP",
-                "SockNodeName": cfg.device.bind_host or "0.0.0.0",
+                "SockNodeName": cfg.effective_aiport_bind_host or "0.0.0.0",
                 "SockServiceName": "443",
             }
         }
@@ -227,6 +227,11 @@ def _stop_brew_agents(
 def _install(args: argparse.Namespace, prefix: Path) -> None:
     path = (args.config or config_path(prefix)).expanduser().resolve()
     cfg = load_config(path, use_env=False)
+    if not cfg.device.enabled:
+        raise RuntimeError(
+            "keystone macos install-daemons manages the primary AI Key and PostgreSQL services; "
+            "for a standalone AI Port on macOS, use a dedicated launchd plist or the README's pf redirect."
+        )
     cluster = next(
         (Cluster(prefix, formula) for formula in POSTGRES_FORMULAS
          if cfg.device.psql_path == str(prefix / "opt" / formula / "bin/psql")),
