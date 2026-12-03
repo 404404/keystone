@@ -1143,6 +1143,11 @@ async def test_e2e_loopback_speech_to_text(tmp_path):
             }
         ]
 
+        # The mock receives the callback before the worker finishes saving the transcript.
+        assert runtime.worker is not None
+        await asyncio.wait_for(runtime.worker._queue.join(), timeout=5)
+        assert runtime.history.latest_events()[0]["transcript"] == "Package for you."
+
         q_id, q_frame = make_request("getTaskQueueInfo", {})
         await ws.send_bytes(q_frame)
         for _ in range(100):

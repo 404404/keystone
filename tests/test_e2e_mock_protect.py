@@ -235,7 +235,8 @@ async def test_full_protect_lifecycle_adopt_caption_search_webhook(tmp_path: Pat
     cfg.device.mgmt_port = mgmt_port
     cfg.device.discovery_enabled = False
     cfg.notifier.webhook_url = f"http://127.0.0.1:{webhook_port}/hook"
-    cfg.web.enabled = False
+    cfg.web.bind_host = "127.0.0.1"
+    cfg.web.port = _free_port()
     from keystone.config import CameraContextConfig
 
     cfg.cameras = {
@@ -374,6 +375,23 @@ async def test_full_protect_lifecycle_adopt_caption_search_webhook(tmp_path: Pat
         assert received_on_demand[0] == {"description": "Red Tesla Model Y parked in the driveway."}
         assert "Camera layout (Gate): Bottom leads to house; top is the street." in runtime.vision.calls[1][3]
         assert 'Related sighting on Yard' in runtime.vision.calls[1][3]
+
+        assert runtime.worker is not None
+        await asyncio.wait_for(runtime.worker._queue.join(), timeout=5)
+
+        # Recreate the entire runtime with the same state directory. No new jobs
+        # have arrived, so these records can only come from the previous run.
+        await runtime.stop()
+        runtime = KeystoneRuntime(cfg, embedder=_FakeEmbedder(), vision=_FakeVision())
+        await runtime.start()
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"http://127.0.0.1:{cfg.web.port}/api/history?range=1h") as response:
+                assert response.status == 200
+                history = await response.json()
+        captions = {item.get("eventId"): item for item in history["items"] if item["kind"] == "caption"}
+        assert captions["evt_12345"]["description"] == received_webhooks[0]["description"]
+        assert captions["evt_12345"]["timestamp"] > 0
+        assert captions["evt_ondemand_1"]["cameraName"] == "Gate"
     finally:
         await runtime.stop()
         for runner in runners:

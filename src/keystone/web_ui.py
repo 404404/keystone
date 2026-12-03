@@ -8,11 +8,13 @@ paints instantly and then refreshes itself from the JSON endpoints below.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import html
 import json
 import re
+import sqlite3
 import time
 from collections.abc import Callable
 from functools import lru_cache
@@ -22,6 +24,8 @@ from typing import Any
 from aiohttp import web
 
 from .brand import APP_NAME
+from .history import HistoryStore
+from .history_query import HistoryQuery, query_history
 
 _SAFE_THUMB_RE = re.compile(r"^data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$")
 _MAX_RENDER_THUMB_CHARS = 20_000
@@ -165,20 +169,55 @@ def _render_dashboard(
 
 def create_status_app(
     status_provider: Callable[[], dict[str, Any]],
-    events_provider: Callable[[], list[dict[str, Any]]],
+    events_provider: Callable[[], list[dict[str, Any]]] | None = None,
     activity_provider: Callable[[], list[dict[str, Any]]] | None = None,
+    *,
+    history: HistoryStore | None = None,
 ) -> web.Application:
     app = web.Application()
 
-    def _get_activity() -> list[dict[str, Any]]:
-        if activity_provider is not None:
-            return activity_provider()
-        return events_provider()
+    if history is None and events_provider is None:
+        raise ValueError("A history store or events provider is required")
+
+    def _uses_live_history() -> bool:
+        if history is None or history.pending_writes:
+            return True
+        dropped = history.dropped_activity_times
+        if not dropped:
+            return False
+        # Rejected records stay visible for as long as their live buffers retain them.
+        return any(
+            item.get("timestamp") in dropped
+            for provider in (events_provider, activity_provider) if provider
+            for item in provider()
+        )
+
+    async def _get_recent(
+        archived: Callable[[], list[dict[str, Any]]] | None,
+        live: Callable[[], list[dict[str, Any]]] | None,
+    ) -> list[dict[str, Any]]:
+        if archived and not _uses_live_history():
+            try:
+                return await asyncio.to_thread(archived)
+            except (sqlite3.Error, OSError):
+                pass
+        if live:
+            return live()
+        raise web.HTTPServiceUnavailable(text="Activity history is unavailable")
+
+    async def _get_events() -> list[dict[str, Any]]:
+        return await _get_recent(history.latest_events if history else None, events_provider)
+
+    async def _get_activity() -> list[dict[str, Any]]:
+        return await _get_recent(
+            history.latest_activity if history else None, activity_provider or events_provider
+        )
 
     async def index(_request: web.Request) -> web.Response:
-        activity = activity_provider() if activity_provider is not None else None
+        events = await _get_events()
+        activity = await _get_activity() if history is not None or activity_provider else None
         resp = web.Response(
-            text=_render_dashboard(status_provider(), events_provider(), activity),
+            text=_render_dashboard(status_provider(), events, activity),
             content_type="text/html",
             headers={
                 "Cache-Control": "no-store",
@@ -194,10 +233,26 @@ def create_status_app(
         return web.json_response(status_provider())
 
     async def api_events(_request: web.Request) -> web.Response:
-        return web.json_response({"events": events_provider()})
+        return web.json_response({"events": await _get_events()})
 
     async def api_activity(_request: web.Request) -> web.Response:
-        return web.json_response({"activity": _get_activity()})
+        return web.json_response({"activity": await _get_activity()})
+
+    async def api_history(request: web.Request) -> web.Response:
+        assert history is not None
+        try:
+            query = HistoryQuery.parse(request.query)
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        if history.pending_writes:
+            await asyncio.to_thread(history.retry_pending)
+        if _uses_live_history():
+            raise web.HTTPServiceUnavailable(text="Activity history is incomplete; showing live activity")
+        try:
+            result = await asyncio.to_thread(query_history, history, query)
+        except (sqlite3.Error, OSError) as exc:
+            raise web.HTTPServiceUnavailable(text="Activity history is unavailable") from exc
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def healthz(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
@@ -206,5 +261,7 @@ def create_status_app(
     app.router.add_get("/api/status", api_status)
     app.router.add_get("/api/events", api_events)
     app.router.add_get("/api/activity", api_activity)
+    if history is not None:
+        app.router.add_get("/api/history", api_history)
     app.router.add_get("/healthz", healthz)
     return app

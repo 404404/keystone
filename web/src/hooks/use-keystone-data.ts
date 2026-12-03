@@ -256,6 +256,6 @@ export function useKeystoneData(): KeystoneData {
     history,
     live,
     setLive,
-    refresh: () => void poll(),
+    refresh: poll,
   }
 }

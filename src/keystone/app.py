@@ -16,6 +16,7 @@ from .discovery import DiscoveryService, DiscoveryTarget
 from .embedder import Embedder, create_embedder
 from .enhancer import FaceEnhancer
 from .face import FaceRecognizer
+from .history import HistoryStore
 from .lpr import LicensePlateRecognizer
 from .notifier import EventNotifier
 from .ort_runtime import GPU_WATCHDOG, inference_health, openvino_available
@@ -49,6 +50,7 @@ class KeystoneRuntime:
     ) -> None:
         self.config = config.resolve_defaults()
         self.store = DeviceStateStore(self.config.state_dir, self.config.device.mac)
+        self.history = HistoryStore(self.config.state_dir / "activity.sqlite3")
         self.vocab = RamTagVocabulary()
         self.vision = vision or VisionClient(self.config.vision)
         accel = self.config.acceleration
@@ -195,12 +197,13 @@ class KeystoneRuntime:
         }
 
     def get_activity(self) -> list[dict[str, Any]]:
-        items: list[dict[str, Any]] = []
-        if self.worker is not None:
-            items.extend(self.worker.recent_activity)
-        if self.aiport is not None:
+        return self.history.latest_activity()
+
+    def _live_activity(self) -> list[dict[str, Any]]:
+        items = list(self.worker.recent_activity) if self.worker else []
+        if self.aiport:
             items.extend(self.aiport.recent_activity)
-        items.sort(key=lambda item: int(item.get("timestamp") or 0), reverse=True)
+        items.sort(key=lambda item: item.get("timestamp", 0), reverse=True)
         return items[:ACTIVITY_MAX_ITEMS]
 
     def _lpr_status(self) -> dict[str, Any]:
@@ -318,6 +321,7 @@ class KeystoneRuntime:
             enhancer=self.enhancer,
             stt=self.stt,
             lpr=self.lpr,
+            history=self.history,
         )
         self.search = SearchService(
             self.config,
@@ -366,7 +370,8 @@ class KeystoneRuntime:
             ui_app = create_status_app(
                 self.get_status,
                 lambda: list(self.worker.recent_events) if self.worker else [],
-                self.get_activity,
+                self._live_activity,
+                history=self.history,
             )
             self._web_runner = web.AppRunner(ui_app, access_log=None)
             await self._web_runner.setup()
@@ -389,6 +394,7 @@ class KeystoneRuntime:
             self.aiport = AiPortService(
                 self.config,
                 expected_fingerprint=control_fp,
+                history=self.history,
                 face_recognizer=self.faces,  # shared instance: zero duplicate model RAM
                 lpr=self.lpr,  # shared instance: zero duplicate model RAM
                 embedder=self.embedder if self.config.embeddings.enabled else None,
@@ -464,3 +470,4 @@ class KeystoneRuntime:
         if self.stt is not None:
             await self.stt.close()
         await self.notifier.close()
+        self.history.close()

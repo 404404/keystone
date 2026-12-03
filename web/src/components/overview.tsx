@@ -234,7 +234,7 @@ function StatTiles({
         sub={`${fmtLatency(wrk.avgLatencyMs)} avg${failed ? ` · ${fmtInt(failed)} failed` : ""}`}
       />
       <Tile
-        label="Smart detections"
+        label="Smart detections since startup"
         value={fmtInt(ap.totalSmartEvents)}
         sub={`${fmtInt(ap.totalAudioEvents)} audio · ${fmtInt(ap.totalFaces)} faces · ${fmtInt(ap.totalPlates)} plates`}
       />

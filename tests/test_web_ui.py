@@ -13,6 +13,7 @@ import hashlib
 import importlib.util
 import json
 import re
+import time
 from collections import deque
 from io import BytesIO
 from pathlib import Path
@@ -388,7 +389,7 @@ def test_activity_ring_buffer_bounds_items_and_thumbnails() -> None:
     assert "thumbnail" not in ring[0]
 
 
-def test_worker_record_activity_populates_camera_name_and_runtime_merges(tmp_path: Path) -> None:
+async def test_worker_record_activity_populates_camera_name_and_runtime_merges(tmp_path: Path) -> None:
     cfg = Config(
         state_dir=tmp_path,
         cameras={
@@ -398,6 +399,8 @@ def test_worker_record_activity_populates_camera_name_and_runtime_merges(tmp_pat
     ).resolve_defaults()
 
     # Construct a minimal WorkerService with dummy collaborators to exercise record_activity
+    runtime = KeystoneRuntime(cfg, embedder=SimpleNamespace(active_provider="CPUExecutionProvider"))  # type: ignore[arg-type]
+    base = int(time.time() * 1000) - 5000
     worker = WorkerService(
         cfg,
         store=SimpleNamespace(mac="02AA11BB22CC", state={}),  # type: ignore[arg-type]
@@ -407,31 +410,32 @@ def test_worker_record_activity_populates_camera_name_and_runtime_merges(tmp_pat
         notifier=SimpleNamespace(),  # type: ignore[arg-type]
         client_ssl_context=None,  # type: ignore[arg-type]
         media_fingerprint="",
+        history=runtime.history,
     )
-    worker.record_activity({"kind": "caption", "cameraId": "cam-01", "timestamp": 2000})
-    worker.record_activity({"kind": "lpr", "cameraId": "021122334402", "timestamp": 3000})
+    await worker.record_activity({"kind": "caption", "cameraId": "cam-01", "timestamp": base + 2000})
+    await worker.record_activity({"kind": "lpr", "cameraId": "021122334402", "timestamp": base + 3000})
 
     assert worker.recent_activity[0]["cameraName"] == "Driveway East"
     assert worker.recent_activity[1]["cameraName"] == "Front Porch"
     assert "avgLatencyMs" in worker.status()
     assert "lastLatencyMs" in worker.status()
 
-    # Runtime merges worker + aiport activity sorted newest-first and exposes cameras in status
-    runtime = KeystoneRuntime(cfg, embedder=SimpleNamespace(active_provider="CPUExecutionProvider"))  # type: ignore[arg-type]
+    # The runtime reads both sources from their shared archive.
     runtime.worker = worker
     runtime.aiport = SimpleNamespace(  # type: ignore[assignment]
         status=lambda: {"enabled": True, "connected": True, "pairedCameras": []},
-        recent_activity=deque(
-            [{"kind": "audio", "cameraId": "021122334402", "cameraName": "Driveway East", "timestamp": 2500}],
-            maxlen=60,
-        ),
     )
+    runtime.history.record({
+        "kind": "audio", "cameraId": "021122334402", "cameraName": "Driveway East",
+        "timestamp": base + 2500,
+    })
     st = runtime.get_status()
     assert st["cameras"]["cam-01"] == "Front Porch"
     assert st["vision"]["maxFrames"] == cfg.vision.max_frames
 
     merged = runtime.get_activity()
-    assert [m["timestamp"] for m in merged] == [3000, 2500, 2000]
+    assert [m["timestamp"] - base for m in merged] == [3000, 2500, 2000]
+    runtime.history.close()
 
 
 def test_face_recognizer_status_tracks_rejection_reasons(tmp_path: Path) -> None:

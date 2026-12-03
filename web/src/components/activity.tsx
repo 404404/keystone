@@ -1,19 +1,24 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import type { LucideIcon } from "lucide-react"
-import { AudioLines, Captions, CornerDownRight, Package, RectangleHorizontal, ScanFace, Search, X } from "lucide-react"
+import { AudioLines, Captions, ChevronLeft, ChevronRight, CornerDownRight, Package, RectangleHorizontal, Scan, ScanFace, Search, X } from "lucide-react"
 import { cn } from "cn"
 
 import { SectionHead } from "@/components/services"
 import { SoftBadge } from "@/components/status"
+import { Button } from "@/components/ui/button"
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group"
 import { Kbd } from "@/components/ui/kbd"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
-import type { Category, FeedItem, KindTone } from "@/lib/derive"
-import { audioChip, CATEGORIES, countCategories, itemKind, matchesSearch, uniquePlates } from "@/lib/derive"
-import { dayKey, fmtClock, fmtDayLabel, fmtLatency, fmtRelative, num } from "@/lib/format"
+import type { ActivityHistory } from "@/hooks/use-activity-history"
+import { RANGES } from "@/lib/activity-history"
+import type { HistoryCategory, HistoryRange } from "@/lib/activity-history"
+import type { FeedItem, KindTone } from "@/lib/derive"
+import { audioChip, CATEGORIES, itemKind, uniquePlates } from "@/lib/derive"
+import { dayKey, fmtClock, fmtDateTime, fmtDayLabel, fmtInt, fmtLatency, fmtRelative, num } from "@/lib/format"
 
 export const KIND_META: Record<KindTone, { icon: LucideIcon; tile: string; text: string }> = {
+  detection: { icon: Scan, tile: "bg-muted text-foreground", text: "text-foreground" },
   caption: { icon: Captions, tile: "bg-info-soft text-info", text: "text-info" },
   face: { icon: ScanFace, tile: "bg-violet-500/10 text-violet-600 dark:text-violet-400", text: "text-violet-600 dark:text-violet-400" },
   lpr: { icon: RectangleHorizontal, tile: "bg-warning-soft text-warning", text: "text-warning" },
@@ -187,7 +192,13 @@ function EventRow({
           )}
         </div>
         <div className="flex flex-col items-end gap-0.5 pt-0.5 text-right">
-          <span className="font-mono text-xs tabular">{fmtClock(ts)}</span>
+          <time
+            dateTime={ts > 0 && ts <= 8.64e15 ? new Date(ts).toISOString() : undefined}
+            title={fmtDateTime(ts)}
+            className="font-mono text-xs tabular"
+          >
+            {fmtClock(ts)}
+          </time>
           <span className="text-xs text-muted-foreground tabular">{fmtRelative(ts, now)}</span>
           {num(item.elapsedMs) > 0 && (
             <span className="font-mono text-[11px] text-muted-foreground/80 tabular" title="Processing time">
@@ -200,21 +211,16 @@ function EventRow({
   )
 }
 
-export function Activity({
-  feed,
-  now,
-  onOpen,
-  live,
-}: {
-  feed: FeedItem[]
+const EMPTY_FEED: FeedItem[] = []
+
+export function Activity({ history, now, onOpen }: {
+  history: ActivityHistory
   now: number
   onOpen: (item: FeedItem) => void
-  live: boolean
 }) {
-  const [filter, setFilter] = useState<"all" | Category>("all")
-  const [query, setQuery] = useState("")
+  const { page, range, counts, category, query, setCategory, setQuery } = history
+  const feed = page?.items ?? EMPTY_FEED
   const inputRef = useRef<HTMLInputElement>(null)
-  const counts = useMemo(() => countCategories(feed), [feed])
 
   // Briefly highlight rows that arrived since the previous poll.
   const [prevFeed, setPrevFeed] = useState(feed)
@@ -238,10 +244,8 @@ export function Activity({
     return () => window.removeEventListener("keydown", onKey)
   }, [])
 
-  const filtered = feed.filter((item) => (filter === "all" || item.categories.includes(filter)) && matchesSearch(item, query))
-
   const groups: { key: string; label: string; items: FeedItem[] }[] = []
-  for (const item of filtered) {
+  for (const item of feed) {
     const ts = num(item.timestamp)
     const key = ts > 0 ? dayKey(ts) : "unknown"
     let g = groups[groups.length - 1]
@@ -252,34 +256,46 @@ export function Activity({
     g.items.push(item)
   }
 
-  const meta =
-    filtered.length === feed.length
-      ? `${feed.length} recent event${feed.length === 1 ? "" : "s"}`
-      : `${filtered.length} of ${feed.length} events`
+  const meta = page
+    ? `${fmtInt(page.matched)}${page.matched < page.counts.all ? ` of ${fmtInt(page.counts.all)}` : ""} event${page.counts.all === 1 ? "" : "s"}`
+    : ""
 
   return (
     <section id="activity" className="scroll-mt-28">
-      <SectionHead title="Activity" meta={meta} />
+      <SectionHead title="Activity">
+        <div className="flex items-center gap-3">
+          {history.fallback === "older-runtime" && <span className="text-xs text-muted-foreground">Recent activity only</span>}
+          {meta && <span className="text-sm text-muted-foreground tabular">{meta}</span>}
+          <select
+            aria-label="Activity time range"
+            value={range}
+            onChange={(e) => history.setRange(e.target.value as HistoryRange)}
+            className="h-8 cursor-pointer rounded-md border bg-card px-2 text-sm font-medium"
+          >
+            {Object.entries(RANGES).map(([key, { label }]) => <option key={key} value={key}>{label}</option>)}
+          </select>
+        </div>
+      </SectionHead>
       <div className="overflow-hidden rounded-lg border bg-card">
-        <div className="flex flex-col gap-3 border-b p-3 md:flex-row md:items-center md:justify-between">
+        <div className="flex flex-col gap-3 border-b p-3 lg:flex-row lg:items-center lg:justify-between">
           <div className="-mx-3 overflow-x-auto px-3 md:mx-0 md:px-0">
             <ToggleGroup
               type="single"
               variant="outline"
               size="sm"
-              value={filter}
-              onValueChange={(v) => v && setFilter(v as "all" | Category)}
+              value={category}
+              onValueChange={(v) => v && setCategory(v as HistoryCategory)}
               aria-label="Filter events"
             >
               {CATEGORIES.map((c) => (
                 <ToggleGroupItem key={c.key} value={c.key} className="gap-1.5 px-2.5 text-[13px]">
                   {c.label}
-                  <span className="font-mono text-[11px] text-muted-foreground tabular">{counts[c.key]}</span>
+                  <span className="font-mono text-[11px] text-muted-foreground tabular">{counts ? fmtInt(counts[c.key]) : "—"}</span>
                 </ToggleGroupItem>
               ))}
             </ToggleGroup>
           </div>
-          <InputGroup className="h-8 md:w-72">
+          <InputGroup className="h-8 lg:w-64">
             <InputGroupAddon>
               <Search className="size-3.5" />
             </InputGroupAddon>
@@ -296,6 +312,7 @@ export function Activity({
               id="activity-search"
               name="q"
               autoComplete="off"
+              maxLength={512}
               placeholder="Search cameras, captions, plates…"
               aria-label="Search events"
               type="search"
@@ -312,19 +329,38 @@ export function Activity({
           </InputGroup>
         </div>
 
-        {filtered.length === 0 ? (
+        {history.incomplete && (
+          <p role="status" className="border-b px-4 py-3 text-sm text-warning">
+            Some activity in this period could not be saved. Event totals may be incomplete.
+          </p>
+        )}
+        {history.fallback === "store-unavailable" && (
+          <div role="status" className="flex items-center justify-between gap-3 border-b px-4 py-3 text-sm text-warning">
+            Saved history is unavailable. Showing recent activity.
+            <Button size="sm" variant="outline" onClick={history.refresh}>Retry</Button>
+          </div>
+        )}
+        {history.error && (
+          <div role="status" className="flex items-center justify-between gap-3 border-b px-4 py-3 text-sm text-warning">
+            {page ? "Activity could not refresh. Showing the last update." : "Could not load activity history."}
+            <Button size="sm" variant="outline" onClick={history.refresh}>Retry</Button>
+          </div>
+        )}
+        {!page ? (
+          !history.error && <p role="status" className="py-14 text-center text-sm text-muted-foreground">Loading activity…</p>
+        ) : feed.length === 0 ? (
           <Empty className="rounded-none py-14">
             <EmptyHeader>
               <EmptyMedia variant="icon">
                 <Captions strokeWidth={1.75} />
               </EmptyMedia>
-              <EmptyTitle>{feed.length ? "No matching events" : "No events yet"}</EmptyTitle>
+              <EmptyTitle>{page.counts.all ? "No matching events" : "No recorded activity in this time range"}</EmptyTitle>
               <EmptyDescription>
-                {feed.length
-                  ? "Try another filter or search term."
-                  : live
-                    ? "Captions, faces, plates and audio events appear here as Protect sends them. Trigger a detection or wait for AI Port activity."
-                    : "This snapshot has no recorded events."}
+                {page.counts.all
+                  ? "Try another category or search term."
+                  : range === "30d"
+                    ? "No events are available for the last 30 days."
+                    : "Choose a longer range to see earlier events."}
               </EmptyDescription>
             </EmptyHeader>
           </Empty>
@@ -350,6 +386,16 @@ export function Activity({
               </div>
             ))}
           </div>
+        )}
+        {(history.hasPrevious || page?.nextCursor) && (
+          <nav aria-label="Activity pages" className="flex justify-end gap-2 border-t px-3 py-2">
+            <Button variant="outline" size="sm" disabled={!history.hasPrevious} onClick={history.previous}>
+              <ChevronLeft /> Newer events
+            </Button>
+            <Button variant="outline" size="sm" disabled={!page?.nextCursor} onClick={history.next}>
+              Older events <ChevronRight />
+            </Button>
+          </nav>
         )}
       </div>
     </section>

@@ -7,6 +7,8 @@ import { SoftBadge, StatusDot } from "@/components/status"
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import type { HistoryRange } from "@/lib/activity-history"
+import { RANGES } from "@/lib/activity-history"
 import type { CameraView, DetectionKey } from "@/lib/derive"
 import { cameraTotals } from "@/lib/derive"
 import { fmtBytes, fmtInt } from "@/lib/format"
@@ -89,7 +91,13 @@ function Channels({ cam }: { cam: CameraView }) {
 
 const STATE_COPY = { live: "All channels streaming", partial: "Some channels idle", idle: "Not streaming" }
 
-export function Cameras({ cameras, aiportEnabled }: { cameras: CameraView[]; aiportEnabled: boolean }) {
+export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplete }: {
+  cameras: CameraView[]
+  aiportEnabled: boolean
+  range: HistoryRange | null
+  incomplete: boolean
+  cameraCounts: Record<string, number> | null
+}) {
   const totals = cameraTotals(cameras)
   return (
     <section id="cameras" className="scroll-mt-28">
@@ -120,8 +128,11 @@ export function Cameras({ cameras, aiportEnabled }: { cameras: CameraView[]; aip
                 <TableHead className="hidden h-10 text-xs font-medium text-muted-foreground sm:table-cell">Stream</TableHead>
                 <TableHead className="hidden h-10 text-xs font-medium text-muted-foreground lg:table-cell">Channels</TableHead>
                 <TableHead className="h-10 text-xs font-medium text-muted-foreground">Detections</TableHead>
-                <TableHead className="hidden h-10 text-right text-xs font-medium text-muted-foreground md:table-cell">Frames</TableHead>
-                <TableHead className="h-10 pr-4 text-right text-xs font-medium text-muted-foreground">Events</TableHead>
+                <TableHead className="hidden h-10 text-right text-xs font-medium text-muted-foreground md:table-cell" title="Frames analyzed since Keystone started">Frames</TableHead>
+                <TableHead className="h-10 pr-4 text-right text-xs font-medium text-muted-foreground"
+                  title={range ? `AI Port events emitted · ${RANGES[range].label}` : "AI Port events emitted since startup"}>
+                  Events <span className="font-normal">· {range ?? "session"}</span>
+                </TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -165,13 +176,12 @@ export function Cameras({ cameras, aiportEnabled }: { cameras: CameraView[]; aip
                   <TableCell className="hidden text-right font-mono text-xs tabular md:table-cell">
                     {fmtInt(cam.frames)}
                   </TableCell>
-                  <TableCell className="pr-4 text-right font-mono text-xs tabular">
-                    {fmtInt(cam.events)}
-                    {cam.audioEvents > 0 && (
-                      <span className="ml-1 text-muted-foreground" title="Audio events">
-                        +{fmtInt(cam.audioEvents)}
-                      </span>
-                    )}
+                  <TableCell className="pr-4 text-right font-mono text-xs tabular"
+                    title={incomplete ? "Some events in this period could not be saved" : undefined}>
+                    {incomplete && "≥"}
+                    {range
+                      ? cameraCounts ? fmtInt(cameraCounts[cam.id] ?? 0) : "—"
+                      : fmtInt(cam.events + cam.audioEvents)}
                   </TableCell>
                 </TableRow>
               ))}
