@@ -277,6 +277,7 @@ class AiPortService:
             ),
             auto_download=config.aiport.audio_vad_auto_download,
             threads=config.aiport.audio_vad_threads,
+            min_dbfs=config.aiport.audio_vad_min_dbfs,
         )
         self.audio_classifier = audio_classifier or YamnetAudioClassifier(
             model_dir=Path(
@@ -284,6 +285,7 @@ class AiPortService:
             ),
             auto_download=config.aiport.audio_alarms_auto_download,
             threads=config.aiport.audio_alarms_threads,
+            min_dbfs=config.aiport.audio_alarms_min_dbfs,
         )
         # Lazy: D-FINE is only fetched/loaded when >=1 paired camera has "package" enabled.
         self.package_detector = package_detector or DFinePackageDetector(
@@ -1593,11 +1595,13 @@ class AiPortService:
             speak_min_speech_ms=ap.audio_vad_min_speech_ms,
             speak_hangover_ms=ap.audio_vad_hangover_ms,
             speak_max_event_seconds=ap.audio_vad_max_event_seconds,
+            speak_min_dbfs=ap.audio_vad_min_dbfs,
             alarm_threshold=ap.audio_alarms_threshold,
             alarm_hop_ms=ap.audio_alarms_hop_ms,
             alarm_hangover_ms=ap.audio_alarms_hangover_ms,
             alarm_cooldown_ms=ap.audio_alarms_cooldown_ms,
             alarm_max_event_seconds=ap.audio_alarms_max_event_seconds,
+            alarm_min_dbfs=ap.audio_alarms_min_dbfs,
         )
 
     async def _sync_audio_vad(self, cam: PairedCameraState) -> None:

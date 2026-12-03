@@ -140,6 +140,9 @@ AUDIO_STATES = ("enter", "moving", "leave", "none")
 MIN_DBFS = -90.0
 USER_AGENT = "keystone-aiport-audio/1.0"
 DEFAULT_AUDIO_ALARMS_THRESHOLD = 0.35
+DEFAULT_AUDIO_VAD_MIN_DBFS = -45.0
+DEFAULT_AUDIO_ALARMS_MIN_DBFS = -42.0
+_ZERO_ALARM_SCORES: dict[str, float] = {k: 0.0 for k in YAMNET_AUDIO_TYPES}
 
 
 # --------------------------------------------------------------------------------------------
@@ -177,6 +180,14 @@ def rms_to_dbfs(rms: float) -> float:
     if not math.isfinite(rms) or rms <= 0.0:
         return MIN_DBFS
     return float(min(0.0, max(MIN_DBFS, 20.0 * math.log10(rms))))
+
+
+def dbfs_to_rms(db: float) -> float:
+    """Convert dBFS in [-90, 0] to linear RMS amplitude (<= MIN_DBFS returns 0.0)."""
+    val = float(db)
+    if not math.isfinite(val) or val <= MIN_DBFS:
+        return 0.0
+    return float(10.0 ** (min(0.0, val) / 20.0))
 
 
 def dbfs_to_level(db: float) -> int:
@@ -300,20 +311,22 @@ def score_yamnet_alarms(
     # alrmCarHorn: Vehicle horn / Air horn (302, 312).
     car_horn = max(s_horn, s_air_horn)
 
-    # alrmGlassBreak: Shatter (437) directly, OR Glass (435) corroborated by a sharp RMS/peak
-    # impulse (high crest factor or high peak+RMS) so gentle dish clinks do not trigger.
+    # alrmGlassBreak: require real acoustic energy even when YAMNet reports Shatter (437) so
+    # quiet ambient clicks/hiss cannot false-trigger, and require strong impact energy for
+    # Glass (435) so routine kitchen dish/silverware clinks do not trigger.
     rms_val = max(0.0, float(rms))
     peak_val = max(0.0, float(peak))
     crest = (peak_val / rms_val) if rms_val > 1e-6 else 0.0
-    has_sharp_impulse = (peak_val >= 0.15 and crest >= 3.0) or (
-        peak_val >= 0.35 and rms_val >= 0.05
+    has_shatter_energy = rms_val >= 0.02 and peak_val >= 0.10
+    has_glass_impact = (peak_val >= 0.35 and rms_val >= 0.045) or (
+        peak_val >= 0.25 and rms_val >= 0.03 and crest >= 4.0 and s_shatter >= 0.10
     )
-    if s_shatter >= 0.20:
+    if s_shatter >= 0.20 and has_shatter_energy:
         glass_break = min(1.0, max(s_shatter, 0.70 * s_shatter + 0.35 * s_glass))
-    elif has_sharp_impulse:
+    elif has_glass_impact:
         glass_break = min(1.0, 0.85 * s_glass + 0.50 * s_shatter)
     else:
-        glass_break = s_shatter
+        glass_break = 0.0
 
     return {
         "alrmBark": bark,
@@ -345,6 +358,7 @@ class AlarmRule:
     max_event_ms: int = 90_000
     cooldown_ms: int = 5000
     backdate_ms: int = 0
+    min_rms: float = 0.0
 
 
 def default_alarm_rules(
@@ -355,11 +369,13 @@ def default_alarm_rules(
     speak_max_event_seconds: float = 90.0,
     speak_cooldown_ms: int = 1000,
     speak_candidate_gap_ms: int = 250,
+    speak_min_dbfs: float = DEFAULT_AUDIO_VAD_MIN_DBFS,
     alarm_threshold: float = DEFAULT_AUDIO_ALARMS_THRESHOLD,
     alarm_hop_ms: int = YAMNET_HOP_MS,
     alarm_hangover_ms: int = 3500,
     alarm_cooldown_ms: int = 5000,
     alarm_max_event_seconds: float = 90.0,
+    alarm_min_dbfs: float = DEFAULT_AUDIO_ALARMS_MIN_DBFS,
 ) -> dict[str, AlarmRule]:
     """Build per-alarm rules for all 9 Protect ``AUDIO_TYPES``."""
     base = float(alarm_threshold)
@@ -367,6 +383,7 @@ def default_alarm_rules(
     hang = max(0, int(alarm_hangover_ms))
     cool = max(0, int(alarm_cooldown_ms))
     max_ms = max(1, int(float(alarm_max_event_seconds) * 1000))
+    alarm_min_rms = dbfs_to_rms(alarm_min_dbfs)
 
     def _yamnet_rule(
         delta: float,
@@ -386,6 +403,7 @@ def default_alarm_rules(
             max_event_ms=max_ms if max_event_ms is None else max(1, max_event_ms),
             cooldown_ms=cool if cooldown_ms is None else max(0, cooldown_ms),
             backdate_ms=max(1, int(min_windows)) * hop,
+            min_rms=alarm_min_rms,
         )
 
     speak_thr = float(speak_threshold)
@@ -401,6 +419,7 @@ def default_alarm_rules(
             max_event_ms=max(1, int(float(speak_max_event_seconds) * 1000)),
             cooldown_ms=max(0, int(speak_cooldown_ms)),
             backdate_ms=speak_min,
+            min_rms=dbfs_to_rms(speak_min_dbfs),
         ),
         "alrmBark": _yamnet_rule(0.00, min_windows=2),
         "alrmBabyCry": _yamnet_rule(0.00, min_windows=2),
@@ -412,7 +431,7 @@ def default_alarm_rules(
         "alrmSiren": _yamnet_rule(0.00, min_windows=2),
         "alrmBurglar": _yamnet_rule(0.05, min_windows=3),
         "alrmCarHorn": _yamnet_rule(0.10, min_windows=1),
-        "alrmGlassBreak": _yamnet_rule(0.05, min_windows=1, hangover_ms=min(hang, 2500)),
+        "alrmGlassBreak": _yamnet_rule(0.15, min_windows=1, hangover_ms=min(hang, 2500)),
     }
 
 
@@ -531,12 +550,13 @@ class AudioEventTracker:
         mono_ms: int,
         step_ms: int,
     ) -> str:
+        effective_score = 0.0 if (rule.min_rms > 0.0 and rms < rule.min_rms) else score
         if not st.active:
             if mono_ms < st.cooldown_until:
                 st.reset_candidate()
                 return "none"
             if rule.min_duration_ms > 0:
-                if score >= rule.threshold:
+                if effective_score >= rule.threshold:
                     st.candidate_ms += step_ms + st.candidate_gap
                     st.candidate_gap = 0
                     st.candidate_peak_rms = max(st.candidate_peak_rms, rms)
@@ -548,7 +568,7 @@ class AudioEventTracker:
                     return "enter"
                 return "none"
 
-            if score >= rule.threshold:
+            if effective_score >= rule.threshold:
                 st.candidate_windows += 1
                 st.candidate_peak_rms = max(st.candidate_peak_rms, rms)
             else:
@@ -557,7 +577,7 @@ class AudioEventTracker:
                 return "enter"
             return "none"
 
-        if score >= rule.neg_threshold:
+        if effective_score >= rule.neg_threshold:
             st.last_hit_mono = mono_ms
             st.peak_rms = max(st.peak_rms, rms)
 
@@ -774,6 +794,7 @@ class SpeechEventTracker(AudioEventTracker):
         heartbeat_interval_ms: int = 15_000,
         cooldown_ms: int = 1000,
         candidate_gap_ms: int = 250,
+        min_dbfs: float = DEFAULT_AUDIO_VAD_MIN_DBFS,
     ) -> None:
         super().__init__(
             device_id,
@@ -784,6 +805,7 @@ class SpeechEventTracker(AudioEventTracker):
             speak_max_event_seconds=max_event_seconds,
             speak_cooldown_ms=cooldown_ms,
             speak_candidate_gap_ms=candidate_gap_ms,
+            speak_min_dbfs=min_dbfs,
         )
         speak_rule = self.rules[SPEAK_TYPE]
         self.threshold = speak_rule.threshold
@@ -908,6 +930,7 @@ class SileroVadDetector:
         model_dir: Path,
         auto_download: bool = True,
         threads: int = 1,
+        min_dbfs: float = MIN_DBFS,
         url: str = SILERO_VAD_URL,
         sha256: str = SILERO_VAD_SHA256,
         session_factory: Callable[[Path], Any] | None = None,
@@ -915,6 +938,8 @@ class SileroVadDetector:
         self.model_dir = Path(model_dir)
         self.auto_download = bool(auto_download)
         self.threads = max(1, int(threads))
+        self.min_dbfs = float(min_dbfs)
+        self._min_rms = dbfs_to_rms(self.min_dbfs)
         self.url = url
         self.sha256 = sha256
         self._session_factory = session_factory
@@ -987,6 +1012,8 @@ class SileroVadDetector:
         self, stream: SileroVadStreamState, samples: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
         """Append float32 samples; return (probabilities, RMS) for every complete 32 ms frame."""
+        if self._session is None:
+            raise RuntimeError("Silero VAD is not prepared")
         buf = np.concatenate([stream.pending, np.asarray(samples, dtype=np.float32).reshape(-1)])
         n = len(buf) // WINDOW_SAMPLES
         stream.pending = buf[n * WINDOW_SAMPLES :].copy()
@@ -995,6 +1022,10 @@ class SileroVadDetector:
             return empty, empty
         frames = buf[: n * WINDOW_SAMPLES].reshape(n, WINDOW_SAMPLES)
         rms = np.sqrt(np.mean(np.square(frames, dtype=np.float32), axis=1)).astype(np.float32)
+        if self._min_rms > 0.0 and float(rms.max()) < self._min_rms:
+            stream.state.fill(0.0)
+            stream.context = frames[-1:, -CONTEXT_SAMPLES:].copy()
+            return np.zeros(n, dtype=np.float32), rms
         probs = await asyncio.to_thread(self.infer_frames_sync, stream, frames)
         return probs, rms
 
@@ -1077,6 +1108,7 @@ class YamnetAudioClassifier:
         model_dir: Path,
         auto_download: bool = True,
         threads: int = 1,
+        min_dbfs: float = DEFAULT_AUDIO_ALARMS_MIN_DBFS,
         url: str = YAMNET_URL,
         sha256: str = YAMNET_SHA256,
         session_factory: Callable[[Path], Any] | None = None,
@@ -1084,6 +1116,8 @@ class YamnetAudioClassifier:
         self.model_dir = Path(model_dir)
         self.auto_download = bool(auto_download)
         self.threads = max(1, int(threads))
+        self.min_dbfs = float(min_dbfs)
+        self._min_rms = dbfs_to_rms(self.min_dbfs)
         self.url = url
         self.sha256 = sha256
         self._session_factory = session_factory
@@ -1203,11 +1237,16 @@ class YamnetAudioClassifier:
         return scores
 
     def _infer_batch_sync(
-        self, windows: list[tuple[np.ndarray, int]]
+        self,
+        windows: list[tuple[np.ndarray, int]],
+        rms_list: list[float],
     ) -> list[tuple[dict[str, float], float, int]]:
+        min_rms = self._min_rms
         results: list[tuple[dict[str, float], float, int]] = []
-        for win, trailing_ms in windows:
-            rms = float(np.sqrt(np.mean(np.square(win, dtype=np.float32))))
+        for (win, trailing_ms), rms in zip(windows, rms_list, strict=True):
+            if min_rms > 0.0 and rms < min_rms:
+                results.append((dict(_ZERO_ALARM_SCORES), rms, trailing_ms))
+                continue
             peak = float(np.max(np.abs(win))) if len(win) else 0.0
             raw_scores = self.infer_window_sync(win)
             alarm_scores = score_yamnet_alarms(raw_scores, rms=rms, peak=peak)
@@ -1218,10 +1257,20 @@ class YamnetAudioClassifier:
         self, stream: YamnetStreamState, samples: np.ndarray
     ) -> list[tuple[dict[str, float], float, int]]:
         """Append float32 samples; return ``[(alarm_scores, rms, trailing_ms), ...]`` per hop."""
+        if self._session is None:
+            raise RuntimeError("YAMNet audio classifier is not prepared")
         windows = stream.push(samples)
         if not windows:
             return []
-        return await asyncio.to_thread(self._infer_batch_sync, windows)
+        rms_list = [
+            float(np.sqrt(np.mean(np.square(win, dtype=np.float32)))) for win, _ in windows
+        ]
+        if self._min_rms > 0.0 and all(r < self._min_rms for r in rms_list):
+            return [
+                (dict(_ZERO_ALARM_SCORES), r, trailing_ms)
+                for (_, trailing_ms), r in zip(windows, rms_list, strict=True)
+            ]
+        return await asyncio.to_thread(self._infer_batch_sync, windows, rms_list)
 
     def status(self) -> dict[str, Any]:
         return {
