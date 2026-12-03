@@ -5,12 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +24,14 @@ class HistoryStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
-        # SQLite uses the database file's permissions for its WAL and shared-memory files.
-        os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+        # A restored database may have broader permissions than a newly created one.
+        # SQLite derives new sidecar modes from the main file, but reuses existing sidecars.
+        with suppress(FileExistsError):
+            path.touch(mode=0o600, exist_ok=False)
+        path.chmod(0o600)
+        for suffix in ("-wal", "-shm", "-journal"):
+            with suppress(FileNotFoundError):
+                path.with_name(path.name + suffix).chmod(0o600)
         self._lock = threading.Lock()
         self._writer = sqlite3.connect(path, timeout=0.25, check_same_thread=False)
         self._writer.execute("PRAGMA journal_mode=WAL")

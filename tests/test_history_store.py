@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import stat
 import threading
 import time
 from contextlib import closing
@@ -13,6 +14,19 @@ from keystone.aiport import AiPortService, PairedCameraState
 from keystone.config import Config
 from keystone.history import MAX_THUMB_ITEMS, RETENTION_MS, HistoryStore
 from keystone.history_query import HistoryQuery, query_history
+
+
+def test_reopen_restricts_database_and_existing_sidecars(tmp_path: Path) -> None:
+    path = tmp_path / "activity.sqlite3"
+    with closing(HistoryStore(path)) as store:
+        store.record({"kind": "caption", "timestamp": int(time.time() * 1000)})
+        # Keep the first connection open so SQLite reuses these same WAL and SHM files.
+        files = [path, path.with_name(path.name + "-wal"), path.with_name(path.name + "-shm")]
+        for file in files:
+            file.chmod(0o644)
+        with closing(HistoryStore(path)) as reopened:
+            assert [stat.S_IMODE(file.stat().st_mode) for file in files] == [0o600] * 3
+            assert reopened.latest_activity()[0]["kind"] == "caption"
 
 
 def test_store_retention_and_legacy_event_shape(tmp_path: Path) -> None:
