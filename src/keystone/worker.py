@@ -16,7 +16,7 @@ import ssl
 import tempfile
 import time
 from collections import Counter, OrderedDict, deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -42,7 +42,7 @@ from .native_face import build_face_inference_payload, deduplicate_event_faces
 from .notifier import EventNotifier
 from .ram_tags import RamTagVocabulary
 from .reid import REID_MODEL, project_to_reid_1024
-from .stt import Transcriber, build_stt_payload, clean_segments, extract_audio
+from .stt import Transcriber, build_stt_payload, event_stt_segments, extract_audio
 from .tls import PinnedTCPConnector
 from .vlm import VisionClient, VisionResult
 from .wildlife import (
@@ -2705,6 +2705,10 @@ class WorkerService:
                     self._queue.task_done()
 
     async def _fetch_bytes(self, url: str) -> bytes:
+        data, _ = await self._fetch_media(url)
+        return data
+
+    async def _fetch_media(self, url: str) -> tuple[bytes, Mapping[str, str]]:
         assert self._session is not None
         path = urlsplit(url).path
         is_video_export = path == "/internal/aiprocessors/video/export"
@@ -2718,7 +2722,7 @@ class WorkerService:
                     url, headers=self._controller_headers(), allow_redirects=False
                 ) as resp:
                     if resp.status == 200:
-                        return await resp.read()
+                        return await resp.read(), resp.headers
                     err = MediaFetchError(path, resp.status)
                     retryable = (
                         (is_video_export and resp.status == 404)
@@ -3057,18 +3061,12 @@ class WorkerService:
         body = job.payload
         camera_id = str(body["camera"])
         event_id = str(body["event"])
-        try:
-            start_ms = int(body.get("start") or 0)
-            end_ms = int(body.get("end") or 0)
-        except (TypeError, ValueError):
-            start_ms = end_ms = 0
-        duration_ms = end_ms - start_ms if end_ms > start_ms else None
         assert self.stt is not None
 
         # reqUrl already asks for format=mp4&skipVideo=true; keep every query param (only a
-        # legacy format=ubv is rewritten). _fetch_bytes retries Protect's transient export 404s.
+        # legacy format=ubv is rewritten).
         media_url = rewrite_export_to_mp4(self._resolve_controller_url(str(body["reqUrl"])))
-        media = await self._fetch_bytes(media_url)
+        media, headers = await self._fetch_media(media_url)
 
         error: Exception | None = None
         segments: list[dict[str, Any]] = []
@@ -3085,9 +3083,12 @@ class WorkerService:
                 raw = await asyncio.wait_for(
                     self.stt.transcribe(audio), timeout=self.config.stt.timeout_seconds
                 )
-                if duration_ms is None:
-                    duration_ms = int(audio_seconds * 1000)
-                segments = clean_segments(raw, duration_ms)
+                query = dict(parse_qsl(urlsplit(media_url).query))
+                segments = event_stt_segments(
+                    raw, int(audio_seconds * 1000), headers,
+                    start_ms=int(body.get("start") or query.get("start") or 0),
+                    end_ms=int(body.get("end") or query.get("end") or 0),
+                )
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # still close out the Protect task below

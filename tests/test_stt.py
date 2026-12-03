@@ -87,11 +87,11 @@ def _make_video_only_mp4(tmp_path: Path) -> bytes:
     return out.read_bytes()
 
 
-def _make_audio_only_mp4(tmp_path: Path) -> bytes:
+def _make_audio_only_mp4(tmp_path: Path, duration: float = 1.5) -> bytes:
     """Protect speechToText exports use skipVideo=true (audio-only MP4)."""
     out = tmp_path / "audio_only.mp4"
     _ffmpeg(
-        "-f", "lavfi", "-i", "sine=frequency=300:sample_rate=16000:duration=1.5",
+        "-f", "lavfi", "-i", f"sine=frequency=300:sample_rate=16000:duration={duration}",
         "-c:a", "aac", str(out),
     )
     return out.read_bytes()
@@ -570,6 +570,22 @@ def test_clean_segments_clamps_and_strips():
         build_stt_payload("", "evt", [])
 
 
+@pytest.mark.parametrize("headers", [
+    {"x-timestamp": "1699999999500", "x-start-timestamp": "1700000000000"},
+    {"x-timestamp": "invalid", "x-start-timestamp": "1699999999500"},
+])
+def test_export_start_headers_align_cues_to_the_event(headers):
+    start = 1_700_000_000_000
+    cues = stt_mod.event_stt_segments(
+        [SttSegment(0, 400, "Before"), SttSegment(300, 900, "First"), SttSegment(1500, 5000, "Last")],
+        4000, headers, start_ms=start, end_ms=start + 2000,
+    )
+    assert cues == [
+        {"startMs": start, "endMs": start + 400, "text": "First"},
+        {"startMs": start + 1000, "endMs": start + 2000, "text": "Last"},
+    ]
+
+
 class _FakeTok:
     def decode(self, ids, skip_special_tokens=True):
         return "".join(f" w{i}" for i in ids)
@@ -926,8 +942,10 @@ async def test_worker_speech_to_text_posts_protect_payload(tmp_path):
         ]
     )
     worker = _worker(cfg, fake)
-    async with _MockProtectMedia(_make_audio_only_mp4(tmp_path), fail_first=1) as protect:
-        await _run_one_job(worker, protect.stt_body())
+    async with _MockProtectMedia(_make_audio_only_mp4(tmp_path, duration=5), fail_first=1) as protect:
+        body = protect.stt_body()
+        await _run_one_job(worker, body)
+        start = body["start"]
         assert len(protect.export_queries) == 2  # transient 404 retried
         q = protect.export_queries[-1]
         assert q["skipVideo"] == "true" and q["format"] == "mp4"
@@ -936,8 +954,8 @@ async def test_worker_speech_to_text_posts_protect_payload(tmp_path):
                 "camera": "cam-1",
                 "event": "evt-1",
                 "stt": [
-                    {"startMs": 0, "endMs": 1_200, "text": "Hi, is anyone home?"},
-                    {"startMs": 2_000, "endMs": 5_000, "text": "I'll leave it by the gate."},
+                    {"startMs": start, "endMs": start + 1_200, "text": "Hi, is anyone home?"},
+                    {"startMs": start + 2_000, "endMs": body["end"], "text": "I'll leave it by the gate."},
                 ],
             }
         ]
@@ -1139,7 +1157,7 @@ async def test_e2e_loopback_speech_to_text(tmp_path):
             {
                 "camera": "cam-gate",
                 "event": "evt-stt-1",
-                "stt": [{"startMs": 100, "endMs": 1_400, "text": "Package for you."}],
+                "stt": [{"startMs": 1_700_000_000_100, "endMs": 1_700_000_001_400, "text": "Package for you."}],
             }
         ]
 
