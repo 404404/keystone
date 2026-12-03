@@ -160,7 +160,7 @@ class FacesConfig:
     min_det_score: float = 0.6
     min_face_px: int = 40  # Minimum face box short side (source pixels) to attempt matching
     min_reference_face_px: int = 64
-    min_sharpness: float = 15.0  # Laplacian variance of the aligned 112px face
+    min_sharpness: float = 15.0  # Laplacian variance of the native-resolution face crop
     max_yaw: float = 0.75  # Reject near-profile faces (0 = frontal)
     min_similarity: float = 0.45  # Combined (top-k mean + centroid)/2 cosine score
     min_margin: float = 0.10  # Required gap to the runner-up identity

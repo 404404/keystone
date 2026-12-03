@@ -47,7 +47,7 @@ LOG = logging.getLogger(__name__)
 FACE_EMBED_DIM = 512
 ALIGNED_FACE_SIZE = 112
 IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
-CACHE_VERSION = 1
+CACHE_VERSION = 2  # v2: native-resolution face sharpness (re-evaluates previously rejected small refs)
 
 # Canonical ArcFace 5-point template for 112x112 crops (left eye, right eye, nose, mouth L/R).
 ARCFACE_TEMPLATE = np.array(
@@ -122,7 +122,7 @@ class FaceDetection:
     landmarks: np.ndarray  # (5, 2) pixels: left eye, right eye, nose, mouth L, mouth R
     image_size: tuple[int, int]  # (width, height) of the source image
     embedding: np.ndarray | None = None  # (512,) float32, L2-normalized
-    sharpness: float = 0.0  # Laplacian variance of the aligned 112x112 grayscale crop
+    sharpness: float = 0.0  # Laplacian variance of the native-resolution face crop (downscaled only if > 112px)
     yaw: float = 0.0  # signed frontalness proxy (0 = frontal, |1| ~ strong profile)
     quality_ok: bool = False
     reject_reason: str = ""
@@ -426,6 +426,69 @@ def laplacian_variance(gray: np.ndarray) -> float:
     return float(lap.var())
 
 
+def _binomial_smooth_3x3(gray: np.ndarray) -> np.ndarray:
+    """Separable 3x3 binomial filter ([1, 2, 1]/4) to suppress single-pixel sensor noise."""
+    if gray.shape[0] < 5 or gray.shape[1] < 5:
+        return gray
+    horiz = 0.25 * gray[:, :-2] + 0.5 * gray[:, 1:-1] + 0.25 * gray[:, 2:]
+    return 0.25 * horiz[:-2, :] + 0.5 * horiz[1:-1, :] + 0.25 * horiz[2:, :]
+
+
+def face_sharpness(
+    image: Image.Image,
+    bbox: Sequence[float],
+    *,
+    max_side: int = ALIGNED_FACE_SIZE,
+) -> float:
+    """Measure noise-robust Laplacian variance on the face crop at native resolution.
+
+    Upscaling small camera faces (e.g. 40-65 px) into the 112x112 ArcFace crop
+    with bilinear interpolation collapses second-order derivatives by ~4-30x,
+    rejecting crisp faces as blurry. Measuring on the native source pixels
+    (capping the longer side at ArcFace scale for large portraits, and applying
+    a 3x3 binomial pre-smooth to reject single-pixel sensor noise and keep
+    scores comparable across face sizes) avoids upscaling distortion and
+    synthetic black fill borders when a face sits near the frame edge.
+    """
+    if len(bbox) < 4:
+        return 0.0
+    bx1, by1, bx2, by2 = (float(v) for v in bbox[:4])
+    if not all(math.isfinite(v) for v in (bx1, by1, bx2, by2)):
+        return 0.0
+    bw, bh = bx2 - bx1, by2 - by1
+    if bw < 3.0 or bh < 3.0:
+        return 0.0
+    w, h = image.size
+    # Trim 10% off each side so the measurement stays inside the face oval rather
+    # than picking up sharp background texture in the corners of the bounding box.
+    box: tuple[int, int, int, int] | None = None
+    used_inset = 0.0
+    for inset in (0.1, 0.0):
+        x1 = max(0, int(math.floor(bx1 + bw * inset)))
+        y1 = max(0, int(math.floor(by1 + bh * inset)))
+        x2 = min(w, int(math.ceil(bx2 - bw * inset)))
+        y2 = min(h, int(math.ceil(by2 - bh * inset)))
+        if x2 - x1 >= 3 and y2 - y1 >= 3:
+            box = (x1, y1, x2, y2)
+            used_inset = inset
+            break
+    if box is None:
+        return 0.0
+    crop = image.crop(box).convert("L")
+    # Cap the longer side at the equivalent inset ArcFace scale so tall rectangular
+    # faces and high-megapixel portraits are evaluated at consistent resolution.
+    target_max = max(3, round(max_side * (1.0 - 2.0 * used_inset))) if max_side > 0 else 0
+    long_side = max(crop.size)
+    if target_max > 0 and long_side > target_max:
+        ratio = target_max / long_side
+        crop = crop.resize(
+            (max(3, round(crop.width * ratio)), max(3, round(crop.height * ratio))),
+            Image.Resampling.LANCZOS,
+        )
+    gray = np.asarray(crop, dtype=np.float32)
+    return laplacian_variance(_binomial_smooth_3x3(gray))
+
+
 def estimate_yaw(landmarks: np.ndarray) -> float:
     """Signed head-yaw proxy from 5-point landmarks (0 frontal, ~±1 near-profile)."""
     lm = np.asarray(landmarks, dtype=np.float64)
@@ -477,7 +540,7 @@ def estimate_face_pose(kps: np.ndarray) -> dict[str, float]:
 
 
 def sharpness_to_blurness(sharpness: float) -> float:
-    """Map aligned-crop Laplacian variance onto Protect's positive ``blurness`` scale.
+    """Map native-resolution face Laplacian variance onto Protect's positive ``blurness`` scale.
 
     Protect's own G6 faces report roughly 20 (soft) .. 50 (crisp); sqrt compresses our
     variance so min_sharpness=15 -> ~10, 150 -> ~31, 400 -> 50 (capped at 80).
@@ -934,11 +997,10 @@ class FaceAnalyzer:
             raise RuntimeError("FaceAnalyzer.prepare() has not been called")
         pending: list[tuple[FaceDetection, Image.Image]] = []
         for det in detections:
-            aligned = align_face(image, det.landmarks)
-            det.sharpness = laplacian_variance(np.asarray(aligned.convert("L"), dtype=np.float32))
+            det.sharpness = face_sharpness(image, det.bbox)
             self.assess_quality(det)
             if det.quality_ok or not quality_only:
-                pending.append((det, aligned))
+                pending.append((det, align_face(image, det.landmarks)))
         if not pending:
             return
         vectors = self.embedder.embed([a for _, a in pending])
