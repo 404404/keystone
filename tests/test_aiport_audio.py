@@ -38,6 +38,7 @@ from keystone.aiport_audio import (
     AUDIOSET_VEHICLE_HORN,
     CONTEXT_SAMPLES,
     FRAME_MS,
+    SILERO_SILENCE_SKIP_FRAMES,
     SILERO_VAD_SHA256,
     WINDOW_SAMPLES,
     YAMNET_AUDIO_TYPES,
@@ -54,6 +55,7 @@ from keystone.aiport_audio import (
     YamnetStreamState,
     build_smart_audio_payload,
     dbfs_to_level,
+    dbfs_to_rms,
     ensure_silero_vad_model,
     ensure_yamnet_model,
     parse_audio_events_settings,
@@ -153,6 +155,11 @@ def test_level_helpers():
     assert rms_to_dbfs(float("nan")) == -90.0
     assert rms_to_dbfs(1.0) == 0.0
     assert rms_to_dbfs(0.1) == pytest.approx(-20.0)
+    assert dbfs_to_rms(-90.0) == 0.0
+    assert dbfs_to_rms(-100.0) == 0.0
+    assert dbfs_to_rms(float("nan")) == 0.0
+    assert dbfs_to_rms(-20.0) == pytest.approx(0.1)
+    assert dbfs_to_rms(0.0) == pytest.approx(1.0)
     assert dbfs_to_level(-90.0) == 0 and dbfs_to_level(0.0) == 100 and dbfs_to_level(-45.0) == 50
     pcm = np.array([0, 16384, -32768, 32767], dtype="<i2").tobytes() + b"\x01"
     floats = pcm_s16le_to_float32(pcm)
@@ -807,6 +814,7 @@ def test_config_defaults_and_env_overrides(tmp_path: Path, monkeypatch):
     assert ap.audio_vad_threads == 1 and ap.audio_vad_threshold == 0.55
     assert (ap.audio_vad_min_speech_ms, ap.audio_vad_hangover_ms) == (600, 2000)
     assert ap.audio_vad_max_event_seconds == 90.0
+    assert ap.audio_vad_min_dbfs == -45.0
     assert ap.audio_vad_model_dir == str(cfg.state_dir / "models" / "silero-vad")
 
     monkeypatch.setenv(env_var("STATE_DIR"), str(tmp_path / "s2"))
@@ -819,6 +827,7 @@ def test_config_defaults_and_env_overrides(tmp_path: Path, monkeypatch):
         "AIPORT_AUDIO_VAD_MIN_SPEECH_MS": "400",
         "AIPORT_AUDIO_VAD_HANGOVER_MS": "1500",
         "AIPORT_AUDIO_VAD_MAX_EVENT_SECONDS": "45",
+        "AIPORT_AUDIO_VAD_MIN_DBFS": "-50.5",
     }
     for key, val in env.items():
         monkeypatch.setenv(env_var(key), val)
@@ -829,6 +838,7 @@ def test_config_defaults_and_env_overrides(tmp_path: Path, monkeypatch):
     assert (ap.audio_vad_threads, ap.audio_vad_threshold) == (2, 0.7)
     assert (ap.audio_vad_min_speech_ms, ap.audio_vad_hangover_ms) == (400, 1500)
     assert ap.audio_vad_max_event_seconds == 45.0
+    assert ap.audio_vad_min_dbfs == -50.5
 
 
 @pytest.mark.parametrize(
@@ -840,6 +850,8 @@ def test_config_defaults_and_env_overrides(tmp_path: Path, monkeypatch):
         ("audio_vad_min_speech_ms", 10),
         ("audio_vad_hangover_ms", 50),
         ("audio_vad_max_event_seconds", 1.0),
+        ("audio_vad_min_dbfs", -95.0),
+        ("audio_vad_min_dbfs", 1.0),
     ],
 )
 def test_config_rejects_out_of_range_audio_vad(tmp_path: Path, field: str, value: Any):
@@ -1004,17 +1016,37 @@ def test_score_yamnet_alarms_maps_all_8_classes_and_guards():
         "alrmCarHorn"
     ] == pytest.approx(0.73)
 
-    # alrmGlassBreak: gentle dish clink (Glass only, low impulse) rejected; shatter or Glass+impulse passes
+    # alrmGlassBreak: quiet shatter and dish/silverware clinks rejected; loud shatter or Glass+impact passes
+    quiet_shatter = score_yamnet_alarms(
+        _scores(**{str(AUDIOSET_SHATTER): 0.70, str(AUDIOSET_GLASS): 0.50}), rms=0.002, peak=0.01
+    )
+    assert quiet_shatter["alrmGlassBreak"] == 0.0
     dish_clink = score_yamnet_alarms(
         _scores(**{str(AUDIOSET_GLASS): 0.75, str(AUDIOSET_SHATTER): 0.05}), rms=0.01, peak=0.05
     )
     assert dish_clink["alrmGlassBreak"] < 0.20
+    sharp_cutlery_clink = score_yamnet_alarms(
+        _scores(**{str(AUDIOSET_GLASS): 0.75, str(AUDIOSET_SHATTER): 0.04}), rms=0.02, peak=0.22
+    )
+    assert sharp_cutlery_clink["alrmGlassBreak"] == 0.0
     shatter = score_yamnet_alarms(_scores(**{str(AUDIOSET_SHATTER): 0.62}), rms=0.03, peak=0.12)
     assert shatter["alrmGlassBreak"] >= 0.60
     glass_impulse = score_yamnet_alarms(
         _scores(**{str(AUDIOSET_GLASS): 0.65, str(AUDIOSET_SHATTER): 0.12}), rms=0.05, peak=0.35
     )
     assert glass_impulse["alrmGlassBreak"] >= 0.55
+    glass_shatter_combo = score_yamnet_alarms(
+        _scores(**{str(AUDIOSET_GLASS): 0.55, str(AUDIOSET_SHATTER): 0.15}), rms=0.035, peak=0.28
+    )
+    assert glass_shatter_combo["alrmGlassBreak"] >= 0.50
+    # Stronger shatter evidence must never lower a qualifying glass-impact score (monotonicity)
+    below_shatter = score_yamnet_alarms(
+        _scores(**{str(AUDIOSET_GLASS): 0.80, str(AUDIOSET_SHATTER): 0.19}), rms=0.05, peak=0.36
+    )
+    above_shatter = score_yamnet_alarms(
+        _scores(**{str(AUDIOSET_GLASS): 0.80, str(AUDIOSET_SHATTER): 0.21}), rms=0.05, peak=0.36
+    )
+    assert above_shatter["alrmGlassBreak"] >= below_shatter["alrmGlassBreak"] >= 0.75
 
     with pytest.raises(ValueError, match="Expected 521"):
         score_yamnet_alarms(np.zeros(10, dtype=np.float32))
@@ -1678,6 +1710,7 @@ def test_config_audio_alarms_and_flv_timeout_defaults_and_env(tmp_path: Path, mo
         5000,
     )
     assert ap.audio_alarms_max_event_seconds == 90.0
+    assert ap.audio_alarms_min_dbfs == -42.0
     assert ap.audio_alarms_model_dir == str(cfg.state_dir / "models" / "yamnet")
     assert ap.flv_audio_header_timeout == 15.0
 
@@ -1692,6 +1725,7 @@ def test_config_audio_alarms_and_flv_timeout_defaults_and_env(tmp_path: Path, mo
         "AIPORT_AUDIO_ALARMS_HANGOVER_MS": "4000",
         "AIPORT_AUDIO_ALARMS_COOLDOWN_MS": "8000",
         "AIPORT_AUDIO_ALARMS_MAX_EVENT_SECONDS": "120",
+        "AIPORT_AUDIO_ALARMS_MIN_DBFS": "-38.0",
         "AIPORT_FLV_AUDIO_HEADER_TIMEOUT": "20.5",
     }
     for key, val in env.items():
@@ -1707,6 +1741,7 @@ def test_config_audio_alarms_and_flv_timeout_defaults_and_env(tmp_path: Path, mo
         8000,
     )
     assert ap.audio_alarms_max_event_seconds == 120.0
+    assert ap.audio_alarms_min_dbfs == -38.0
     assert ap.flv_audio_header_timeout == 20.5
 
 
@@ -1719,6 +1754,8 @@ def test_config_audio_alarms_and_flv_timeout_defaults_and_env(tmp_path: Path, mo
         ("audio_alarms_hangover_ms", 50),
         ("audio_alarms_cooldown_ms", -1),
         ("audio_alarms_max_event_seconds", 1.0),
+        ("audio_alarms_min_dbfs", -91.0),
+        ("audio_alarms_min_dbfs", 0.5),
         ("flv_audio_header_timeout", 1.0),
         ("flv_audio_header_timeout", 200.0),
     ],
@@ -1730,3 +1767,203 @@ def test_config_rejects_out_of_range_audio_alarms_and_flv_timeout(
     setattr(cfg.aiport, field, value)
     with pytest.raises(ValueError, match=field):
         cfg.resolve_defaults()
+
+
+def test_audio_event_tracker_noise_floor_blocks_quiet_triggers_and_lets_hangover_close():
+    tracker = AudioEventTracker(
+        CAM,
+        speak_min_dbfs=-45.0,
+        alarm_min_dbfs=-42.0,
+        alarm_hangover_ms=1000,
+    )
+    t = 10_000
+    # -50 dBFS speech (rms ~0.003) and -54 dBFS glass break / bark (rms ~0.002) never enter
+    for _ in range(30):
+        t += FRAME_MS
+        assert tracker.update_speech(0.95, 0.003, wall_ms=t, stream_ms=t, mono_ms=t) == []
+    for _ in range(5):
+        t += 480
+        assert (
+            tracker.update_alarms(
+                {"alrmBark": 0.95, "alrmGlassBreak": 0.95},
+                0.002,
+                wall_ms=t,
+                stream_ms=t,
+                mono_ms=t,
+            )
+            == []
+        )
+    assert not tracker.active
+
+    # Above floor -> enters normally, then closes via hangover if RMS drops below floor
+    t += 480
+    ev = tracker.update_alarms({"alrmGlassBreak": 0.85}, 0.08, wall_ms=t, stream_ms=t, mono_ms=t)
+    assert len(ev) == 1 and ev[0]["alrmGlassBreak"] == "enter"
+    leaves: list[dict[str, Any]] = []
+    for _ in range(5):
+        t += 480
+        leaves += tracker.update_alarms(
+            {"alrmGlassBreak": 0.90}, 0.002, wall_ms=t, stream_ms=t, mono_ms=t
+        )
+        if leaves:
+            break
+    assert len(leaves) == 1 and leaves[0]["alrmGlassBreak"] == "leave"
+    assert not tracker.active
+
+
+async def test_silero_vad_skips_onnx_on_silent_batch_when_gated(tmp_path: Path):
+    model_dir = tmp_path / "vad_gated"
+    sha = _write_model(model_dir)
+    session = _FakeSession()
+    det = SileroVadDetector(
+        model_dir=model_dir,
+        auto_download=False,
+        min_dbfs=-45.0,
+        sha256=sha,
+        session_factory=lambda _p: session,
+    )
+    await det.prepare()
+    stream = SileroVadStreamState()
+
+    # Fresh dormant stream skips ONNX immediately on quiet audio (-54 dBFS)
+    quiet_2 = np.full(WINDOW_SAMPLES * 2, 0.002, dtype=np.float32)
+    probs_init, rms_init = await det.process(stream, quiet_2)
+    assert probs_init.tolist() == [0.0, 0.0]
+    assert rms_init[0] == pytest.approx(0.002, rel=1e-3)
+    assert len(session.calls) == 0 and det.frames_inferred == 0
+
+    # Loud batch wakes ONNX and mutates RNN state
+    loud = np.full(WINDOW_SAMPLES * 2, 0.2, dtype=np.float32)
+    probs, _ = await det.process(stream, loud)
+    assert probs.tolist() == [1.0, 1.0] and len(session.calls) == 2 and det.frames_inferred == 2
+    assert float(stream.state.mean()) == 2.0
+
+    # Brief quiet gap (< SILERO_SILENCE_SKIP_FRAMES) keeps carrying state through ONNX
+    probs_gap, _ = await det.process(stream, quiet_2)
+    assert len(probs_gap) == 2 and len(session.calls) == 4 and det.frames_inferred == 4
+    assert float(stream.state.mean()) == 4.0
+
+    # Sustained silence reaching SILERO_SILENCE_SKIP_FRAMES resets RNN state and skips further ONNX
+    remaining = SILERO_SILENCE_SKIP_FRAMES - 2
+    quiet_tail = np.full(WINDOW_SAMPLES * (remaining + 4), 0.002, dtype=np.float32)
+    probs_tail, _ = await det.process(stream, quiet_tail)
+    assert len(session.calls) == 2 + SILERO_SILENCE_SKIP_FRAMES
+    assert det.frames_inferred == 2 + SILERO_SILENCE_SKIP_FRAMES
+    assert probs_tail[-4:].tolist() == [0.0, 0.0, 0.0, 0.0]
+    assert float(stream.state.mean()) == 0.0
+
+    # Subsequent all-quiet batch hits the fast path with zero ONNX calls
+    probs_dormant, _ = await det.process(stream, quiet_2)
+    assert probs_dormant.tolist() == [0.0, 0.0]
+    assert len(session.calls) == 2 + SILERO_SILENCE_SKIP_FRAMES
+
+
+async def test_silero_vad_quiet_gap_is_batch_boundary_invariant(tmp_path: Path):
+    model_dir = tmp_path / "vad_invariance"
+    sha = _write_model(model_dir)
+
+    class _StatefulSession(_FakeSession):
+        def run(self, _names, feeds):
+            state = feeds["state"]
+            x = feeds["input"]
+            # Output depends nonlinearly on carried recurrent state and current frame
+            next_state = state * 0.9 + float(np.mean(np.abs(x)))
+            prob = float(np.clip(next_state.mean(), 0.0, 1.0))
+            self.calls.append((x.copy(), state.copy()))
+            return [np.array([[prob]], dtype=np.float32), next_state.astype(np.float32)]
+
+    det_a = SileroVadDetector(
+        model_dir=model_dir,
+        auto_download=False,
+        min_dbfs=-45.0,
+        sha256=sha,
+        session_factory=lambda _p: _StatefulSession(),
+    )
+    det_b = SileroVadDetector(
+        model_dir=model_dir,
+        auto_download=False,
+        min_dbfs=-45.0,
+        sha256=sha,
+        session_factory=lambda _p: _StatefulSession(),
+    )
+    await det_a.prepare()
+    await det_b.prepare()
+
+    loud_4 = np.full(WINDOW_SAMPLES * 4, 0.25, dtype=np.float32)
+    quiet_8 = np.full(WINDOW_SAMPLES * 8, 0.002, dtype=np.float32)
+    quiet_40 = np.full(WINDOW_SAMPLES * 40, 0.002, dtype=np.float32)
+    pcm = np.concatenate([loud_4, quiet_8, loud_4, quiet_40, loud_4])
+
+    # Partition A: 8-frame batches (puts quiet_8 in one batch)
+    stream_a = SileroVadStreamState()
+    out_a = []
+    for pos in range(0, len(pcm), WINDOW_SAMPLES * 8):
+        p, _ = await det_a.process(stream_a, pcm[pos : pos + WINDOW_SAMPLES * 8])
+        out_a.append(p)
+
+    # Partition B: shifted batches (4 frames first, then 8-frame batches, splitting quiet_8 across batches)
+    stream_b = SileroVadStreamState()
+    out_b = []
+    p0, _ = await det_b.process(stream_b, pcm[: WINDOW_SAMPLES * 4])
+    out_b.append(p0)
+    for pos in range(WINDOW_SAMPLES * 4, len(pcm), WINDOW_SAMPLES * 8):
+        p, _ = await det_b.process(stream_b, pcm[pos : pos + WINDOW_SAMPLES * 8])
+        out_b.append(p)
+
+    probs_a = np.concatenate(out_a)
+    probs_b = np.concatenate(out_b)
+    assert np.allclose(probs_a, probs_b, atol=1e-7)
+    assert np.allclose(stream_a.state, stream_b.state, atol=1e-7)
+    assert np.allclose(stream_a.context, stream_b.context, atol=1e-7)
+    assert det_a.frames_inferred == det_b.frames_inferred
+
+
+async def test_yamnet_skips_onnx_on_silent_windows_and_handles_mixed_bursts(tmp_path: Path):
+    model_dir = tmp_path / "yamnet_gated"
+    sha = _write_yamnet_model(model_dir)
+    session = _FakeYamnetSession(input_rank=1, active_idx=AUDIOSET_BARK)
+    clf = YamnetAudioClassifier(
+        model_dir=model_dir,
+        auto_download=False,
+        min_dbfs=-42.0,
+        sha256=sha,
+        session_factory=lambda _p: session,
+    )
+    await clf.prepare()
+    stream = YamnetStreamState()
+
+    # Silent window (-54 dBFS) skips ONNX and returns all-zero alarm scores with true RMS
+    silent = np.full(YAMNET_WINDOW_SAMPLES, 0.002, dtype=np.float32)
+    res_silent = await clf.process(stream, silent)
+    assert len(res_silent) == 1
+    scores_s, rms_s, _ = res_silent[0]
+    assert all(v == 0.0 for v in scores_s.values())
+    assert rms_s == pytest.approx(0.002, rel=1e-3)
+    assert len(session.calls) == 0 and clf.windows_inferred == 0
+
+    # Mixed burst: 1st window silent, 2nd window loud -> only the loud window invokes ONNX
+    stream.reset()
+    mixed = np.concatenate(
+        [
+            np.full(YAMNET_WINDOW_SAMPLES, 0.001, dtype=np.float32),
+            np.full(YAMNET_HOP_SAMPLES, 0.25, dtype=np.float32),
+        ]
+    )
+    res_mixed = await clf.process(stream, mixed)
+    assert len(res_mixed) == 2
+    assert all(v == 0.0 for v in res_mixed[0][0].values())
+    assert res_mixed[1][0]["alrmBark"] == pytest.approx(0.88)
+    assert len(session.calls) == 1 and clf.windows_inferred == 1
+
+    # Disabling gate with -90 dBFS runs ONNX even on pure zeros
+    clf_ungated = YamnetAudioClassifier(
+        model_dir=model_dir,
+        auto_download=False,
+        min_dbfs=-90.0,
+        sha256=sha,
+        session_factory=lambda _p: session,
+    )
+    await clf_ungated.prepare()
+    stream.reset()
+    await clf_ungated.process(stream, np.zeros(YAMNET_WINDOW_SAMPLES, dtype=np.float32))
+    assert len(session.calls) == 2 and clf_ungated.windows_inferred == 1

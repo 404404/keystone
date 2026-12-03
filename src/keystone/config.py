@@ -253,6 +253,10 @@ class WebConfig:
 MIN_ANALYZE_WIDTH = 320
 
 
+DEFAULT_AUDIO_VAD_MIN_DBFS = -45.0
+DEFAULT_AUDIO_ALARMS_MIN_DBFS = -42.0
+
+
 @dataclass
 class AiPortConfig:
     enabled: bool = False
@@ -285,6 +289,7 @@ class AiPortConfig:
     audio_vad_min_speech_ms: int = 600
     audio_vad_hangover_ms: int = 2000
     audio_vad_max_event_seconds: float = 90.0
+    audio_vad_min_dbfs: float = DEFAULT_AUDIO_VAD_MIN_DBFS
     # Smart Audio alarm classification (the other 8 Protect alrm* types) via Apache-2.0 YAMNet ONNX.
     # Lazy-loaded only when Protect enables at least one non-speech audio alarm on an audio camera.
     audio_alarms_enabled: bool = True
@@ -296,6 +301,7 @@ class AiPortConfig:
     audio_alarms_hangover_ms: int = 3500
     audio_alarms_cooldown_ms: int = 5000
     audio_alarms_max_event_seconds: float = 90.0
+    audio_alarms_min_dbfs: float = DEFAULT_AUDIO_ALARMS_MIN_DBFS
     # Initial FLV audio header wait before falling back to video-only (retried on later reconnects).
     flv_audio_header_timeout: float = 15.0
     # Package detection (Protect "package" + "packageMaincam") via Apache-2.0 D-FINE Small
@@ -485,6 +491,9 @@ class Config:
         ap.audio_vad_max_event_seconds = float(ap.audio_vad_max_event_seconds)
         if not 5.0 <= ap.audio_vad_max_event_seconds <= 3600.0:
             raise ValueError("aiport.audio_vad_max_event_seconds must be between 5 and 3600")
+        ap.audio_vad_min_dbfs = float(ap.audio_vad_min_dbfs)
+        if not -90.0 <= ap.audio_vad_min_dbfs <= 0.0:
+            raise ValueError("aiport.audio_vad_min_dbfs must be between -90 and 0")
         ap.audio_alarms_threads = int(ap.audio_alarms_threads)
         if not 1 <= ap.audio_alarms_threads <= 16:
             raise ValueError("aiport.audio_alarms_threads must be between 1 and 16")
@@ -503,6 +512,9 @@ class Config:
         ap.audio_alarms_max_event_seconds = float(ap.audio_alarms_max_event_seconds)
         if not 5.0 <= ap.audio_alarms_max_event_seconds <= 3600.0:
             raise ValueError("aiport.audio_alarms_max_event_seconds must be between 5 and 3600")
+        ap.audio_alarms_min_dbfs = float(ap.audio_alarms_min_dbfs)
+        if not -90.0 <= ap.audio_alarms_min_dbfs <= 0.0:
+            raise ValueError("aiport.audio_alarms_min_dbfs must be between -90 and 0")
         ap.flv_audio_header_timeout = float(ap.flv_audio_header_timeout)
         if not 2.0 <= ap.flv_audio_header_timeout <= 120.0:
             raise ValueError("aiport.flv_audio_header_timeout must be between 2 and 120")
@@ -705,6 +717,7 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("AIPORT_AUDIO_VAD_MIN_SPEECH_MS", cfg.aiport, "audio_vad_min_speech_ms", int),
         ("AIPORT_AUDIO_VAD_HANGOVER_MS", cfg.aiport, "audio_vad_hangover_ms", int),
         ("AIPORT_AUDIO_VAD_MAX_EVENT_SECONDS", cfg.aiport, "audio_vad_max_event_seconds", float),
+        ("AIPORT_AUDIO_VAD_MIN_DBFS", cfg.aiport, "audio_vad_min_dbfs", float),
         ("AIPORT_AUDIO_ALARMS_ENABLED", cfg.aiport, "audio_alarms_enabled", _as_bool),
         ("AIPORT_AUDIO_ALARMS_MODEL_DIR", cfg.aiport, "audio_alarms_model_dir", str),
         ("AIPORT_AUDIO_ALARMS_AUTO_DOWNLOAD", cfg.aiport, "audio_alarms_auto_download", _as_bool),
@@ -719,6 +732,7 @@ def load_config(config_path: str | Path | None = None) -> Config:
             "audio_alarms_max_event_seconds",
             float,
         ),
+        ("AIPORT_AUDIO_ALARMS_MIN_DBFS", cfg.aiport, "audio_alarms_min_dbfs", float),
         ("AIPORT_FLV_AUDIO_HEADER_TIMEOUT", cfg.aiport, "flv_audio_header_timeout", float),
         ("AIPORT_PACKAGE_ENABLED", cfg.aiport, "package_enabled", _as_bool),
         ("AIPORT_PACKAGE_QUANTIZATION", cfg.aiport, "package_quantization", str),
