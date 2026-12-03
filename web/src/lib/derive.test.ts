@@ -299,3 +299,36 @@ describe("model health", () => {
     expect(modelsFor("control", inference)).toEqual([])
   })
 })
+
+describe("GPU watchdog", () => {
+  const accel = (gpuWatchdog: NonNullable<KeystoneStatus["acceleration"]>["gpuWatchdog"]) =>
+    detectAcceleration({ acceleration: { provider: "openvino", openvinoDevice: "GPU", gpuWatchdog } })
+
+  it("stays quiet while the GPU is healthy", () => {
+    const view = accel({ restartOnLoss: true, suspended: false, recentRestarts: 0 })
+    expect(view).toMatchObject({ label: "OpenVINO · GPU", hardware: true })
+    expect(view.warning).toBeUndefined()
+    expect(view.note).toBeUndefined()
+  })
+
+  it("notes recent recovery restarts", () => {
+    expect(accel({ restartOnLoss: true, recentRestarts: 1, windowMinutes: 30 }).note).toBe(
+      "Restarted 1 time in the last 30 min to recover a lost GPU.",
+    )
+  })
+
+  it("warns and relabels when the GPU is suspended", () => {
+    const view = accel({ restartOnLoss: true, suspended: true, suspendedAfterRestarts: 3, recentRestarts: 3, windowMinutes: 30 })
+    expect(view).toMatchObject({ label: "CPU · GPU suspended", detail: "Running on CPU", hardware: false })
+    expect(view.warning).toContain("lost 3 times within 30 min")
+    // Still explains the suspension after those restarts age out of the rolling window.
+    const later = accel({ restartOnLoss: true, suspended: true, suspendedAfterRestarts: 3, recentRestarts: 0, windowMinutes: 30 })
+    expect(later.warning).toContain("lost 3 times within 30 min")
+  })
+
+  it("warns when the GPU was lost with automatic restart off", () => {
+    const view = accel({ restartOnLoss: false, lossDetectedAt: 1, lossModel: "face:scrfd_2.5g" })
+    expect(view.warning).toContain("first seen in face:scrfd_2.5g")
+    expect(view.warning).toContain("acceleration.restart_on_gpu_loss")
+  })
+})
