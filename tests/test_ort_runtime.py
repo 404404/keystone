@@ -845,12 +845,19 @@ def test_build_analyzer_ffmpeg_args_with_and_without_vaapi():
         vaapi_device="/dev/dri/renderD128",
     )
     i_idx = hw.index("-i")
-    assert hw[i_idx - 4 : i_idx] == [
+    assert hw[i_idx - 6 : i_idx] == [
         "-hwaccel",
         "vaapi",
         "-hwaccel_device",
         "/dev/dri/renderD128",
+        "-hwaccel_output_format",
+        "vaapi",
     ]
+    vf = hw[hw.index("-vf") + 1]
+    assert "scale_vaapi=w='trunc(min(iw,960)/2)*2':h=-2:format=nv12,hwdownload,format=nv12" in vf
+    sw_vf = sw[sw.index("-vf") + 1]
+    assert "scale_vaapi" not in sw_vf
+    assert "scale=w='trunc(min(iw,960)/2)*2':h=-2" in sw_vf
 
 
 class _FakeDetector:
@@ -1019,6 +1026,41 @@ async def test_aiport_vaapi_exception_with_zero_frames_falls_back(
     assert "-hwaccel" not in captured_cmds[1]
     assert cam.vaapi_disabled is True
     assert "disabling VA-API" in caplog.text
+
+
+async def test_aiport_vaapi_filter_missing_falls_back_to_software(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.device.advertise_ip = "127.0.0.1"
+    cfg.aiport.enabled = True
+    cfg.acceleration.ffmpeg_hwaccel = "auto"
+    cfg.acceleration.ffmpeg_device = "/dev/dri/renderD128"
+    cfg.resolve_defaults()
+
+    monkeypatch.setattr(aiport_mod, "probe_vaapi_device", lambda dev: dev == "/dev/dri/renderD128")
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="CAM_FILTER", stream_url="rtsp://127.0.0.1/s1")
+    cam.tracker = SmartDetectTracker(device_id="CAM_FILTER", snapshots=SnapshotRingBuffer())
+    svc._cameras["CAM_FILTER"] = cam
+
+    captured_cmds: list[tuple[str, ...]] = []
+    frame = _make_jpeg()
+
+    async def fake_exec(*args: str, **_kwargs: Any) -> _FakeProc:
+        captured_cmds.append(args)
+        if len(captured_cmds) == 1:
+            return _FakeProc([], returncode=1, stderr=[b"No such filter: 'scale_vaapi'\n"])
+        svc._cameras.pop("CAM_FILTER", None)
+        return _FakeProc([frame], returncode=0)
+
+    monkeypatch.setattr("keystone.aiport.asyncio.create_subprocess_exec", fake_exec)
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=5)
+
+    assert cam.vaapi_disabled is True
+    assert len(captured_cmds) == 2
+    assert "scale_vaapi" in captured_cmds[0][captured_cmds[0].index("-vf") + 1]
+    assert "scale_vaapi" not in captured_cmds[1][captured_cmds[1].index("-vf") + 1]
 
 
 def test_clip_embedder_falls_back_to_cpu_when_openvino_outputs_non_finite(

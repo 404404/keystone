@@ -175,20 +175,30 @@ _NETWORK_FAILURE = re.compile(
     re.IGNORECASE,
 )
 _HARDWARE_FAILURE = re.compile(
-    r"va-?api|hwaccel|renderd|\bihd|libva|device creation failed|impossible to convert between the formats",
+    r"va-?api|hwaccel|hwdownload|renderd|\bihd|libva|device creation failed|"
+    r"no such filter|error reinitializing filters|impossible to convert between the formats",
     re.IGNORECASE,
 )
 
 
-def analyzer_video_filter(detect_fps: float, max_width: int) -> str:
+def analyzer_video_filter(detect_fps: float, max_width: int, *, vaapi: bool = False) -> str:
     """ffmpeg -vf chain for the detector sampler: cap width at max_width, never upscale.
 
     Height is derived (-2 keeps aspect ratio and an even height). Detector boxes, zone tests and
     snapshot crops all work in normalized 0..1 / 0..1000 coordinates of whatever frame size this
     produces, so lowering the cap only reduces decode/scale/JPEG CPU and snapshot resolution.
+
+    When ``vaapi=True``, frames stay on GPU surfaces through ``fps`` and ``scale_vaapi`` so only
+    the downscaled ``detect_fps`` frames are copied to system RAM instead of downloading every
+    full-resolution decoded frame before dropping 90%+ of them.
     """
     width = max(2, int(max_width))
     width -= width % 2
+    if vaapi:
+        return (
+            f"fps={detect_fps},scale_vaapi=w='trunc(min(iw,{width})/2)*2':h=-2:format=nv12,"
+            "hwdownload,format=nv12"
+        )
     return f"fps={detect_fps},scale=w='trunc(min(iw,{width})/2)*2':h=-2"
 
 
@@ -200,7 +210,7 @@ def build_analyzer_ffmpeg_args(
     analyze_max_width: int,
     vaapi_device: str | None = None,
 ) -> list[str]:
-    """Build the AI Port analyzer ffmpeg command (with optional VA-API hardware decode)."""
+    """Build the AI Port analyzer ffmpeg command (with optional VA-API hardware decode & scale)."""
     args = [
         ffmpeg_path,
         "-nostdin",
@@ -211,14 +221,23 @@ def build_analyzer_ffmpeg_args(
         "tcp",
     ]
     if vaapi_device:
-        args.extend(["-hwaccel", "vaapi", "-hwaccel_device", vaapi_device])
+        args.extend(
+            [
+                "-hwaccel",
+                "vaapi",
+                "-hwaccel_device",
+                vaapi_device,
+                "-hwaccel_output_format",
+                "vaapi",
+            ]
+        )
     args.extend(
         [
             "-i",
             stream_url,
             "-an",
             "-vf",
-            analyzer_video_filter(detect_fps, analyze_max_width),
+            analyzer_video_filter(detect_fps, analyze_max_width, vaapi=bool(vaapi_device)),
             "-q:v",
             "4",
             "-f",
@@ -1473,6 +1492,16 @@ class AiPortService:
                     cam.tracker.set_loiter_zones(list(cam.loiter_zones))
         return payload
 
+    def _camera_from_uri(self, uri: str) -> PairedCameraState | None:
+        """Match a paired camera device ID appearing as a standalone token in the URI path/query."""
+        parsed = urlsplit(uri)
+        target = f"{parsed.path}?{parsed.query}".upper()
+        for cid, cam in self._cameras.items():
+            key = cid.upper()
+            if key and re.search(rf"(?<![A-Z0-9]){re.escape(key)}(?![A-Z0-9])", target):
+                return cam
+        return None
+
     async def _handle_get_request(self, payload: dict[str, Any]) -> dict[str, Any]:
         what = str(payload.get("what") or "")
         uri = str(payload.get("uri") or "")
@@ -1486,8 +1515,8 @@ class AiPortService:
         if filename:
             jpeg_bytes = self.snapshots.get(filename)
         else:
-            cam = self._cameras.get(dev_id)
-            if not dev_id and what == "snapshot":
+            cam = self._cameras.get(dev_id) if dev_id else self._camera_from_uri(uri)
+            if cam is None and not dev_id and what in {"snapshot", "smartDetectZoneSnapshot"}:
                 cam = next((c for c in self._cameras.values() if c.latest_frame), None)
             if cam is not None:
                 if what == "snapshot" and payload.get("quality") == "max":

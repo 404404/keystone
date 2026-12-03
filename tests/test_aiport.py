@@ -1177,3 +1177,239 @@ async def test_max_snapshot_failed_capture_does_not_upload_cached_thumbnail(tmp_
     )
     assert reply["statusCode"] == 404
     upload.assert_not_awaited()
+
+
+async def test_get_request_smart_detect_zone_snapshot_fallback_and_uri_matching(
+    tmp_path, monkeypatch
+):
+    from keystone.aiport import PairedCameraState
+
+    svc, cam1 = _analyzer_camera(tmp_path)
+    cam1.latest_frame = _make_jpeg("red")
+    cam2 = PairedCameraState(device_id="AABBCCDDEEFF", stream_url="rtsp://127.0.0.1/s2")
+    svc._cameras[cam2.device_id] = cam2
+    upload = AsyncMock()
+    monkeypatch.setattr(svc, "_upload_snapshot", upload)
+
+    # Empty filename + empty deviceID with generic URI falls back to a camera with latest_frame
+    reply = await svc._handle_get_request(
+        {
+            "what": "smartDetectZoneSnapshot",
+            "filename": "",
+            "deviceID": "",
+            "uri": "https://192.0.2.1:7442/internal/zone-snapshot",
+        }
+    )
+    assert reply["statusCode"] == 200
+    assert upload.await_args.args[1] == cam1.latest_frame
+
+    # URI naming cam2 (which has no frame yet) returns 404 instead of leaking cam1's frame
+    upload.reset_mock()
+    miss = await svc._handle_get_request(
+        {
+            "what": "smartDetectZoneSnapshot",
+            "filename": "",
+            "deviceID": "",
+            "uri": "https://192.0.2.1:7442/internal/camera/aabbccddeeff/snapshot",
+        }
+    )
+    assert miss["statusCode"] == 404
+    upload.assert_not_awaited()
+
+    # Once cam2 has a frame, URI matching selects cam2 specifically over cam1
+    cam2.latest_frame = _make_jpeg("blue")
+    hit = await svc._handle_get_request(
+        {
+            "what": "smartDetectZoneSnapshot",
+            "filename": "",
+            "deviceID": "",
+            "uri": "https://192.0.2.1:7442/internal/camera/aabbccddeeff/snapshot",
+        }
+    )
+    assert hit["statusCode"] == 200
+    assert upload.await_args.args[1] == cam2.latest_frame
+
+
+async def _start_discard_ingest_server() -> tuple[asyncio.Server, int]:
+    async def _discard(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while await reader.read(8192):
+                pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(_discard, "127.0.0.1", 0)
+    return server, server.sockets[0].getsockname()[1]
+
+
+async def test_flv_relay_stop_logs_no_warning_and_keeps_error_clean(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    import logging
+
+    from keystone.aiport_flv import FlvStreamRelay, build_flv_tag
+
+    avc_seq = bytes.fromhex("170000000001640028ffe100046764002801000468ee06e0")
+    keyframe = b"\x17\x01\x00\x00\x00\x00\x00\x00\x04\x65\x88\x84\x21"
+    fake_ffmpeg = tmp_path / "fake_stop_ffmpeg.py"
+    fake_ffmpeg.write_text(
+        "\n".join(
+            [
+                f"#!{sys.executable}",
+                "import sys, time",
+                f"avc = {build_flv_tag(0x09, avc_seq, 0, extended=False)!r}",
+                f"kf = {build_flv_tag(0x09, keyframe, 100, extended=False)!r}",
+                "out = sys.stdout.buffer",
+                "out.write(b'FLV\\x01\\x01\\x00\\x00\\x00\\x09\\x00\\x00\\x00\\x00' + avc + kf)",
+                "out.flush()",
+                "time.sleep(30)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    fake_ffmpeg.chmod(0o755)
+
+    server, port = await _start_discard_ingest_server()
+    relay = FlvStreamRelay(
+        ffmpeg_path=str(fake_ffmpeg),
+        device_id="CAM_STOP",
+        rtsp_url="rtsp://127.0.0.1/s",
+        destination=f"tcp://127.0.0.1:{port}",
+        stream_name="STOP_0",
+        include_audio=False,
+    )
+    try:
+        with caplog.at_level(logging.WARNING, logger="keystone.aiport_flv"):
+            relay.start()
+            for _ in range(60):
+                if relay._stream_established:
+                    break
+                await asyncio.sleep(0.05)
+            assert relay._stream_established is True
+            caplog.clear()
+            await relay.stop()
+
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert relay.last_error is None
+        assert relay.restarts == 0
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+async def test_flv_relay_resets_backoff_throttles_outage_and_captures_redacted_stderr(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    import logging
+
+    import keystone.aiport_flv as flv_mod
+    from keystone.aiport_flv import FlvStreamRelay
+
+    relay = FlvStreamRelay(
+        ffmpeg_path="/usr/bin/ffmpeg",
+        device_id="CAM_OUTAGE",
+        rtsp_url="rtsp://user:secret@192.0.2.10/stream",
+        destination="tcp://127.0.0.1:7550",
+        stream_name="OUTAGE_0",
+        include_audio=False,
+    )
+
+    sleeps: list[float] = []
+    now = 1000.0
+    monkeypatch.setattr(flv_mod.time, "monotonic", lambda: now)
+
+    async def fake_sleep(delay: float) -> None:
+        nonlocal now
+        sleeps.append(delay)
+        now += delay
+        if len(sleeps) >= 6:
+            relay._stopped = True
+
+    monkeypatch.setattr(flv_mod.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(flv_mod, "_OUTAGE_WARN_INTERVAL_SECONDS", 20.0)
+
+    attempt = 0
+
+    async def fake_stream_once() -> None:
+        nonlocal attempt
+        attempt += 1
+        if attempt <= 3:
+            # Repeated identical errors with changing ffmpeg pointer addresses and credentials
+            relay._last_stderr = flv_mod.redact_credentials(
+                f"[rtsp @ 0x55a{attempt:04x}] Connection refused rtsp://user:secret@192.0.2.10/stream"
+            )
+            raise asyncio.IncompleteReadError(b"", 13)
+        if attempt == 4:
+            # Outage exceeds _OUTAGE_WARN_INTERVAL_SECONDS -> triggers periodic summary warning
+            nonlocal now
+            now += 25.0
+            relay._last_stderr = flv_mod.redact_credentials(
+                "[rtsp @ 0x55a9999] Connection refused rtsp://user:secret@192.0.2.10/stream"
+            )
+            raise asyncio.IncompleteReadError(b"", 13)
+        if attempt == 5:
+            # Healthy stream establishes media, then later drops -> backoff must reset to 1.0!
+            relay._stream_established = True
+            relay._consecutive_failures = 0
+            raise asyncio.IncompleteReadError(b"", 11)
+        relay._last_stderr = "503 Service Unavailable"
+        raise asyncio.IncompleteReadError(b"", 13)
+
+    monkeypatch.setattr(relay, "_stream_once", fake_stream_once)
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport_flv"):
+        await relay._run_loop()
+
+    # Backoff grew 1 -> 2 -> 4 -> 8 -> 15? Check: attempt 1->sleep 1, 2->sleep 2, 3->sleep 4,
+    # 4->sleep 8, 5 (established then dropped!)->resets backoff to 1.0 before sleeping, 6->sleep 2.0
+    assert sleeps == [1.0, 2.0, 4.0, 8.0, 1.0, 2.0]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    # Attempt 1 warns; attempts 2 & 3 throttled; attempt 4 warns after interval;
+    # attempt 5 warns after established stream dropped; attempt 6 warns because stderr changed.
+    assert len(warnings) == 4
+    assert "user:***@192.0.2.10" in warnings[0]
+    assert "secret" not in " ".join(warnings)
+    assert "4 consecutive failures" in warnings[1]
+    assert "503 Service Unavailable" in warnings[3]
+
+
+async def test_flv_relay_subprocess_stderr_attached_and_redacted(tmp_path: Path):
+    from keystone.aiport_flv import FlvStreamRelay
+
+    fake_ffmpeg = tmp_path / "fake_fail_ffmpeg.py"
+    fake_ffmpeg.write_text(
+        "\n".join(
+            [
+                f"#!{sys.executable}",
+                "import sys",
+                "sys.stderr.write('rtsp://camuser:topsecret@192.0.2.5/live: 503 Service Unavailable\\n')",
+                "sys.stderr.flush()",
+                "sys.exit(1)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    fake_ffmpeg.chmod(0o755)
+
+    server, port = await _start_discard_ingest_server()
+    relay = FlvStreamRelay(
+        ffmpeg_path=str(fake_ffmpeg),
+        device_id="CAM_STDERR",
+        rtsp_url="rtsp://camuser:topsecret@192.0.2.5/live",
+        destination=f"tcp://127.0.0.1:{port}",
+        stream_name="STDERR_0",
+        include_audio=False,
+    )
+    try:
+        relay.start()
+        for _ in range(60):
+            if relay.restarts >= 1 and relay.last_error:
+                break
+            await asyncio.sleep(0.05)
+        assert relay.last_error is not None
+        assert "503 Service Unavailable" in relay.last_error
+        assert "camuser:***@192.0.2.5" in relay.last_error
+        assert "topsecret" not in relay.last_error
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()

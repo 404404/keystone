@@ -10,6 +10,7 @@ import re
 import ssl
 import struct
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlsplit
@@ -23,6 +24,8 @@ _CRED_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _TOKEN_QS_RE = re.compile(r"([?&]token=)[^&\s'\"]+", re.IGNORECASE)
+_HEX_ADDR_RE = re.compile(r"0x[0-9a-f]+", re.IGNORECASE)
+_OUTAGE_WARN_INTERVAL_SECONDS = 300.0
 
 
 def redact_credentials(text: str) -> str:
@@ -308,6 +311,9 @@ class FlvStreamRelay:
         self._task: asyncio.Task[None] | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._stopped = False
+        self._stream_established = False
+        self._last_stderr = ""
+        self._consecutive_failures = 0
 
         self.running = False
         self.last_stream_clock_ms = 0
@@ -502,6 +508,9 @@ class FlvStreamRelay:
         if self._task is not None and not self._task.done():
             return
         self._stopped = False
+        self._stream_established = False
+        self._last_stderr = ""
+        self._consecutive_failures = 0
         self._use_audio = self.include_audio
         self._audio_timeout_strikes = 0
         self._next_audio_retry_mono = 0.0
@@ -511,15 +520,17 @@ class FlvStreamRelay:
         self._stopped = True
         for sink in list(self._sinks.values()):
             self._teardown_sink_nowait(sink)
+        task = self._task
+        self._task = None
+        if task is not None:
+            task.cancel()
         proc = self._proc
         if proc is not None and proc.returncode is None:
             with contextlib.suppress(ProcessLookupError):
                 proc.terminate()
-        if self._task is not None:
-            self._task.cancel()
+        if task is not None:
             with contextlib.suppress(asyncio.CancelledError):
-                await self._task
-            self._task = None
+                await task
         await terminate_process(proc)
         self._proc = None
         await self._reset_all_sinks()
@@ -528,6 +539,8 @@ class FlvStreamRelay:
     async def _run_loop(self) -> None:
         backoff = 1.0
         just_fell_back_to_video = False
+        last_warn_mono = 0.0
+        last_warn_key = ""
         while not self._stopped:
             if not self._sinks:
                 self.running = False
@@ -546,12 +559,19 @@ class FlvStreamRelay:
                     self.stream_name or ",".join(self._sinks),
                 )
             just_fell_back_to_video = False
+            self._stream_established = False
+            self._last_stderr = ""
+            delay = 1.0
             try:
                 await self._stream_once()
                 backoff = 1.0
+                self._consecutive_failures = 0
+                last_warn_key = ""
             except asyncio.CancelledError:
                 raise
             except _AudioHeaderTimeoutError:
+                if self._stopped:
+                    break
                 self._use_audio = False
                 just_fell_back_to_video = True
                 self._audio_timeout_strikes += 1
@@ -572,22 +592,61 @@ class FlvStreamRelay:
                     self.stream_name or ",".join(self._sinks),
                     retry_wait,
                 )
-                backoff = 0.5
+                delay = 0.5
+                backoff = 1.0
             except Exception as exc:
-                self.last_error = redact_credentials(f"{type(exc).__name__}: {exc}")
-                LOG.warning(
-                    "FLV relay for %s (%s) interrupted (%s); retrying in %.0fs",
-                    self.device_id,
-                    self.stream_name or ",".join(self._sinks),
-                    self.last_error,
-                    backoff,
-                )
+                if self._stopped:
+                    break
+                if self._stream_established:
+                    # Streaming succeeded before this drop; start reconnect backoff fresh.
+                    backoff = 1.0
+                    self._consecutive_failures = 0
+                    last_warn_key = ""
+                delay = backoff
                 backoff = min(15.0, backoff * 2)
+                detail = f"{type(exc).__name__}: {exc}"
+                if self._last_stderr:
+                    detail = f"{detail} (ffmpeg: {self._last_stderr})"
+                self.last_error = redact_credentials(detail)
+                self._consecutive_failures += 1
+                error_key = _HEX_ADDR_RE.sub("0x", self.last_error)
+                now_mono = time.monotonic()
+                should_warn = (
+                    self._consecutive_failures == 1
+                    or error_key != last_warn_key
+                    or (now_mono - last_warn_mono) >= _OUTAGE_WARN_INTERVAL_SECONDS
+                )
+                if should_warn:
+                    suffix = (
+                        f" ({self._consecutive_failures} consecutive failures)"
+                        if self._consecutive_failures > 1
+                        else ""
+                    )
+                    LOG.warning(
+                        "FLV relay for %s (%s) interrupted (%s)%s; retrying in %.0fs",
+                        self.device_id,
+                        self.stream_name or ",".join(self._sinks),
+                        self.last_error,
+                        suffix,
+                        delay,
+                    )
+                    last_warn_mono = now_mono
+                    last_warn_key = error_key
+                else:
+                    LOG.debug(
+                        "FLV relay for %s (%s) still interrupted (%s; attempt %d); retrying in %.0fs",
+                        self.device_id,
+                        self.stream_name or ",".join(self._sinks),
+                        self.last_error,
+                        self._consecutive_failures,
+                        delay,
+                    )
             finally:
                 self.running = False
-                self.restarts += 1
+                if not self._stopped:
+                    self.restarts += 1
             if not self._stopped:
-                await asyncio.sleep(backoff)
+                await asyncio.sleep(delay)
 
     async def _write_to_sink(self, sink: _FlvChannelSink, data: bytes, *, flush: bool = False) -> bool:
         writer = sink.writer
@@ -710,7 +769,8 @@ class FlvStreamRelay:
         )
         self._proc = proc
         assert proc.stdout is not None
-        stderr_task = asyncio.create_task(self._drain_stderr(proc))
+        stderr_lines: deque[str] = deque(maxlen=5)
+        stderr_task = asyncio.create_task(self._drain_stderr(proc, stderr_lines))
         try:
             # Read 9-byte FLV header + 4-byte PreviousTagSize0; set Protect extendedFormat bit (0x02)
             header_timeout = (
@@ -795,6 +855,16 @@ class FlvStreamRelay:
                 wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
 
                 if tag_type in (_FLV_VIDEO, _FLV_AUDIO):
+                    if not self._stream_established:
+                        self._stream_established = True
+                        if self._consecutive_failures > 0:
+                            LOG.info(
+                                "FLV relay for %s (%s) recovered after %d failed attempt(s)",
+                                self.device_id,
+                                self.stream_name or ",".join(self._sinks),
+                                self._consecutive_failures,
+                            )
+                            self._consecutive_failures = 0
                     self.last_stream_clock_ms = ts_ms
                     self.last_wall_clock_ms = wall_ms
 
@@ -849,14 +919,26 @@ class FlvStreamRelay:
                         gop_tags = []
                         gop_bytes = 0
         finally:
-            stderr_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await stderr_task
             await terminate_process(proc)
             self._proc = None
+            if self._stopped:
+                stderr_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await stderr_task
+            else:
+                try:
+                    await asyncio.wait_for(stderr_task, timeout=0.2)
+                except TimeoutError:
+                    stderr_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await stderr_task
+                if stderr_lines:
+                    self._last_stderr = stderr_lines[-1]
             await self._reset_all_sinks()
 
-    async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
+    async def _drain_stderr(
+        self, proc: asyncio.subprocess.Process, tail: deque[str]
+    ) -> None:
         if proc.stderr is None:
             return
         while True:
@@ -865,4 +947,6 @@ class FlvStreamRelay:
                 return
             text = redact_credentials(line.decode("utf-8", errors="replace").strip())
             if text:
-                LOG.debug("ffmpeg[%s]: %s", self.device_id, text[:240])
+                clipped = text[:240]
+                tail.append(clipped)
+                LOG.debug("ffmpeg[%s]: %s", self.device_id, clipped)
