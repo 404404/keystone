@@ -447,19 +447,45 @@ def first_voiced_sample(audio: np.ndarray, start: int = 0, threshold: float = SI
     return None if not hits.size else start + int(hits[0]) * _RMS_FRAME
 
 
-def _prepare_audio(audio: np.ndarray) -> tuple[np.ndarray, int]:
-    """Remove DC and rumble, trim quiet ends, and return the original clip offset in samples."""
+def _activity_threshold(rms: np.ndarray) -> float:
+    """Adaptive voice-activity floor that adapts above steady indoor/outdoor ambient hum.
+
+    Indoor cameras commonly sit at -56..-48 dBFS ambient room hum, which exceeds the static
+    -60 dBFS ``SILENCE_RMS`` floor. When the clip contains distinct speech peaks above a
+    steady background floor, raise the gate to 2.5x the 20th-percentile ambient floor
+    (bounded so continuous-speech clips and quiet whispers are never erased).
+    """
+    if not rms.size:
+        return SILENCE_RMS
+    peak = float(rms.max())
+    floor = float(np.percentile(rms, 20))
+    if peak > floor * 2.5:
+        ambient_gate = min(floor, 0.015) * 2.5
+        return max(SILENCE_RMS, min(ambient_gate, peak * 0.35))
+    return SILENCE_RMS
+
+
+def _prepare_audio_with_threshold(audio: np.ndarray) -> tuple[np.ndarray, int, float]:
+    """Remove DC/rumble, trim quiet ends above ambient noise floor, and return offset + gate."""
     if not audio.size:
-        return audio, 0
+        return audio, 0, SILENCE_RMS
     centered = audio - np.float32(audio.mean(dtype=np.float64))
     delta = np.diff(centered, prepend=centered[:1])
-    filtered = np.convolve(delta, _HP_DECAY, mode="full")[:audio.size]
-    active = np.flatnonzero(_frame_rms(filtered) >= SILENCE_RMS)
+    filtered = np.convolve(delta, _HP_DECAY, mode="full")[: audio.size]
+    rms = _frame_rms(filtered)
+    threshold = _activity_threshold(rms)
+    active = np.flatnonzero(rms >= threshold)
     if not active.size:
-        return filtered[:0], 0
+        return filtered[:0], 0, threshold
     start = max(0, int(active[0]) * _RMS_FRAME - _TRIM_PAD)
     end = (int(active[-1]) + 1) * _RMS_FRAME + _TRIM_PAD
-    return filtered[start:end], start
+    return filtered[start:end], start, threshold
+
+
+def _prepare_audio(audio: np.ndarray) -> tuple[np.ndarray, int]:
+    """Remove DC and rumble, trim quiet ends, and return the original clip offset in samples."""
+    trimmed, start, _ = _prepare_audio_with_threshold(audio)
+    return trimmed, start
 
 
 def _normalize_window(window: np.ndarray) -> np.ndarray:
@@ -610,12 +636,12 @@ class WhisperOnnxTranscriber:
             if self.quantization != "fp16" or "outer scope value being returned directly" not in str(exc):
                 raise
             LOG.warning(
-                "Whisper %s fp16 merged decoder rejected (%s). Trying pinned int8 CPU decoder.",
+                "Whisper %s fp16 merged decoder rejected (%s). Trying pinned fp32 CPU decoder.",
                 self.model, exc,
             )
-            _, rel = whisper_model_files("int8")
+            _, rel = whisper_model_files("fp32")
             self._decoder, self.decoder_provider = self._load_cpu_decoder(self._ensure_file(rel), threads)
-            self.decoder_quantization = "int8"
+            self.decoder_quantization = "fp32"
         self._tokenizer = Tokenizer.from_file(str(self.model_dir / "tokenizer.json"))
         gen = json.loads((self.model_dir / "generation_config.json").read_text(encoding="utf-8"))
         self._init_vocab(gen)
@@ -723,13 +749,13 @@ class WhisperOnnxTranscriber:
     def _transcribe_sync(self, audio: np.ndarray) -> list[SttSegment]:
         with self._run_lock:
             max_samples = int(max(1.0, float(self.config.max_audio_seconds)) * SAMPLE_RATE)
-            audio, clip_offset = _prepare_audio(audio[:max_samples])
+            audio, clip_offset, activity_threshold = _prepare_audio_with_threshold(audio[:max_samples])
             total = audio.shape[0]
             segments: list[SttSegment] = []
             seek = 0
             language = (self.config.language or "").strip().lower()
             while seek < total:
-                voiced = first_voiced_sample(audio, seek)
+                voiced = first_voiced_sample(audio, seek, threshold=activity_threshold)
                 if voiced is None:
                     break
                 # Start windows just before the first audible sound: Whisper otherwise anchors
@@ -764,7 +790,9 @@ class WhisperOnnxTranscriber:
                     and single_end is not None
                     and SAMPLE_RATE // 2 <= single_end < window_samples - SAMPLE_RATE // 2
                 ):
-                    after = first_voiced_sample(window, single_end + SAMPLE_RATE // 4)
+                    after = first_voiced_sample(
+                        window, single_end + SAMPLE_RATE // 4, threshold=activity_threshold
+                    )
                     if after is not None:
                         consumed = single_end  # audible speech left in the window: resume there
                 if consumed is None or consumed <= 0 or skip:

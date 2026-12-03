@@ -468,6 +468,46 @@ def test_camera_audio_filters_before_gain_and_keeps_clip_time():
     assert np.max(np.abs(loud)) < 0.95
 
 
+def test_adaptive_noise_floor_trims_indoor_room_hum_and_skips_re_window(monkeypatch):
+    sr = stt_mod.SAMPLE_RATE
+    rng = np.random.default_rng(7)
+    # Simulate an indoor kitchen clip: 2.5s of -55 dBFS hum, 1.5s of -20 dBFS speech, 4.0s of -55 dBFS hum.
+    hum_amp = 0.0018
+    lead = (rng.standard_normal(int(2.5 * sr)) * hum_amp).astype(np.float32)
+    t = np.arange(int(1.5 * sr), dtype=np.float32) / sr
+    speech = (0.14 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+    tail = (rng.standard_normal(int(4.0 * sr)) * hum_amp).astype(np.float32)
+    clip = np.concatenate([lead, speech, tail])
+
+    trimmed, offset, gate = stt_mod._prepare_audio_with_threshold(clip)
+    assert gate > stt_mod.SILENCE_RMS * 2.5
+    # Both leading and trailing room hum are trimmed (keeping ~0.25s padding on each side).
+    assert 2.1 * sr <= offset <= 2.4 * sr
+    assert 1.8 * sr <= trimmed.size <= 2.2 * sr
+
+    # And _transcribe_sync must NOT run a second window on trailing room hum after speech ends.
+    tr = WhisperOnnxTranscriber(SttConfig(language="en"))
+    tr._n_mels = 80
+    tr._encoder = Mock()
+    tr._encoder.run.return_value = [np.zeros(1)]
+    monkeypatch.setattr(tr, "_decode_window", lambda *_: ([], -0.3, 0.05))
+    monkeypatch.setattr(
+        tr,
+        "_split_segments",
+        lambda tokens, off, samples: (
+            [SttSegment(round(off * 1000), round(off * 1000) + 1500, "Hello there.")],
+            None,
+            int(1.6 * sr),
+        ),
+    )
+    # Pad extra trailing room hum onto the clip so single_end < window_samples - 0.5s
+    long_clip = np.concatenate([lead, speech, tail, tail])
+    segs = tr._transcribe_sync(long_clip)
+    assert len(segs) == 1
+    assert segs[0].text == "Hello there."
+    assert tr._encoder.run.call_count == 1
+
+
 def test_onnx_transcript_preserves_trim_offset_and_drops_noise_segments(monkeypatch):
     t = WhisperOnnxTranscriber(SttConfig(language="en"))
     t._n_mels = 80
@@ -729,9 +769,9 @@ def test_rejected_fp16_decoder_retries_only_decoder(tmp_path, monkeypatch):
     assert [(c.args[0].name, c.kwargs["allow_openvino"]) for c in create.call_args_list] == [
         ("encoder_model_fp16.onnx", True),
         ("decoder_model_merged_fp16.onnx", False),
-        ("decoder_model_merged_int8.onnx", False),
+        ("decoder_model_merged.onnx", False),
     ]
-    assert t.status()["decoderQuantization"] == "int8"
+    assert t.status()["decoderQuantization"] == "fp32"
     assert t.status()["encoderProvider"] == "OpenVINOExecutionProvider(GPU)"
 
 
