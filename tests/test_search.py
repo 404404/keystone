@@ -60,6 +60,19 @@ NOW_3PM = ms("2026-12-02 15:00")
         ("Monday through Wednesday", "11-30 00:00", "12-02 18:00"),
         ("a couple hours ago", "12-02 15:30", "12-02 16:30"),
         ("half an hour ago", "12-02 17:20", "12-02 17:40"),
+        ("from 2-5pm", "12-02 14:00", "12-02 17:00"),
+        ("between 10:30-11:30 am", "12-02 10:30", "12-02 11:30"),
+        ("between 2:30-5:30 pm", "12-02 14:30", "12-02 17:30"),
+        ("between 11:30 and 2pm", "12-02 11:30", "12-02 14:00"),
+        ("between 0:30 and 2pm", "12-02 00:30", "12-02 14:00"),
+        ("on 1st of December", "12-01 00:00", "12-02 00:00"),
+        ("during Nov 28", "11-28 00:00", "11-29 00:00"),
+        ("on Sept. 5, 2026", "09-05 00:00", "09-06 00:00"),
+        ("on 28/11/2026", "11-28 00:00", "11-29 00:00"),
+        ("on 28/11", "11-28 00:00", "11-29 00:00"),
+        ("at 02:15:39 yesterday", "12-01 02:10", "12-01 02:20"),
+        ("yesterday from 11-2am", "12-01 23:00", "12-02 02:00"),
+        ("half a day ago", "12-02 05:30", "12-02 06:30"),
     ],
 )
 def test_visual_and_local_window(phrase, start, end):
@@ -89,6 +102,41 @@ def test_protected_visual_compounds_not_eaten_as_time():
     r3 = parse_time_window("night vision deer yesterday", NOW, TZ.key)
     assert r3["visualQuery"] == "night vision deer"
     assert (r3["startTime"], r3["endTime"]) == (ms("2026-12-01 00:00"), ms("2026-12-02 00:00"))
+
+    # Unconsumed hyphenated tokens keep their original surface form verbatim.
+    r4 = parse_time_window("person in t-shirt 2-5pm", NOW, TZ.key)
+    assert r4 == {"visualQuery": "person in t-shirt 2-5pm"}
+
+    # Leap day without explicit year rolls back to the most recent leap year.
+    r5 = parse_time_window("deer on Feb 29", NOW, TZ.key)
+    assert r5["visualQuery"] == "deer"
+    assert (r5["startTime"], r5["endTime"]) == (
+        ms("2024-02-29 00:00"),
+        ms("2024-03-01 00:00"),
+    )
+
+    # Month shifts clamp day-of-month cleanly (e.g., March 31 - 1 month -> Feb 28).
+    mar31 = ms("2026-03-31 12:00")
+    r6 = parse_time_window("deer last month", mar31, TZ.key)
+    assert r6["visualQuery"] == "deer"
+    assert (r6["startTime"], r6["endTime"]) == (ms("2026-02-28 12:00"), mar31)
+
+    # Possessive day/span names keep their time bounds and leave non-temporal possessives intact.
+    r7 = parse_time_window("yesterday's deliveries", NOW, TZ.key)
+    assert r7["visualQuery"] == "deliveries"
+    assert (r7["startTime"], r7["endTime"]) == (ms("2026-12-01 00:00"), ms("2026-12-02 00:00"))
+
+    r8 = parse_time_window("last night\u2019s delivery van", NOW, TZ.key)
+    assert r8["visualQuery"] == "delivery van"
+    assert r8["timeTag"] == "last_night"
+
+    r9 = parse_time_window("person in May's yard", NOW, TZ.key)
+    assert r9 == {"visualQuery": "person in May's yard"}
+
+    # Clause punctuation stops compound-noun protection from joining across clauses.
+    r10 = parse_time_window("person last night, lights off", NOW, TZ.key)
+    assert r10["timeTag"] == "last_night"
+    assert r10["visualQuery"] == "person lights off"
 
 
 def test_dst_day_and_elapsed_duration():
@@ -126,6 +174,13 @@ def test_extract_query_chunks():
     assert extract_query_chunks("plumber walking up driveway") == ["plumber", "driveway"]
     assert extract_query_chunks("raccoon or hawk") == ["raccoon", "hawk"]
     assert extract_query_chunks("man getting out of red car") == ["man", "red car"]
+    assert extract_query_chunks("person walking in front of the garage") == ["person", "garage"]
+    assert extract_query_chunks("car parked next to a white fence") == ["car", "white fence"]
+    assert extract_query_chunks("dog running out of the yard") == ["dog", "yard"]
+    assert extract_query_chunks("person getting mail") == ["person getting mail"]
+    assert extract_query_chunks("plumber and/or hawk") == ["plumber", "hawk"]
+    assert extract_query_chunks('person "wearing a hat"') == ["person", "hat"]
+    assert extract_query_chunks("raccoon (or hawk)") == ["raccoon", "hawk"]
 
 
 async def test_nl_parse_wire_and_embedding_input():
