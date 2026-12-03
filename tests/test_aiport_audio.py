@@ -7,6 +7,7 @@ import hashlib
 import os
 import stat
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -25,17 +26,32 @@ from keystone.aiport_audio import (
     AUDIOSET_BABY_CRY,
     AUDIOSET_BARK,
     AUDIOSET_BEEP,
+    AUDIOSET_BLENDER,
+    AUDIOSET_BREAKING,
     AUDIOSET_CAR_ALARM,
+    AUDIOSET_CHINK_CLINK,
     AUDIOSET_CIVIL_SIREN,
+    AUDIOSET_COUGH,
+    AUDIOSET_CUTLERY,
+    AUDIOSET_DISHES,
     AUDIOSET_DOG,
     AUDIOSET_FIRE_ALARM,
     AUDIOSET_FIRE_ENGINE_SIREN,
     AUDIOSET_GLASS,
+    AUDIOSET_LAUGHTER,
+    AUDIOSET_MICROWAVE,
+    AUDIOSET_MUSIC,
     AUDIOSET_POLICE_SIREN,
     AUDIOSET_SHATTER,
+    AUDIOSET_SINK,
     AUDIOSET_SIREN,
+    AUDIOSET_SMASH_CRASH,
     AUDIOSET_SMOKE_ALARM,
+    AUDIOSET_SPEECH,
+    AUDIOSET_THUMP,
+    AUDIOSET_VACUUM,
     AUDIOSET_VEHICLE_HORN,
+    AUDIOSET_WATER_TAP,
     CONTEXT_SAMPLES,
     FRAME_MS,
     SILERO_SILENCE_SKIP_FRAMES,
@@ -58,6 +74,7 @@ from keystone.aiport_audio import (
     dbfs_to_rms,
     ensure_silero_vad_model,
     ensure_yamnet_model,
+    format_yamnet_diagnostics,
     parse_audio_events_settings,
     pcm_s16le_to_float32,
     rms_to_dbfs,
@@ -941,47 +958,74 @@ def test_build_smart_audio_payload_multi_states():
         )
 
 
-def _scores(**by_index: float) -> np.ndarray:
+def _scores(by_index: Mapping[int, float]) -> np.ndarray:
     arr = np.zeros(YAMNET_NUM_CLASSES, dtype=np.float32)
-    for idx_str, val in by_index.items():
-        arr[int(idx_str)] = float(val)
+    for idx, val in by_index.items():
+        arr[idx] = float(val)
     return arr
 
 
 def test_score_yamnet_alarms_maps_all_8_classes_and_guards():
-    # alrmBark: Bark (70) + light Dog (69) corroboration, but Dog alone must not trigger
-    dog_only = score_yamnet_alarms(_scores(**{str(AUDIOSET_DOG): 0.90, str(AUDIOSET_BARK): 0.04}))
+    # alrmBark: Bark (70) + light Dog (69) corroboration, but Dog alone or cough/speech confounder must not trigger
+    dog_only = score_yamnet_alarms(_scores({AUDIOSET_DOG: 0.90, AUDIOSET_BARK: 0.04}))
     assert dog_only["alrmBark"] == pytest.approx(0.04)
-    bark_corrob = score_yamnet_alarms(
-        _scores(**{str(AUDIOSET_DOG): 0.60, str(AUDIOSET_BARK): 0.30})
+    bark_corrob = score_yamnet_alarms(_scores({AUDIOSET_DOG: 0.60, AUDIOSET_BARK: 0.40}))
+    assert bark_corrob["alrmBark"] == pytest.approx(0.49)
+    cough_false_bark = score_yamnet_alarms(_scores({AUDIOSET_BARK: 0.45, AUDIOSET_COUGH: 0.70}))
+    assert cough_false_bark["alrmBark"] == 0.0
+    thump_false_bark = score_yamnet_alarms(_scores({AUDIOSET_BARK: 0.42, AUDIOSET_THUMP: 0.55}))
+    assert thump_false_bark["alrmBark"] == 0.0
+    loud_real_bark_over_speech = score_yamnet_alarms(
+        _scores({AUDIOSET_BARK: 0.72, AUDIOSET_SPEECH: 0.80})
     )
-    assert bark_corrob["alrmBark"] == pytest.approx(0.42)
+    assert loud_real_bark_over_speech["alrmBark"] == pytest.approx(0.72)
 
-    # alrmBabyCry: Baby cry (20)
-    baby = score_yamnet_alarms(_scores(**{str(AUDIOSET_BABY_CRY): 0.72}))
+    # alrmBabyCry: Baby cry (20), suppressed when adult speech/laughter dominates
+    baby = score_yamnet_alarms(_scores({AUDIOSET_BABY_CRY: 0.72}))
     assert baby["alrmBabyCry"] == pytest.approx(0.72)
+    laugh_false_cry = score_yamnet_alarms(
+        _scores({AUDIOSET_BABY_CRY: 0.45, AUDIOSET_LAUGHTER: 0.70})
+    )
+    assert laugh_false_cry["alrmBabyCry"] == 0.0
 
-    # alrmSmoke: Smoke detector (393) and Fire alarm (394)
-    smoke = score_yamnet_alarms(_scores(**{str(AUDIOSET_SMOKE_ALARM): 0.80, str(AUDIOSET_BEEP): 0.25}))
+    # alrmSmoke: Smoke detector (393) and Fire alarm (394), suppressed when microwave dominates
+    smoke = score_yamnet_alarms(_scores({AUDIOSET_SMOKE_ALARM: 0.80, AUDIOSET_BEEP: 0.25}))
     assert smoke["alrmSmoke"] == pytest.approx(0.80)
     assert smoke["alrmCmonx"] == 0.0  # prefer alrmSmoke when stronger on same window
-    fire = score_yamnet_alarms(_scores(**{str(AUDIOSET_FIRE_ALARM): 0.65}))
+    fire = score_yamnet_alarms(_scores({AUDIOSET_FIRE_ALARM: 0.65}))
     assert fire["alrmSmoke"] == pytest.approx(0.65)
+    microwave_smoke = score_yamnet_alarms(
+        _scores({AUDIOSET_SMOKE_ALARM: 0.45, AUDIOSET_MICROWAVE: 0.65})
+    )
+    assert microwave_smoke["alrmSmoke"] == 0.0
+    # Suppressing smoke under music must not unmask alrmCmonx via generic Alarm
+    music_suppressed_smoke = score_yamnet_alarms(
+        _scores(
+            {
+                AUDIOSET_SMOKE_ALARM: 0.64,
+                AUDIOSET_ALARM: 0.64,
+                AUDIOSET_BEEP: 0.62,
+                AUDIOSET_MUSIC: 0.80,
+            }
+        )
+    )
+    assert music_suppressed_smoke["alrmSmoke"] == 0.0
+    assert music_suppressed_smoke["alrmCmonx"] == 0.0
 
     # alrmCmonx: brief microwave beep stays below conservative 0.65 threshold; strong CO/alarm beep passes
-    microwave = score_yamnet_alarms(_scores(**{str(AUDIOSET_BEEP): 0.70}))
+    microwave = score_yamnet_alarms(_scores({AUDIOSET_BEEP: 0.70}))
     assert microwave["alrmCmonx"] < 0.65
-    co_beep = score_yamnet_alarms(
-        _scores(**{str(AUDIOSET_BEEP): 0.78, str(AUDIOSET_SMOKE_ALARM): 0.45})
+    microwave_dom = score_yamnet_alarms(
+        _scores({AUDIOSET_BEEP: 0.60, AUDIOSET_ALARM: 0.50, AUDIOSET_MICROWAVE: 0.75})
     )
+    assert microwave_dom["alrmCmonx"] == 0.0
+    co_beep = score_yamnet_alarms(_scores({AUDIOSET_BEEP: 0.78, AUDIOSET_SMOKE_ALARM: 0.45}))
     assert co_beep["alrmCmonx"] >= 0.65
-    co_both_strong = score_yamnet_alarms(
-        _scores(**{str(AUDIOSET_BEEP): 0.72, str(AUDIOSET_SMOKE_ALARM): 0.80})
-    )
+    co_both_strong = score_yamnet_alarms(_scores({AUDIOSET_BEEP: 0.72, AUDIOSET_SMOKE_ALARM: 0.80}))
     assert co_both_strong["alrmSmoke"] == pytest.approx(0.80)
     assert co_both_strong["alrmCmonx"] >= 0.65
 
-    # alrmSiren: all 5 siren classes
+    # alrmSiren: all 5 siren classes; suppressed when kitchen appliances/music dominate
     for idx in (
         AUDIOSET_POLICE_SIREN,
         AUDIOSET_AMBULANCE_SIREN,
@@ -989,64 +1033,130 @@ def test_score_yamnet_alarms_maps_all_8_classes_and_guards():
         AUDIOSET_SIREN,
         AUDIOSET_CIVIL_SIREN,
     ):
-        res = score_yamnet_alarms(_scores(**{str(idx): 0.68}))
+        res = score_yamnet_alarms(_scores({idx: 0.68}))
         assert res["alrmSiren"] == pytest.approx(0.68)
+    blender_siren = score_yamnet_alarms(_scores({AUDIOSET_SIREN: 0.48, AUDIOSET_BLENDER: 0.70}))
+    assert blender_siren["alrmSiren"] == 0.0
+    vacuum_siren = score_yamnet_alarms(_scores({AUDIOSET_SIREN: 0.42, AUDIOSET_VACUUM: 0.60}))
+    assert vacuum_siren["alrmSiren"] == 0.0
+    music_siren = score_yamnet_alarms(_scores({AUDIOSET_SIREN: 0.45, AUDIOSET_MUSIC: 0.80}))
+    assert music_siren["alrmSiren"] == 0.0
 
-    # alrmBurglar: Car alarm (304) and Alarm (382), suppressed when dominated by smoke or siren
-    car_alrm = score_yamnet_alarms(_scores(**{str(AUDIOSET_CAR_ALARM): 0.74}))
+    # alrmBurglar: Car alarm (304) and Alarm (382), suppressed when dominated by smoke, siren, or microwave
+    car_alrm = score_yamnet_alarms(_scores({AUDIOSET_CAR_ALARM: 0.74}))
     assert car_alrm["alrmBurglar"] == pytest.approx(0.74)
-    generic_alrm = score_yamnet_alarms(_scores(**{str(AUDIOSET_ALARM): 0.62}))
+    generic_alrm = score_yamnet_alarms(_scores({AUDIOSET_ALARM: 0.62}))
     assert generic_alrm["alrmBurglar"] == pytest.approx(0.62)
-    smoke_dom = score_yamnet_alarms(
-        _scores(**{str(AUDIOSET_SMOKE_ALARM): 0.75, str(AUDIOSET_ALARM): 0.55})
-    )
+    smoke_dom = score_yamnet_alarms(_scores({AUDIOSET_SMOKE_ALARM: 0.75, AUDIOSET_ALARM: 0.55}))
     assert smoke_dom["alrmSmoke"] == pytest.approx(0.75)
     assert smoke_dom["alrmBurglar"] == 0.0
-    siren_dom = score_yamnet_alarms(
-        _scores(**{str(AUDIOSET_SIREN): 0.70, str(AUDIOSET_ALARM): 0.60})
-    )
+    siren_dom = score_yamnet_alarms(_scores({AUDIOSET_SIREN: 0.70, AUDIOSET_ALARM: 0.60}))
     assert siren_dom["alrmSiren"] == pytest.approx(0.70)
     assert siren_dom["alrmBurglar"] == 0.0
+    microwave_alrm = score_yamnet_alarms(_scores({AUDIOSET_ALARM: 0.50, AUDIOSET_MICROWAVE: 0.65}))
+    assert microwave_alrm["alrmBurglar"] == 0.0
+    # Suppressing siren under blender/music must not unmask weaker generic Alarm or Car alarm
+    blender_suppressed_siren = score_yamnet_alarms(
+        _scores({AUDIOSET_BLENDER: 0.80, AUDIOSET_SIREN: 0.60, AUDIOSET_ALARM: 0.55})
+    )
+    assert blender_suppressed_siren["alrmSiren"] == 0.0
+    assert blender_suppressed_siren["alrmBurglar"] == 0.0
+    music_suppressed_siren = score_yamnet_alarms(
+        _scores({AUDIOSET_MUSIC: 0.70, AUDIOSET_SIREN: 0.60, AUDIOSET_CAR_ALARM: 0.55})
+    )
+    assert music_suppressed_siren["alrmSiren"] == 0.0
+    assert music_suppressed_siren["alrmBurglar"] == 0.0
 
     # alrmCarHorn: Vehicle horn (302) and Air horn (312)
-    assert score_yamnet_alarms(_scores(**{str(AUDIOSET_VEHICLE_HORN): 0.61}))[
+    assert score_yamnet_alarms(_scores({AUDIOSET_VEHICLE_HORN: 0.61}))[
         "alrmCarHorn"
     ] == pytest.approx(0.61)
-    assert score_yamnet_alarms(_scores(**{str(AUDIOSET_AIR_HORN): 0.73}))[
+    assert score_yamnet_alarms(_scores({AUDIOSET_AIR_HORN: 0.73}))[
         "alrmCarHorn"
     ] == pytest.approx(0.73)
 
-    # alrmGlassBreak: quiet shatter and dish/silverware clinks rejected; loud shatter or Glass+impact passes
+    # alrmGlassBreak: quiet shatter, Glass-alone mug/counter impacts, and kitchen dish/clink/sink
+    # confounders are rejected; genuine loud shatter or Glass + Breaking/Smash passes monotonically.
     quiet_shatter = score_yamnet_alarms(
-        _scores(**{str(AUDIOSET_SHATTER): 0.70, str(AUDIOSET_GLASS): 0.50}), rms=0.002, peak=0.01
+        _scores({AUDIOSET_SHATTER: 0.70, AUDIOSET_GLASS: 0.50}), rms=0.002, peak=0.01
     )
     assert quiet_shatter["alrmGlassBreak"] == 0.0
-    dish_clink = score_yamnet_alarms(
-        _scores(**{str(AUDIOSET_GLASS): 0.75, str(AUDIOSET_SHATTER): 0.05}), rms=0.01, peak=0.05
+    loud_mug_on_counter = score_yamnet_alarms(
+        _scores({AUDIOSET_GLASS: 0.85, AUDIOSET_SHATTER: 0.05}), rms=0.12, peak=0.65
     )
-    assert dish_clink["alrmGlassBreak"] < 0.20
-    sharp_cutlery_clink = score_yamnet_alarms(
-        _scores(**{str(AUDIOSET_GLASS): 0.75, str(AUDIOSET_SHATTER): 0.04}), rms=0.02, peak=0.22
+    assert loud_mug_on_counter["alrmGlassBreak"] == 0.0
+    kitchen_dishes_clatter = score_yamnet_alarms(
+        _scores(
+            {
+                AUDIOSET_GLASS: 0.75,
+                AUDIOSET_SHATTER: 0.38,
+                AUDIOSET_DISHES: 0.55,
+                AUDIOSET_CUTLERY: 0.40,
+            }
+        ),
+        rms=0.10,
+        peak=0.50,
     )
-    assert sharp_cutlery_clink["alrmGlassBreak"] == 0.0
-    shatter = score_yamnet_alarms(_scores(**{str(AUDIOSET_SHATTER): 0.62}), rms=0.03, peak=0.12)
+    assert kitchen_dishes_clatter["alrmGlassBreak"] == 0.0
+    clinking_glasses = score_yamnet_alarms(
+        _scores(
+            {
+                AUDIOSET_GLASS: 0.85,
+                AUDIOSET_CHINK_CLINK: 0.70,
+                AUDIOSET_SHATTER: 0.25,
+                AUDIOSET_BREAKING: 0.30,
+            }
+        ),
+        rms=0.08,
+        peak=0.45,
+    )
+    assert clinking_glasses["alrmGlassBreak"] == 0.0
+    sink_splash = score_yamnet_alarms(
+        _scores({AUDIOSET_SHATTER: 0.38, AUDIOSET_WATER_TAP: 0.60, AUDIOSET_SINK: 0.50}),
+        rms=0.07,
+        peak=0.30,
+    )
+    assert sink_splash["alrmGlassBreak"] == 0.0
+    speech_clink = score_yamnet_alarms(
+        _scores({AUDIOSET_SPEECH: 0.80, AUDIOSET_SHATTER: 0.40, AUDIOSET_GLASS: 0.60}),
+        rms=0.08,
+        peak=0.40,
+    )
+    assert speech_clink["alrmGlassBreak"] == 0.0
+
+    # Genuine window shatter & loud glass breaking pass default 0.55 threshold
+    shatter = score_yamnet_alarms(_scores({AUDIOSET_SHATTER: 0.62}), rms=0.05, peak=0.30)
     assert shatter["alrmGlassBreak"] >= 0.60
-    glass_impulse = score_yamnet_alarms(
-        _scores(**{str(AUDIOSET_GLASS): 0.65, str(AUDIOSET_SHATTER): 0.12}), rms=0.05, peak=0.35
+    glass_breaking_combo = score_yamnet_alarms(
+        _scores({AUDIOSET_GLASS: 0.65, AUDIOSET_SHATTER: 0.30, AUDIOSET_BREAKING: 0.55}),
+        rms=0.08,
+        peak=0.45,
     )
-    assert glass_impulse["alrmGlassBreak"] >= 0.55
-    glass_shatter_combo = score_yamnet_alarms(
-        _scores(**{str(AUDIOSET_GLASS): 0.55, str(AUDIOSET_SHATTER): 0.15}), rms=0.035, peak=0.28
+    assert glass_breaking_combo["alrmGlassBreak"] >= 0.55
+    glass_broken_in_kitchen = score_yamnet_alarms(
+        _scores(
+            {
+                AUDIOSET_SHATTER: 0.80,
+                AUDIOSET_BREAKING: 0.60,
+                AUDIOSET_GLASS: 0.70,
+                AUDIOSET_DISHES: 0.30,
+            }
+        ),
+        rms=0.15,
+        peak=0.75,
     )
-    assert glass_shatter_combo["alrmGlassBreak"] >= 0.50
-    # Stronger shatter evidence must never lower a qualifying glass-impact score (monotonicity)
-    below_shatter = score_yamnet_alarms(
-        _scores(**{str(AUDIOSET_GLASS): 0.80, str(AUDIOSET_SHATTER): 0.19}), rms=0.05, peak=0.36
-    )
-    above_shatter = score_yamnet_alarms(
-        _scores(**{str(AUDIOSET_GLASS): 0.80, str(AUDIOSET_SHATTER): 0.21}), rms=0.05, peak=0.36
-    )
-    assert above_shatter["alrmGlassBreak"] >= below_shatter["alrmGlassBreak"] >= 0.75
+    assert glass_broken_in_kitchen["alrmGlassBreak"] >= 0.55
+
+    # Monotonicity across internal shatter thresholds (0.20 and 0.35)
+    vals = [
+        score_yamnet_alarms(
+            _scores({AUDIOSET_GLASS: 0.65, AUDIOSET_SMASH_CRASH: 0.50, AUDIOSET_SHATTER: s}),
+            rms=0.08,
+            peak=0.45,
+        )["alrmGlassBreak"]
+        for s in (0.19, 0.21, 0.34, 0.36, 0.60)
+    ]
+    assert vals == sorted(vals) and vals[-1] >= 0.60
 
     with pytest.raises(ValueError, match="Expected 521"):
         score_yamnet_alarms(np.zeros(10, dtype=np.float32))
@@ -1136,12 +1246,15 @@ def test_audio_event_tracker_overlapping_alarms_and_protect_termination():
     _assert_full_9_key_payload(emitted[0], {"alrmSpeak": "enter"}, should_close=False)
     assert emitted[0]["eventId"] == 1
 
-    # 2. Dog barks while speech is active (2 windows) -> alrmBark=enter, alrmSpeak=moving, same eventId
-    t += 480
-    assert (
-        tracker.update_alarms({"alrmBark": 0.8}, 0.3, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t)
-        == []
-    )
+    # 2. Dog barks while speech is active -> alrmBark=enter, alrmSpeak=moving, same eventId
+    for _ in range(tracker.rules["alrmBark"].min_windows - 1):
+        t += 480
+        assert (
+            tracker.update_alarms(
+                {"alrmBark": 0.8}, 0.3, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t
+            )
+            == []
+        )
     t += 480
     bark_enter = tracker.update_alarms(
         {"alrmBark": 0.8}, 0.3, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t
@@ -1184,13 +1297,14 @@ def test_audio_event_tracker_overlapping_alarms_and_protect_termination():
     assert not tracker.active
 
     # 5. Cooldown on alrmBark does not block alrmSiren, which opens eventId=2
-    t += 480
-    assert (
-        tracker.update_alarms(
-            {"alrmBark": 0.9, "alrmSiren": 0.8}, 0.2, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t
+    for _ in range(tracker.rules["alrmSiren"].min_windows - 1):
+        t += 480
+        assert (
+            tracker.update_alarms(
+                {"alrmBark": 0.9, "alrmSiren": 0.8}, 0.2, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t
+            )
+            == []
         )
-        == []
-    )
     t += 480
     siren_ev = tracker.update_alarms(
         {"alrmBark": 0.9, "alrmSiren": 0.8}, 0.2, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t
@@ -1200,8 +1314,9 @@ def test_audio_event_tracker_overlapping_alarms_and_protect_termination():
     assert siren_ev[0]["eventId"] == 2
 
     # 6. Selective flush_leave closes only requested type while keeping others active
-    t += 480
-    tracker.update_alarms({"alrmCarHorn": 0.9}, 0.2, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t)
+    for _ in range(tracker.rules["alrmCarHorn"].min_windows):
+        t += 480
+        tracker.update_alarms({"alrmCarHorn": 0.9}, 0.2, wall_ms=1_000_000 + t, stream_ms=t, mono_ms=t)
     assert tracker.active_alarms == frozenset({"alrmSiren", "alrmCarHorn"})
     partial = tracker.flush_leave(1_000_000 + t, t, t, alarm_types={"alrmCarHorn"})
     assert partial is not None
@@ -1953,6 +2068,9 @@ async def test_yamnet_skips_onnx_on_silent_windows_and_handles_mixed_bursts(tmp_
     assert len(res_mixed) == 2
     assert all(v == 0.0 for v in res_mixed[0][0].values())
     assert res_mixed[1][0]["alrmBark"] == pytest.approx(0.88)
+    assert stream.last_diagnostics[0] == ""
+    assert "peak=0.25" in stream.last_diagnostics[1]
+    assert "Bark:0.88" in stream.last_diagnostics[1]
     assert len(session.calls) == 1 and clf.windows_inferred == 1
 
     # Disabling gate with -90 dBFS runs ONNX even on pure zeros
@@ -1967,3 +2085,105 @@ async def test_yamnet_skips_onnx_on_silent_windows_and_handles_mixed_bursts(tmp_
     stream.reset()
     await clf_ungated.process(stream, np.zeros(YAMNET_WINDOW_SAMPLES, dtype=np.float32))
     assert len(session.calls) == 2 and clf_ungated.windows_inferred == 1
+
+
+def test_format_yamnet_diagnostics_names_known_and_unknown_classes():
+    raw = _scores({AUDIOSET_SHATTER: 0.72, AUDIOSET_GLASS: 0.58, 499: 0.31})
+    diag = format_yamnet_diagnostics(raw, peak=0.45)
+    assert diag == "peak=0.45 top=Shatter:0.72,Glass:0.58,c499:0.31"
+    assert format_yamnet_diagnostics(np.zeros(YAMNET_NUM_CLASSES, dtype=np.float32), peak=0.0) == "peak=0.00"
+
+
+@pytest.mark.parametrize(
+    ("hop_ms", "pulse_start_ms", "pulse_end_ms", "should_trigger"),
+    [
+        # Single <=450 ms pulse spans multiple overlapping 975 ms windows (3 at 480 ms hop,
+        # 10-12 at 100 ms hop) and must NOT trigger any sustained alarm.
+        (480, 800, 1200, False),
+        (100, 800, 1000, False),
+        (100, 800, 1200, False),
+        # Genuine multi-second sound triggers cleanly at both default and fine hops.
+        (480, 500, 2600, True),
+        (100, 500, 2600, True),
+    ],
+)
+async def test_sustained_alarms_ignore_short_overlapping_pulses(
+    tmp_path: Path,
+    hop_ms: int,
+    pulse_start_ms: int,
+    pulse_end_ms: int,
+    should_trigger: bool,
+):
+    model_dir = tmp_path / f"yamnet_{hop_ms}_{pulse_start_ms}_{pulse_end_ms}"
+    sha = _write_yamnet_model(model_dir)
+    clf = YamnetAudioClassifier(
+        model_dir=model_dir,
+        auto_download=False,
+        sha256=sha,
+        session_factory=lambda _p: _FakeYamnetSession(active_idx=AUDIOSET_BARK),
+    )
+    await clf.prepare()
+
+    total_ms = 4000
+    pcm = np.zeros(total_ms * 16, dtype=np.float32)
+    pcm[pulse_start_ms * 16 : pulse_end_ms * 16] = 0.5
+    stream = YamnetStreamState(hop_samples=hop_ms * 16)
+    tracker = AudioEventTracker(CAM, alarm_hop_ms=hop_ms)
+    for alarm_type in ("alrmBark", "alrmBabyCry", "alrmSmoke", "alrmCmonx", "alrmSiren", "alrmBurglar"):
+        assert tracker.rules[alarm_type].min_windows == tracker.rules["alrmBark"].min_windows
+    enters: list[dict[str, Any]] = []
+    for scores, rms, trailing in await clf.process(stream, pcm):
+        t = total_ms - trailing
+        for payload in tracker.update_alarms(
+            scores, rms, wall_ms=t, stream_ms=t, mono_ms=t, hop_ms=hop_ms
+        ):
+            if payload["alrmBark"] == "enter":
+                enters.append(payload)
+    assert bool(enters) is should_trigger
+
+
+async def test_emit_audio_event_logs_diagnostics_only_on_enter(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    import logging
+
+    svc = _service(tmp_path / "diag_log")
+    _capture(svc)
+    cam = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/diag", audio=True)
+    enter_payload = build_smart_audio_payload(
+        device_id=CAM,
+        edge="enter",
+        audio_type="alrmGlassBreak",
+        event_id=1,
+        clock_wall=1_000_000,
+        clock_stream=1000,
+        clock_monotonic=1000,
+        level_db=-18.0,
+    )
+    leave_payload = build_smart_audio_payload(
+        device_id=CAM,
+        edge="leave",
+        audio_type="alrmGlassBreak",
+        event_id=1,
+        clock_wall=1_003_000,
+        clock_stream=4000,
+        clock_monotonic=4000,
+        level_db=-55.0,
+    )
+    with caplog.at_level(logging.INFO, logger="keystone.aiport"):
+        await svc._emit_audio_event(
+            cam,
+            enter_payload,
+            detail="peak=0.45 top=Shatter:0.72,Glass:0.58",
+            alarm_scores={"alrmGlassBreak": 0.72},
+        )
+        await svc._emit_audio_event(
+            cam,
+            leave_payload,
+            detail="peak=0.01 top=c494:0.99",
+            alarm_scores={"alrmGlassBreak": 0.0},
+        )
+    msgs = [r.getMessage() for r in caplog.records if "EventSmartAudio" in r.getMessage()]
+    assert len(msgs) == 2
+    assert "(alrmGlassBreak=0.72 peak=0.45 top=Shatter:0.72,Glass:0.58)" in msgs[0]
+    assert "peak=" not in msgs[1]
