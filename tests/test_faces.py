@@ -12,12 +12,13 @@ from typing import Any
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter
 
 from keystone import face as face_mod
 from keystone.config import Config, FacesConfig
 from keystone.face import (
     ARCFACE_TEMPLATE,
+    FaceAnalyzer,
     FaceDetection,
     FaceEventResult,
     FaceGallery,
@@ -33,6 +34,7 @@ from keystone.face import (
     estimate_similarity_transform,
     estimate_yaw,
     extract_native_identities,
+    face_sharpness,
     invert_affine,
     laplacian_variance,
     select_reference_face,
@@ -134,6 +136,129 @@ def test_laplacian_variance_detects_blur():
     assert laplacian_variance(flat) == 0.0
     assert laplacian_variance(checker) > 1000
     assert laplacian_variance(np.zeros((2, 2))) == 0.0
+
+
+def _synthetic_face_scene(
+    face_size: int,
+    *,
+    blur_sigma: float = 0.0,
+    ox: int | None = None,
+    oy: int | None = None,
+) -> tuple[Image.Image, tuple[float, float, float, float], np.ndarray]:
+    """Render a realistic low-contrast synthetic face onto a canvas."""
+    canvas = max(256, face_size * 2)
+    img = Image.new("RGB", (canvas, canvas), (110, 115, 120))
+    hi = Image.new("RGB", (448, 448), (110, 115, 120))
+    draw = ImageDraw.Draw(hi)
+    draw.ellipse((60, 30, 388, 420), fill=(175, 150, 135))
+    draw.line((120, 178, 182, 174), fill=(95, 82, 75), width=8)
+    draw.line((266, 174, 328, 178), fill=(95, 82, 75), width=8)
+    draw.ellipse((130, 196, 178, 218), fill=(190, 185, 180))
+    draw.ellipse((145, 198, 163, 216), fill=(70, 62, 58))
+    draw.ellipse((270, 196, 318, 218), fill=(190, 185, 180))
+    draw.ellipse((285, 198, 303, 216), fill=(70, 62, 58))
+    draw.ellipse((207, 282, 220, 293), fill=(115, 95, 85))
+    draw.ellipse((228, 282, 241, 293), fill=(115, 95, 85))
+    draw.line((170, 365, 278, 365), fill=(125, 85, 82), width=8)
+
+    patch = hi.resize((face_size, face_size), Image.Resampling.LANCZOS)
+    if blur_sigma > 0:
+        patch = patch.filter(ImageFilter.GaussianBlur(radius=blur_sigma))
+    px = (canvas - face_size) // 2 if ox is None else ox
+    py = (canvas - face_size) // 2 if oy is None else oy
+    img.paste(patch, (px, py))
+    kps = ARCFACE_TEMPLATE * (face_size / 112.0) + np.array([float(px), float(py)])
+    bbox = (
+        px + face_size * 0.14,
+        py + face_size * 0.08,
+        px + face_size * 0.86,
+        py + face_size * 0.92,
+    )
+    return img, bbox, kps
+
+
+def test_face_sharpness_avoids_upscale_collapse_on_small_faces():
+    # A crisp 44 px camera face collapses below min_sharpness=15 when bilinearly upscaled
+    # to 112x112, but native-resolution measurement preserves its true sharpness.
+    img, bbox, kps = _synthetic_face_scene(44, blur_sigma=0.5)
+    aligned = align_face(img, kps)
+    upscaled_var = laplacian_variance(np.asarray(aligned.convert("L"), dtype=np.float32))
+    native_var = face_sharpness(img, bbox)
+    assert upscaled_var < 15.0
+    assert native_var > 50.0
+
+
+def test_face_sharpness_rejects_blurry_and_edge_clipped_faces():
+    blurry_img, blurry_bbox, _ = _synthetic_face_scene(48, blur_sigma=2.5)
+    assert face_sharpness(blurry_img, blurry_bbox) < 15.0
+
+    # A blurry face partially clipped off the frame edge must not score high from
+    # synthetic black border padding.
+    edge_img, edge_bbox, _ = _synthetic_face_scene(48, blur_sigma=2.5, ox=-8, oy=80)
+    assert face_sharpness(edge_img, edge_bbox) < 15.0
+
+
+def test_face_sharpness_downscales_high_res_portraits():
+    # A 600 px gallery portrait with realistic multi-pixel optical PSF stays crisp at
+    # ArcFace scale, whereas a heavily defocused portrait is rejected.
+    crisp_img, crisp_bbox, _ = _synthetic_face_scene(600, blur_sigma=2.0)
+    blurry_img, blurry_bbox, _ = _synthetic_face_scene(600, blur_sigma=16.0)
+    assert face_sharpness(crisp_img, crisp_bbox) > 15.0
+    assert face_sharpness(blurry_img, blurry_bbox) < 15.0
+
+
+def test_face_sharpness_handles_degenerate_bboxes():
+    img = Image.new("RGB", (100, 100), (128, 128, 128))
+    assert face_sharpness(img, ()) == 0.0
+    assert face_sharpness(img, (10.0, 10.0, 11.0, 11.0)) == 0.0
+    assert face_sharpness(img, (50.0, 50.0, 10.0, 10.0)) == 0.0
+    assert face_sharpness(img, (200.0, 200.0, 260.0, 260.0)) == 0.0
+    assert face_sharpness(img, (float("nan"), 0.0, 50.0, 50.0)) == 0.0
+
+
+def test_embed_detections_uses_native_sharpness_for_quality_gate():
+    class _StubEmbedder:
+        def __init__(self) -> None:
+            self.calls: list[int] = []
+
+        def embed(self, crops: list[Image.Image]) -> list[np.ndarray]:
+            self.calls.append(len(crops))
+            return [unit(i + 1) for i in range(len(crops))]
+
+    cfg = FacesConfig(enabled=True, min_face_px=32, min_sharpness=15.0)
+    analyzer = FaceAnalyzer(cfg)
+    stub = _StubEmbedder()
+    analyzer.embedder = stub  # type: ignore[assignment]
+
+    crisp_img, crisp_bbox, crisp_kps = _synthetic_face_scene(48, blur_sigma=0.5)
+    crisp_det = FaceDetection(
+        bbox=crisp_bbox,
+        score=0.9,
+        landmarks=crisp_kps,
+        image_size=crisp_img.size,
+        yaw=0.0,
+    )
+    analyzer.embed_detections(crisp_img, [crisp_det], quality_only=True)
+    assert crisp_det.quality_ok is True
+    assert crisp_det.reject_reason == ""
+    assert crisp_det.sharpness > cfg.min_sharpness
+    assert crisp_det.embedding is not None
+    assert stub.calls == [1]
+
+    blurry_img, blurry_bbox, blurry_kps = _synthetic_face_scene(48, blur_sigma=2.5)
+    blurry_det = FaceDetection(
+        bbox=blurry_bbox,
+        score=0.9,
+        landmarks=blurry_kps,
+        image_size=blurry_img.size,
+        yaw=0.0,
+    )
+    analyzer.embed_detections(blurry_img, [blurry_det], quality_only=True)
+    assert blurry_det.quality_ok is False
+    assert blurry_det.reject_reason == "blurry"
+    assert blurry_det.sharpness < cfg.min_sharpness
+    assert blurry_det.embedding is None
+    assert stub.calls == [1]  # rejected face never invokes the embedder
 
 
 # ----------------------------------------------------------------------------- SCRFD decode
