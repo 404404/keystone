@@ -28,6 +28,11 @@ export interface WorkerStatus {
   liveActive?: number
   completed?: number
   failed?: number
+  /** Caption jobs failed in a row since the last caption success (absent on older runtimes). */
+  captionConsecutiveFailed?: number
+  captionLastError?: string | null
+  captionLastErrorAt?: number | null
+  captionLastSuccessAt?: number | null
   avgLatencyMs?: number
   lastLatencyMs?: number
   retroactiveQueued?: number
