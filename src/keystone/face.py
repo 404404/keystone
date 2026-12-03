@@ -425,20 +425,29 @@ def laplacian_variance(gray: np.ndarray) -> float:
     return float(lap.var())
 
 
+def _binomial_smooth_3x3(gray: np.ndarray) -> np.ndarray:
+    """Separable 3x3 binomial filter ([1, 2, 1]/4) to suppress single-pixel sensor noise."""
+    if gray.shape[0] < 5 or gray.shape[1] < 5:
+        return gray
+    horiz = 0.25 * gray[:, :-2] + 0.5 * gray[:, 1:-1] + 0.25 * gray[:, 2:]
+    return 0.25 * horiz[:-2, :] + 0.5 * horiz[1:-1, :] + 0.25 * horiz[2:, :]
+
+
 def face_sharpness(
     image: Image.Image,
     bbox: Sequence[float],
     *,
     max_side: int = ALIGNED_FACE_SIZE,
 ) -> float:
-    """Measure Laplacian variance on the face crop at native resolution.
+    """Measure noise-robust Laplacian variance on the face crop at native resolution.
 
     Upscaling small camera faces (e.g. 40-65 px) into the 112x112 ArcFace crop
     with bilinear interpolation collapses second-order derivatives by ~4-30x,
     rejecting crisp faces as blurry. Measuring on the native source pixels
-    (downscaling only when the crop exceeds ``max_side`` so high-megapixel
-    portraits are still judged at ArcFace scale) avoids upscaling distortion
-    and synthetic black fill borders when a face sits near the frame edge.
+    (capping the longer side at ArcFace scale for large portraits, and applying
+    a 3x3 binomial pre-smooth to reject single-pixel sensor noise and keep
+    scores comparable across face sizes) avoids upscaling distortion and
+    synthetic black fill borders when a face sits near the frame edge.
     """
     if len(bbox) < 4:
         return 0.0
@@ -452,6 +461,7 @@ def face_sharpness(
     # Trim 10% off each side so the measurement stays inside the face oval rather
     # than picking up sharp background texture in the corners of the bounding box.
     box: tuple[int, int, int, int] | None = None
+    used_inset = 0.0
     for inset in (0.1, 0.0):
         x1 = max(0, int(math.floor(bx1 + bw * inset)))
         y1 = max(0, int(math.floor(by1 + bh * inset)))
@@ -459,18 +469,23 @@ def face_sharpness(
         y2 = min(h, int(math.ceil(by2 - bh * inset)))
         if x2 - x1 >= 3 and y2 - y1 >= 3:
             box = (x1, y1, x2, y2)
+            used_inset = inset
             break
     if box is None:
         return 0.0
     crop = image.crop(box).convert("L")
-    short = min(crop.size)
-    if max_side > 0 and short > max_side:
-        ratio = max_side / short
+    # Cap the longer side at the equivalent inset ArcFace scale so tall rectangular
+    # faces and high-megapixel portraits are evaluated at consistent resolution.
+    target_max = max(3, round(max_side * (1.0 - 2.0 * used_inset))) if max_side > 0 else 0
+    long_side = max(crop.size)
+    if target_max > 0 and long_side > target_max:
+        ratio = target_max / long_side
         crop = crop.resize(
             (max(3, round(crop.width * ratio)), max(3, round(crop.height * ratio))),
             Image.Resampling.LANCZOS,
         )
-    return laplacian_variance(np.asarray(crop, dtype=np.float32))
+    gray = np.asarray(crop, dtype=np.float32)
+    return laplacian_variance(_binomial_smooth_3x3(gray))
 
 
 def estimate_yaw(landmarks: np.ndarray) -> float:

@@ -64,7 +64,7 @@ export type ServiceId =
   | "enhance"
 
 export const FACE_REJECT_HINTS: Record<string, string> = {
-  blurry: "Sharpness below faces.min_sharpness (Laplacian variance of the aligned 112px crop)",
+  blurry: "Sharpness below faces.min_sharpness (Laplacian variance of the native-resolution face crop)",
   small: "Face box smaller than faces.min_face_px (source pixels)",
   low_score: "SCRFD confidence below faces.min_det_score",
   profile: "Head turn exceeded faces.max_yaw (near-profile angle)",

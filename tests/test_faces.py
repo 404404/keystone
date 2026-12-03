@@ -179,18 +179,35 @@ def _synthetic_face_scene(
 
 def test_face_sharpness_avoids_upscale_collapse_on_small_faces():
     # A crisp 44 px camera face collapses below min_sharpness=15 when bilinearly upscaled
-    # to 112x112, but native-resolution measurement preserves its true sharpness.
+    # to 112x112, but native-resolution measurement preserves its true sharpness without
+    # letting distant tiny faces out-score closer higher-resolution shots.
     img, bbox, kps = _synthetic_face_scene(44, blur_sigma=0.5)
     aligned = align_face(img, kps)
     upscaled_var = laplacian_variance(np.asarray(aligned.convert("L"), dtype=np.float32))
     native_var = face_sharpness(img, bbox)
     assert upscaled_var < 15.0
-    assert native_var > 50.0
+    assert native_var > 25.0
+
+    larger_img, larger_bbox, _ = _synthetic_face_scene(90, blur_sigma=0.5)
+    assert face_sharpness(larger_img, larger_bbox) >= native_var
 
 
-def test_face_sharpness_rejects_blurry_and_edge_clipped_faces():
+def test_face_sharpness_rejects_blurry_noisy_and_edge_clipped_faces():
     blurry_img, blurry_bbox, _ = _synthetic_face_scene(48, blur_sigma=2.5)
     assert face_sharpness(blurry_img, blurry_bbox) < 15.0
+
+    # Mild sensor luminance noise + JPEG compression on a blurred face must not fool the gate.
+    noisy_img, noisy_bbox, _ = _synthetic_face_scene(64, blur_sigma=3.0)
+    rng = np.random.default_rng(123)
+    arr = np.asarray(noisy_img, dtype=np.float32)
+    noise = rng.normal(0.0, 3.0, size=(arr.shape[0], arr.shape[1], 1)).astype(np.float32)
+    noisy_pil = Image.fromarray(np.clip(arr + noise, 0, 255).astype(np.uint8))
+    buf = io.BytesIO()
+    noisy_pil.save(buf, format="JPEG", quality=85)
+    buf.seek(0)
+    with Image.open(buf) as decoded:
+        decoded.load()
+        assert face_sharpness(decoded, noisy_bbox) < 15.0
 
     # A blurry face partially clipped off the frame edge must not score high from
     # synthetic black border padding.
@@ -199,11 +216,12 @@ def test_face_sharpness_rejects_blurry_and_edge_clipped_faces():
 
 
 def test_face_sharpness_downscales_high_res_portraits():
-    # A 600 px gallery portrait with realistic multi-pixel optical PSF stays crisp at
-    # ArcFace scale, whereas a heavily defocused portrait is rejected.
-    crisp_img, crisp_bbox, _ = _synthetic_face_scene(600, blur_sigma=2.0)
+    # Rectangular medium/large portraits (300 px and 600 px) with mild optical PSF stay crisp
+    # when capped on the longer side at ArcFace scale, whereas defocused portraits fail.
+    for size in (300, 600):
+        crisp_img, crisp_bbox, _ = _synthetic_face_scene(size, blur_sigma=2.0)
+        assert face_sharpness(crisp_img, crisp_bbox) > 15.0
     blurry_img, blurry_bbox, _ = _synthetic_face_scene(600, blur_sigma=16.0)
-    assert face_sharpness(crisp_img, crisp_bbox) > 15.0
     assert face_sharpness(blurry_img, blurry_bbox) < 15.0
 
 
@@ -230,35 +248,16 @@ def test_embed_detections_uses_native_sharpness_for_quality_gate():
     stub = _StubEmbedder()
     analyzer.embedder = stub  # type: ignore[assignment]
 
-    crisp_img, crisp_bbox, crisp_kps = _synthetic_face_scene(48, blur_sigma=0.5)
-    crisp_det = FaceDetection(
-        bbox=crisp_bbox,
-        score=0.9,
-        landmarks=crisp_kps,
-        image_size=crisp_img.size,
-        yaw=0.0,
-    )
-    analyzer.embed_detections(crisp_img, [crisp_det], quality_only=True)
-    assert crisp_det.quality_ok is True
-    assert crisp_det.reject_reason == ""
-    assert crisp_det.sharpness > cfg.min_sharpness
-    assert crisp_det.embedding is not None
-    assert stub.calls == [1]
-
-    blurry_img, blurry_bbox, blurry_kps = _synthetic_face_scene(48, blur_sigma=2.5)
-    blurry_det = FaceDetection(
-        bbox=blurry_bbox,
-        score=0.9,
-        landmarks=blurry_kps,
-        image_size=blurry_img.size,
-        yaw=0.0,
-    )
-    analyzer.embed_detections(blurry_img, [blurry_det], quality_only=True)
-    assert blurry_det.quality_ok is False
-    assert blurry_det.reject_reason == "blurry"
-    assert blurry_det.sharpness < cfg.min_sharpness
-    assert blurry_det.embedding is None
-    assert stub.calls == [1]  # rejected face never invokes the embedder
+    for blur_sigma, expected_reason in ((0.5, ""), (2.5, "blurry")):
+        img, bbox, kps = _synthetic_face_scene(48, blur_sigma=blur_sigma)
+        det = FaceDetection(bbox=bbox, score=0.9, landmarks=kps, image_size=img.size, yaw=0.0)
+        analyzer.embed_detections(img, [det], quality_only=True)
+        expect_ok = not expected_reason
+        assert det.quality_ok is expect_ok
+        assert det.reject_reason == expected_reason
+        assert (det.sharpness > cfg.min_sharpness) is expect_ok
+        assert (det.embedding is not None) is expect_ok
+        assert stub.calls == [1]  # only the crisp face invokes the embedder
 
 
 # ----------------------------------------------------------------------------- SCRFD decode
