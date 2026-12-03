@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
 import stat
 import sys
@@ -1614,12 +1615,39 @@ async def test_lazy_loading_silero_only_vs_yamnet_only_vs_both_shared_ffmpeg(
 
 
 # --------------------------------------------------------------------------------------------
-# FLV relay resilient audio startup timeout & reconnect retry
+# FLV relay audio startup fallback and reconnect retry
 # --------------------------------------------------------------------------------------------
 
 
-async def test_flv_relay_audio_timeout_fallback_and_retry_on_reconnect(tmp_path: Path):
-    """Transient audio cold-boot stall falls back to video-only, then retries audio on reconnect."""
+@pytest.mark.parametrize(
+    ("startup_error", "fallback_reason"),
+    [
+        pytest.param(None, "FLV header timed out", id="timeout"),
+        pytest.param(
+            "Error initializing output stream 0:1 --",
+            "FFmpeg could not initialize audio",
+            id="legacy-audio-eof",
+        ),
+        pytest.param(
+            "[aost#0:1/aac @ 0x123] [enc:aac @ 0x456] Error while opening encoder\n"
+            "[out#0/flv @ 0x789] Nothing was written into output file",
+            "FFmpeg could not initialize audio",
+            id="audio-eof-followed-by-muxer-error",
+        ),
+        pytest.param(
+            "[tcp @ 0x123] Connection refused\nError opening input files: Connection refused",
+            None,
+            id="input-eof",
+        ),
+    ],
+)
+async def test_flv_relay_recovers_from_header_failure(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    startup_error: str | None,
+    fallback_reason: str | None,
+):
+    """Audio startup failures fall back to video-only and input errors keep audio on."""
     assert DEFAULT_AUDIO_HEADER_TIMEOUT == 15.0
 
     avc_seq = bytes.fromhex("170000000001640028ffe100046764002801000468ee06e0")
@@ -1658,10 +1686,13 @@ async def test_flv_relay_audio_timeout_fallback_and_retry_on_reconnect(tmp_path:
                 "    hdr = bytes([t, (sz>>16)&255, (sz>>8)&255, sz&255, (ts>>16)&255, (ts>>8)&255, ts&255, (ts>>24)&255, 0, 0, 0])",
                 "    return hdr + payload + (11 + sz).to_bytes(4, 'big')",
                 "out = sys.stdout.buffer",
+                f"startup_error = {startup_error!r}",
                 "if attempt == 1 and has_audio:",
-                "    # Simulate Scrypted WebRTC cold boot where audio stalls past header timeout",
-                "    time.sleep(30)",
-                "    sys.exit(0)",
+                "    if startup_error is None:",
+                "        time.sleep(30)",
+                "    else:",
+                "        print(startup_error, file=sys.stderr)",
+                "    sys.exit(1)",
                 "flags = 0x05 if has_audio else 0x01",
                 "out.write(bytes([0x46, 0x4c, 0x56, 0x01, flags, 0, 0, 0, 9, 0, 0, 0, 0]))",
                 "out.write(meta + avc + (aac if has_audio else b''))",
@@ -1707,20 +1738,23 @@ async def test_flv_relay_audio_timeout_fallback_and_retry_on_reconnect(tmp_path:
         stream_name="COLDBOOT_0",
         channel="video1",
         include_audio=True,
-        audio_header_timeout=0.25,
+        audio_header_timeout=0.25 if startup_error is None else 5.0,
         audio_retry_cooldown=0.1,
     )
     try:
-        relay.start()
-        # Wait until attempt 3 connects WITH audio and delivers AAC sequence header
-        await _wait_for(lambda: any(aac_seq in buf for buf in received), timeout=10.0)
+        with caplog.at_level(logging.INFO, logger="keystone.aiport_flv"):
+            relay.start()
+            await _wait_for(lambda: any(aac_seq in buf for buf in received), timeout=10.0)
         lines = log_file.read_text().strip().splitlines()
-        # Attempt 1: audio (timed out); Attempt 2: video-only fallback; Attempt 3: retried audio!
-        assert lines[:3] == ["1:1", "2:0", "3:1"]
+        if fallback_reason is None:
+            assert lines[:2] == ["1:1", "2:1"]
+            assert any("Connection refused" in record.getMessage() for record in caplog.records)
+        else:
+            assert lines[:3] == ["1:1", "2:0", "3:1"]
+            assert any(fallback_reason in record.getMessage() for record in caplog.records)
+            assert any(avc_seq in buf and aac_seq not in buf for buf in received)
         assert relay.audio_active is True
-        assert relay._audio_timeout_strikes == 0
-        # Attempt 2 delivered video without AAC; Attempt 3 restored AAC!
-        assert any(avc_seq in buf and aac_seq not in buf for buf in received)
+        assert relay._audio_header_failures == 0
         assert any(avc_seq in buf and aac_seq in buf for buf in received)
     finally:
         await relay.stop()
@@ -1802,7 +1836,7 @@ async def test_flv_relay_skips_audio_retry_within_cooldown(tmp_path: Path):
         lines = log_file.read_text().strip().splitlines()
         assert lines[:3] == ["1:1", "2:0", "3:0"]
         assert relay.audio_active is False
-        assert relay._audio_timeout_strikes == 1
+        assert relay._audio_header_failures == 1
     finally:
         await relay.stop()
         server.close()
