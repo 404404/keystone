@@ -2748,16 +2748,17 @@ class WorkerService:
             self.active += 1
             if is_retro:
                 self.retro_active += 1
-                grace = 0.0
-                if self._retro_embed_batch:
-                    max_images = max(0, int(self.config.embeddings.max_objects_per_event))
-                    max_batches = math.ceil(max_images / self._retro_embed_batch)
-                    grace = max_batches * _MACOS_RETRO_FOREGROUND_WAIT_S
-                job.deadline = time.monotonic() + _RETRO_EXEC_BUDGET_S + grace
             else:
                 self.live_active += 1
             ok = False
             try:
+                if is_retro:
+                    grace = 0.0
+                    if self._retro_embed_batch:
+                        max_images = max(0, int(self.config.embeddings.max_objects_per_event))
+                        max_batches = math.ceil(max_images / self._retro_embed_batch)
+                        grace = max_batches * _MACOS_RETRO_FOREGROUND_WAIT_S
+                    job.deadline = time.monotonic() + _RETRO_EXEC_BUDGET_S + grace
                 remaining = job.deadline - time.monotonic()
                 if remaining <= 1.0:
                     cam_id, evt_id = _job_camera_event(job.payload)

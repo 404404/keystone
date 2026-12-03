@@ -47,10 +47,10 @@ describe("formatters", () => {
 })
 
 describe("acceleration", () => {
-  it("shows Core AI when the CLIP vision worker is active", () => {
+  it("shows Core AI without assuming which compute unit is active", () => {
     expect(detectAcceleration({
-      acceleration: { activeProviders: { embeddingsVision: "CoreAI(GPU)", embeddingsText: "CPUExecutionProvider" } },
-    })).toMatchObject({ label: "CoreAI · GPU", hardware: true })
+      acceleration: { activeProviders: { embeddingsVision: "CoreAI" } },
+    })).toMatchObject({ label: "Core AI", hardware: false, models: [{ provider: "Core AI", hardware: false }] })
   })
 
   it("shows active CoreML compute units and reflects CPU fallback", () => {

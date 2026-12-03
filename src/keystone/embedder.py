@@ -32,6 +32,7 @@ from .ort_runtime import (
     create_onnx_session,
     extract_openvino_device,
     outputs_are_finite,
+    session_provider_label,
 )
 
 LOG = logging.getLogger(__name__)
@@ -227,7 +228,6 @@ class ClipOnnxEmbedder:
         self._unload_task: asyncio.Task[None] | None = None
         self.text_model_loads = 0
         self.text_model_unloads = 0
-        self._vision_provider: str = "unloaded"
         self.text_active_provider: str = "unloaded"
         self._openvino_device: str | None = None
 
@@ -241,7 +241,7 @@ class ClipOnnxEmbedder:
 
     @property
     def active_provider(self) -> str:
-        return getattr(self._vision_sess, "provider", "") or self._vision_provider
+        return session_provider_label(self._vision_sess) if self._vision_sess is not None else "unloaded"
 
     @property
     def _vision_model_name(self) -> str:
@@ -293,7 +293,7 @@ class ClipOnnxEmbedder:
                 url = f"https://huggingface.co/{self.config.hf_repo}/resolve/{revision}/{rel}"
                 _download_file(url, target, expected_sha256=expected_sha256)
 
-    def _load_clip_session(self, path: Path, *, encoder: str) -> tuple[Any, str]:
+    def _load_clip_session(self, path: Path, *, encoder: str) -> tuple[GuardedSession, str]:
         sess, provider = create_onnx_session(
             path,
             threads=self.config.threads,
@@ -326,16 +326,16 @@ class ClipOnnxEmbedder:
             label=f"clip:{encoder}",
         )
 
-    def _load_vision_session(self) -> tuple[Any, str]:
+    def _load_vision_session(self) -> GuardedSession:
         if not self.config.coreai_vision_model or (
             self.acceleration is not None and (
                 self.acceleration.provider != "auto" or "clip:vision" in self.acceleration.cpu_models
             )
         ):
-            return self._load_clip_session(self._vision_path, encoder="vision")
+            return self._load_clip_session(self._vision_path, encoder="vision")[0]
         if self.quantization != "fp32" or self.config.hf_repo != DEFAULT_CLIP_HF_REPO:
             LOG.warning("Core AI CLIP requires the default CLIP repo and fp32 profile; using ONNX")
-            return self._load_clip_session(self._vision_path, encoder="vision")
+            return self._load_clip_session(self._vision_path, encoder="vision")[0]
 
         def load_cpu() -> GuardedSession:
             return create_onnx_session(
@@ -346,11 +346,11 @@ class ClipOnnxEmbedder:
             session = CoreAIVisionSession(Path(self.config.coreai_vision_model), self.config.coreai_python)
         except Exception as exc:
             LOG.warning("Could not start Core AI CLIP vision: %s; using CPU", exc)
-            return load_cpu(), CPU_EP
+            return load_cpu()
 
         return GuardedSession(
             session, label="clip:vision", provider=COREAI_PROVIDER, cpu_fallback=lambda: load_cpu().wrapped
-        ), COREAI_PROVIDER
+        )
 
     def _ensure_and_load_sync(self) -> None:
         self._ensure_files_sync()
@@ -360,15 +360,15 @@ class ClipOnnxEmbedder:
         self._tokenizer = Tokenizer.from_file(str(self.model_dir / "tokenizer.json"))
         self._tokenizer.no_padding()
         self._tokenizer.enable_truncation(_CLIP_CONTEXT)
-        vision, provider = self._load_vision_session()
+        vision = self._load_vision_session()
         try:
             if not self.lazy_text_model:
                 self._text_sess = self._load_text_session_sync()
         except BaseException:
-            if provider == COREAI_PROVIDER:
+            if isinstance(vision.wrapped, CoreAIVisionSession):
                 vision.close()
             raise
-        self._vision_sess, self._vision_provider = vision, provider
+        self._vision_sess = vision
         self._openvino_device = extract_openvino_device(self.active_provider)
         LOG.info(
             "Loaded CLIP ViT-L/14 (ONNX cache=%s, quantization=%s, vision=%s, text=%s, "
@@ -551,7 +551,6 @@ class ClipOnnxEmbedder:
         self._vision_sess = None
         self._tokenizer = None
         self._ready = False
-        self._vision_provider = "unloaded"
         self.text_active_provider = "unloaded"
         self._openvino_device = None
 

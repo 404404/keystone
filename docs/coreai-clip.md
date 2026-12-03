@@ -32,7 +32,7 @@ embeddings:
   # coreai_python: /path/to/keystone-coreai/bin/python
 ```
 
-Restart Keystone and look for `CoreAI(GPU)` under `clip:vision` in `/api/status`. The vision worker targets the GPU. CLIP text uses the existing ONNX path. Keystone keeps the ONNX files available and switches to CPU if the Core AI worker fails to load, exits or fails during inference. You can clear `coreai_vision_model` or add `clip:vision` to `acceleration.cpu_models` to disable Core AI for this model.
+Restart Keystone and look for `CoreAI` under `clip:vision` in `/api/status`. The vision worker requests GPU preference, and Core AI chooses the compute units. CLIP text uses the existing ONNX path. Keystone keeps the ONNX files available and switches to CPU if the Core AI worker fails to load, exits or fails during inference. You can clear `coreai_vision_model` or add `clip:vision` to `acceleration.cpu_models` to disable Core AI for this model.
 
 The first call includes Core AI setup. Run the [inference benchmark](macos-inference-benchmark.md) with your image sizes and caption workload to see how they perform together on your Mac.
 

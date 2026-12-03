@@ -409,6 +409,25 @@ async def test_retro_jobs_do_not_expire_while_waiting_behind_live_work(tmp_path:
     assert worker.status()["retroactiveFailed"] == 0
 
 
+async def test_invalid_retroactive_thumbnail_limit_releases_backfill_slot(tmp_path: Path):
+    cfg = _config(tmp_path)
+    cfg.embeddings.max_objects_per_event = "auto"  # type: ignore[assignment]
+    worker = _worker(cfg)
+    worker._retro_embed_batch = 2
+    await worker.submit(_retro_envelope("r1"))
+    await worker.submit(_retro_envelope("r2"))
+
+    task = asyncio.create_task(worker._worker_loop())
+    try:
+        await asyncio.wait_for(worker._retro_queue.join(), timeout=1)
+        assert worker.retro_active == 0
+        assert worker.retro_failed == 2
+        assert not task.done()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_batch_delay_paces_retro_jobs_without_blocking_live(tmp_path: Path):
     cfg = _config(tmp_path, retroactive_batch_delay_ms=200)
     worker = _worker(cfg)

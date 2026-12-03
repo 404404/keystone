@@ -1107,12 +1107,12 @@ def test_clip_embedder_falls_back_to_cpu_when_hardware_outputs_non_finite(
         acceleration: Any = None,
         allow_openvino: bool = True,
         label: str = "",
-    ) -> tuple[_FakeSess, str]:
+    ) -> tuple[ort_runtime.GuardedSession, str]:
         calls.append((label, allow_openvino))
         in_name = "pixel_values" if "vision" in label else "input_ids"
-        if allow_openvino:
-            return _FakeSess(in_name, finite=False), provider
-        return _FakeSess(in_name, finite=True), "CPUExecutionProvider"
+        active = provider if allow_openvino else CPU_EP
+        session = _FakeSess(in_name, finite=not allow_openvino)
+        return ort_runtime.guard_session(session, label=label, provider=active), active
 
     class _FakeTokenizer:
         def no_padding(self) -> None:
@@ -1263,7 +1263,7 @@ async def test_clip_coreai_opt_in_and_cpu_fallback(monkeypatch, tmp_path, mode):
         ),
         acceleration=AccelerationConfig(provider="cpu" if mode == "cpu" else "auto"),
     )
-    emb._vision_sess, emb._vision_provider = emb._load_vision_session()
+    emb._vision_sess = emb._load_vision_session()
     emb._ready = True
     initial = COREAI_PROVIDER if mode in {"coreai", "runtime_failure"} else CPU_EP
     assert emb.active_provider == initial

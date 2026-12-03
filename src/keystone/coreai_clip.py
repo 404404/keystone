@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-COREAI_PROVIDER = "CoreAI(GPU)"
+COREAI_PROVIDER = "CoreAI"
 CLIP_DIM = 768
 CLIP_IMAGE_SIZE = 224
 CLIP_MAX_BATCH = 16
