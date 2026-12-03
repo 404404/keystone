@@ -15,9 +15,9 @@ Protect contract (``/internal/aiprocessors/speech-to-text``)::
 
     {"camera": str, "event": str, "stt": [{"startMs": int, "endMs": int, "text": str}, ...]}
 
-``startMs`` / ``endMs`` are clip-relative milliseconds (0 = start of the exported clip, i.e. the
-``start`` of the speechToText request), matching what Protect's built-in AI Key returns from its
-audio-only export. Empty / whitespace-only segments are dropped, and a clip with no audio track or
+Protect stores ``startMs`` and ``endMs`` verbatim as Unix epoch milliseconds. Whisper returns
+clip-relative offsets, which we anchor to the first exported audio sample for playback.
+Empty / whitespace-only segments are dropped, and a clip with no audio track or
 no speech still produces ``stt: []`` so Protect marks the task done instead of timing out.
 """
 
@@ -34,6 +34,7 @@ import threading
 import time
 import wave
 import zlib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -246,6 +247,29 @@ def clean_segments(
         out.append({"startMs": s_ms, "endMs": e_ms, "text": text})
     out.sort(key=lambda seg: (seg["startMs"], seg["endMs"]))
     return out
+
+
+def event_stt_segments(
+    raw: list[SttSegment], audio_ms: int, headers: Mapping[str, str], *, start_ms: int, end_ms: int
+) -> list[dict[str, Any]]:
+    """Anchor clip-relative cues to the export clock and intersect them with the event."""
+    origin = start_ms
+    for key in ("x-timestamp", "x-start-timestamp"):
+        value = headers.get(key, "")
+        if re.fullmatch(r"[1-9][0-9]{0,15}", value):
+            origin = int(value)
+            break
+    if origin <= 0:
+        raise ValueError("Missing audio export start timestamp")
+    cues = []
+    for segment in clean_segments(raw, audio_ms):
+        start = max(start_ms, origin + segment["startMs"])
+        end = origin + segment["endMs"]
+        if end_ms > 0:
+            end = min(end_ms, end)
+        if end > start:
+            cues.append({"startMs": start, "endMs": end, "text": segment["text"]})
+    return cues
 
 
 def build_stt_payload(camera: str, event: str, segments: list[dict[str, Any]]) -> dict[str, Any]:
