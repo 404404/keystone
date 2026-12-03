@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -176,9 +176,11 @@ _NETWORK_FAILURE = re.compile(
 )
 _HARDWARE_FAILURE = re.compile(
     r"va-?api|hwaccel|hwdownload|renderd|\bihd|libva|device creation failed|"
-    r"no such filter|error reinitializing filters|impossible to convert between the formats",
+    r"no such filter|impossible to convert between the formats",
     re.IGNORECASE,
 )
+_URI_CAMERA_SEGMENT_RE = re.compile(r"/camera/([^/]+)", re.IGNORECASE)
+_URI_MAC_TOKEN_RE = re.compile(r"(?<![0-9A-F])[0-9A-F]{12}(?![0-9A-F])")
 
 
 def analyzer_video_filter(detect_fps: float, max_width: int, *, vaapi: bool = False) -> str:
@@ -1492,15 +1494,33 @@ class AiPortService:
                     cam.tracker.set_loiter_zones(list(cam.loiter_zones))
         return payload
 
-    def _camera_from_uri(self, uri: str) -> PairedCameraState | None:
-        """Match a paired camera device ID appearing as a standalone token in the URI path/query."""
+    def _resolve_uri_camera(self, uri: str) -> tuple[PairedCameraState | None, bool]:
+        """Resolve a camera referenced in ``uri``; returns ``(camera, uri_had_camera_hint)``.
+
+        When the URI explicitly targets a camera (via ``/camera/<id>``, camera/device query
+        params, or a 12-hex MAC token) that is no longer paired, ``uri_had_camera_hint`` is
+        True and ``camera`` is None so callers return 404 instead of serving another camera.
+        """
         parsed = urlsplit(uri)
+        qs = parse_qs(parsed.query)
+        for key, vals in qs.items():
+            if key.lower() in {"cameraid", "deviceid", "mac"} and vals:
+                hint = vals[0].strip().upper()
+                if hint:
+                    return self._cameras.get(hint), True
+        seg = _URI_CAMERA_SEGMENT_RE.search(parsed.path)
+        if seg:
+            hint = seg.group(1).strip().upper()
+            if hint:
+                return self._cameras.get(hint), True
         target = f"{parsed.path}?{parsed.query}".upper()
         for cid, cam in self._cameras.items():
             key = cid.upper()
             if key and re.search(rf"(?<![A-Z0-9]){re.escape(key)}(?![A-Z0-9])", target):
-                return cam
-        return None
+                return cam, True
+        if _URI_MAC_TOKEN_RE.search(parsed.path.upper()):
+            return None, True
+        return None, False
 
     async def _handle_get_request(self, payload: dict[str, Any]) -> dict[str, Any]:
         what = str(payload.get("what") or "")
@@ -1515,9 +1535,15 @@ class AiPortService:
         if filename:
             jpeg_bytes = self.snapshots.get(filename)
         else:
-            cam = self._cameras.get(dev_id) if dev_id else self._camera_from_uri(uri)
-            if cam is None and not dev_id and what in {"snapshot", "smartDetectZoneSnapshot"}:
-                cam = next((c for c in self._cameras.values() if c.latest_frame), None)
+            if dev_id:
+                cam = self._cameras.get(dev_id)
+            else:
+                cam, uri_scoped = self._resolve_uri_camera(uri)
+                if cam is None and not uri_scoped:
+                    if what == "snapshot":
+                        cam = next((c for c in self._cameras.values() if c.latest_frame), None)
+                    elif what == "smartDetectZoneSnapshot" and len(self._cameras) == 1:
+                        cam = next(iter(self._cameras.values()))
             if cam is not None:
                 if what == "snapshot" and payload.get("quality") == "max":
                     jpeg_bytes = await self._source_snapshot(cam)

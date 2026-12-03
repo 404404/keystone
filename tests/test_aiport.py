@@ -1186,12 +1186,10 @@ async def test_get_request_smart_detect_zone_snapshot_fallback_and_uri_matching(
 
     svc, cam1 = _analyzer_camera(tmp_path)
     cam1.latest_frame = _make_jpeg("red")
-    cam2 = PairedCameraState(device_id="AABBCCDDEEFF", stream_url="rtsp://127.0.0.1/s2")
-    svc._cameras[cam2.device_id] = cam2
     upload = AsyncMock()
     monkeypatch.setattr(svc, "_upload_snapshot", upload)
 
-    # Empty filename + empty deviceID with generic URI falls back to a camera with latest_frame
+    # Single paired camera + generic URI falls back unambiguously to that camera's latest_frame
     reply = await svc._handle_get_request(
         {
             "what": "smartDetectZoneSnapshot",
@@ -1203,8 +1201,34 @@ async def test_get_request_smart_detect_zone_snapshot_fallback_and_uri_matching(
     assert reply["statusCode"] == 200
     assert upload.await_args.args[1] == cam1.latest_frame
 
-    # URI naming cam2 (which has no frame yet) returns 404 instead of leaking cam1's frame
+    # With multiple paired cameras, a generic URI is ambiguous and must return 404 (not guess)
+    cam2 = PairedCameraState(device_id="AABBCCDDEEFF", stream_url="rtsp://127.0.0.1/s2")
+    svc._cameras[cam2.device_id] = cam2
     upload.reset_mock()
+    ambiguous = await svc._handle_get_request(
+        {
+            "what": "smartDetectZoneSnapshot",
+            "filename": "",
+            "deviceID": "",
+            "uri": "https://192.0.2.1:7442/internal/zone-snapshot",
+        }
+    )
+    assert ambiguous["statusCode"] == 404
+    upload.assert_not_awaited()
+
+    # URI naming an unpaired/unknown camera returns 404 instead of serving another camera's frame
+    unpaired = await svc._handle_get_request(
+        {
+            "what": "smartDetectZoneSnapshot",
+            "filename": "",
+            "deviceID": "",
+            "uri": "https://192.0.2.1:7442/internal/camera/DEADBEEFCAFE/snapshot",
+        }
+    )
+    assert unpaired["statusCode"] == 404
+    upload.assert_not_awaited()
+
+    # URI naming paired cam2 (which has no frame yet) returns 404 instead of leaking cam1's frame
     miss = await svc._handle_get_request(
         {
             "what": "smartDetectZoneSnapshot",
@@ -1366,13 +1390,13 @@ async def test_flv_relay_resets_backoff_throttles_outage_and_captures_redacted_s
     # Attempt 1 warns; attempts 2 & 3 throttled; attempt 4 warns after interval;
     # attempt 5 warns after established stream dropped; attempt 6 warns because stderr changed.
     assert len(warnings) == 4
-    assert "user:***@192.0.2.10" in warnings[0]
+    assert "rtsp://192.0.2.10/***" in warnings[0]
     assert "secret" not in " ".join(warnings)
     assert "4 consecutive failures" in warnings[1]
     assert "503 Service Unavailable" in warnings[3]
 
 
-async def test_flv_relay_subprocess_stderr_attached_and_redacted(tmp_path: Path):
+async def test_flv_relay_subprocess_stderr_redacts_path_keys_and_credentials(tmp_path: Path):
     from keystone.aiport_flv import FlvStreamRelay
 
     fake_ffmpeg = tmp_path / "fake_fail_ffmpeg.py"
@@ -1381,7 +1405,9 @@ async def test_flv_relay_subprocess_stderr_attached_and_redacted(tmp_path: Path)
             [
                 f"#!{sys.executable}",
                 "import sys",
-                "sys.stderr.write('rtsp://camuser:topsecret@192.0.2.5/live: 503 Service Unavailable\\n')",
+                "sys.stderr.write("
+                "'Error opening input rtsp://camuser:topsecret@192.0.2.5:34567/scrypted-secret-key?token=tok1: "
+                "503 Service Unavailable\\n')",
                 "sys.stderr.flush()",
                 "sys.exit(1)",
             ]
@@ -1394,7 +1420,7 @@ async def test_flv_relay_subprocess_stderr_attached_and_redacted(tmp_path: Path)
     relay = FlvStreamRelay(
         ffmpeg_path=str(fake_ffmpeg),
         device_id="CAM_STDERR",
-        rtsp_url="rtsp://camuser:topsecret@192.0.2.5/live",
+        rtsp_url="rtsp://camuser:topsecret@192.0.2.5:34567/scrypted-secret-key?token=tok1",
         destination=f"tcp://127.0.0.1:{port}",
         stream_name="STDERR_0",
         include_audio=False,
@@ -1407,9 +1433,46 @@ async def test_flv_relay_subprocess_stderr_attached_and_redacted(tmp_path: Path)
             await asyncio.sleep(0.05)
         assert relay.last_error is not None
         assert "503 Service Unavailable" in relay.last_error
-        assert "camuser:***@192.0.2.5" in relay.last_error
+        assert "rtsp://192.0.2.5:34567/***" in relay.last_error
         assert "topsecret" not in relay.last_error
+        assert "scrypted-secret-key" not in relay.last_error
+        assert "tok1" not in relay.last_error
     finally:
         await relay.stop()
         server.close()
         await server.wait_closed()
+
+
+async def test_flv_relay_start_ignored_while_stop_in_progress():
+    from keystone.aiport_flv import FlvStreamRelay
+
+    started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+
+    async def slow_stream() -> None:
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await release_cleanup.wait()
+
+    relay = FlvStreamRelay(
+        ffmpeg_path="/usr/bin/ffmpeg",
+        device_id="CAM_RACE",
+        rtsp_url="rtsp://192.0.2.1/live",
+        destination="tcp://127.0.0.1:7550",
+        stream_name="RACE_0",
+        include_audio=False,
+    )
+    relay._stream_once = slow_stream  # type: ignore[method-assign]
+    relay.start()
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+
+    stop_task = asyncio.create_task(relay.stop())
+    await asyncio.sleep(0)
+    # Concurrent ChangeVideoSettings calling start() mid-shutdown must not spawn an orphan task
+    relay.start()
+    release_cleanup.set()
+    await asyncio.wait_for(stop_task, timeout=2.0)
+    assert relay._task is None
+    assert relay._stopping is False
