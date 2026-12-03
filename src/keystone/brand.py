@@ -5,7 +5,7 @@ Edit this file (plus pyproject.toml / package directory) if you rename the proje
 
 APP_NAME = "Keystone"
 APP_SLUG = "keystone"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.1.1"
 ENV_PREFIX = "KEYSTONE_"
 DEFAULT_HOSTNAME = "keystone"
 USER_AGENT = f"{APP_SLUG}/{APP_VERSION}"
