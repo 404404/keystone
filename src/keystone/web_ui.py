@@ -14,6 +14,7 @@ import hashlib
 import html
 import json
 import re
+import sqlite3
 import time
 from collections.abc import Callable
 from functools import lru_cache
@@ -178,18 +179,39 @@ def create_status_app(
     if history is None and events_provider is None:
         raise ValueError("A history store or events provider is required")
 
+    def _uses_live_history() -> bool:
+        if history is None or history.pending_writes:
+            return True
+        dropped = history.dropped_activity_times
+        if not dropped:
+            return False
+        # Rejected records stay visible for as long as their live buffers retain them.
+        return any(
+            item.get("timestamp") in dropped
+            for provider in (events_provider, activity_provider) if provider
+            for item in provider()
+        )
+
+    async def _get_recent(
+        archived: Callable[[], list[dict[str, Any]]] | None,
+        live: Callable[[], list[dict[str, Any]]] | None,
+    ) -> list[dict[str, Any]]:
+        if archived and not _uses_live_history():
+            try:
+                return await asyncio.to_thread(archived)
+            except (sqlite3.Error, OSError):
+                pass
+        if live:
+            return live()
+        raise web.HTTPServiceUnavailable(text="Activity history is unavailable")
+
     async def _get_events() -> list[dict[str, Any]]:
-        if history is not None:
-            return await asyncio.to_thread(history.latest_events)
-        assert events_provider is not None
-        return events_provider()
+        return await _get_recent(history.latest_events if history else None, events_provider)
 
     async def _get_activity() -> list[dict[str, Any]]:
-        if history is not None:
-            return await asyncio.to_thread(history.latest_activity)
-        if activity_provider is not None:
-            return activity_provider()
-        return await _get_events()
+        return await _get_recent(
+            history.latest_activity if history else None, activity_provider or events_provider
+        )
 
     async def index(_request: web.Request) -> web.Response:
         events = await _get_events()
@@ -222,7 +244,14 @@ def create_status_app(
             query = HistoryQuery.parse(request.query)
         except ValueError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
-        result = await asyncio.to_thread(query_history, history, query)
+        if history.pending_writes:
+            await asyncio.to_thread(history.retry_pending)
+        if _uses_live_history():
+            raise web.HTTPServiceUnavailable(text="Activity history is incomplete; showing live activity")
+        try:
+            result = await asyncio.to_thread(query_history, history, query)
+        except (sqlite3.Error, OSError) as exc:
+            raise web.HTTPServiceUnavailable(text="Activity history is unavailable") from exc
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def healthz(_request: web.Request) -> web.Response:

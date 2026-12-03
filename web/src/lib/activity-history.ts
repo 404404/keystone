@@ -18,6 +18,7 @@ export interface HistoryPage<T = FeedEvent> {
   cameraCounts: Record<string, number>
   matched: number
   nextCursor: string | null
+  incomplete?: boolean
 }
 
 export function historyUrl(range: HistoryRange, category: HistoryCategory, query: string, cursor: string | null) {

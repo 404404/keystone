@@ -9,22 +9,26 @@ import type { KeystoneStatus } from "@/lib/types"
 
 export function useActivityHistory(
   local: boolean, feed: FeedItem[], cameras: KeystoneStatus["cameras"], now: number, live: boolean,
+  refreshRecent: () => void,
 ) {
-  const [recentOnly, setRecentOnly] = useState(false)
-  const useLocalEvents = local || recentOnly
+  const [fallback, setFallback] = useState<"older-runtime" | "store-unavailable" | null>(null)
+  const useLocalEvents = local || fallback !== null
   const [range, selectRange] = useState<HistoryRange>("24h")
   const [category, selectCategory] = useState<HistoryCategory>("all")
   const [query, editQuery] = useState("")
   const [cursors, setCursors] = useState<string[]>([])
   const cursor = cursors.at(-1) ?? null
-  const url = historyUrl(range, category, query, cursor)
+  // Local pages use numeric offsets. Archive pages use opaque server cursors.
+  // While showing live rings, probe the first archive page for recovery.
+  const archiveCursor = useLocalEvents ? null : cursor
+  const url = historyUrl(range, category, query, archiveCursor)
   const [result, setResult] = useState<{ url: string; range: HistoryRange; page: HistoryPage } | null>(null)
   const [failedUrl, setFailedUrl] = useState<string | null>(null)
   const [refreshKey, setRefreshKey] = useState(0)
   const refresh = () => setRefreshKey((key) => key + 1)
 
   useEffect(() => {
-    if (useLocalEvents) return
+    if (local || fallback === "older-runtime") return
     let disposed = false
     let pollTimer: number | undefined
     let pending: AbortController | null = null
@@ -36,13 +40,24 @@ export function useActivityHistory(
       const timeout = window.setTimeout(() => controller.abort(), 8000)
       try {
         const response = await fetch(url, { signal: controller.signal, cache: "no-store" })
-        if (response.status === 404) {
-          if (!disposed) setRecentOnly(true)
+        if (response.status === 404 || response.status === 503) {
+          if (!disposed) {
+            const reason = response.status === 404 ? "older-runtime" : "store-unavailable"
+            if (reason !== fallback) {
+              setFallback(reason)
+              setCursors([])
+              if (reason === "store-unavailable") refreshRecent()
+            }
+          }
           return
         }
         if (!response.ok) throw new Error(String(response.status))
         const page = (await response.json()) as HistoryPage
         if (!disposed) {
+          if (fallback) {
+            setFallback(null)
+            setCursors([])
+          }
           setResult({ url, range, page })
           setFailedUrl(null)
         }
@@ -51,13 +66,13 @@ export function useActivityHistory(
       } finally {
         window.clearTimeout(timeout)
         pending = null
-        if (!disposed && live && !cursor && document.visibilityState === "visible") {
+        if (!disposed && live && !archiveCursor && document.visibilityState === "visible") {
           pollTimer = window.setTimeout(load, POLL_INTERVAL_MS)
         }
       }
     }
     const onVisibility = () => {
-      if (document.visibilityState === "visible" && live && !cursor) void load()
+      if (document.visibilityState === "visible" && live && !archiveCursor) void load()
       else window.clearTimeout(pollTimer)
     }
     // Coalesce search keystrokes before running the full-range query.
@@ -70,7 +85,7 @@ export function useActivityHistory(
       window.clearTimeout(pollTimer)
       document.removeEventListener("visibilitychange", onVisibility)
     }
-  }, [useLocalEvents, url, range, live, cursor, query, refreshKey])
+  }, [local, fallback, url, range, live, archiveCursor, query, refreshKey, refreshRecent])
 
   const page = useMemo(() => {
     if (useLocalEvents) return localHistory(feed, now, range, category, query, cursor)
@@ -81,9 +96,10 @@ export function useActivityHistory(
   return {
     page,
     counts: page?.counts ?? (result?.range === range ? result.page.counts : null),
+    incomplete: !useLocalEvents && result?.range === range && Boolean(result.page.incomplete),
     cameraCounts: result?.range === range ? result.page.cameraCounts : null,
     error: !useLocalEvents && failedUrl === url,
-    recentOnly,
+    fallback,
     range, category, query,
     setRange: (value: HistoryRange) => { selectRange(value); setCursors([]) },
     setCategory: (value: HistoryCategory) => { selectCategory(value); setCursors([]) },

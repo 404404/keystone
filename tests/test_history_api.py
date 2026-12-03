@@ -97,3 +97,84 @@ async def test_history_pages_filters_and_counts(tmp_path: Path, monkeypatch: pyt
             monkeypatch.setattr(time, "time", lambda: now + 31 * 24 * 3600)
             expired = await get_history(range="30d", cursor=first["nextCursor"])
             assert expired["items"] == [] and expired["matched"] == 0
+
+
+async def test_volume_outage_falls_back_to_live_then_replays(tmp_path: Path):
+    with closing(HistoryStore(tmp_path / "activity.sqlite")) as store:
+        stamp = int(time.time() * 1000)
+        old = {"kind": "caption", "timestamp": stamp - 1000, "description": "Archived"}
+        live = {"kind": "caption", "timestamp": stamp, "description": "During outage"}
+        store.record(old, emitted_by="cam", worker_event=True)
+        app = create_status_app(lambda: {}, lambda: [live], lambda: [live], history=store)
+        async with TestClient(TestServer(app)) as client:
+            store._writer.execute("PRAGMA query_only=ON")
+            store.record(live, emitted_by="cam", worker_event=True)
+            assert (await client.get("/api/history")).status == 503
+            for route in ("events", "activity"):
+                assert (await (await client.get(f"/api/{route}")).json())[route] == [live]
+            assert "During outage" in (await (await client.get("/")).text())
+
+            store._writer.execute("PRAGMA query_only=OFF")
+            store.record(emitted_by="cam")
+            page = await (await client.get("/api/history")).json()
+            assert [row["description"] for row in page["items"]] == ["During outage", "Archived"]
+            assert page["cameraCounts"] == {"cam": 3}
+            assert page["incomplete"] is False
+
+
+async def test_rejected_item_preserves_live_feed_and_later_writes(tmp_path: Path):
+    path = tmp_path / "activity.sqlite"
+    stamp = int(time.time() * 1000)
+    with closing(HistoryStore(path)) as store:
+        store._writer.execute(
+            """CREATE TRIGGER reject_one BEFORE INSERT ON activity WHEN NEW.kind='rejected'
+               BEGIN SELECT RAISE(ABORT, 'test payload rejected'); END"""
+        )
+        bad = {"kind": "rejected", "timestamp": stamp - 100}
+        good = {"kind": "face", "timestamp": stamp}
+        ring = [bad]
+        app = create_status_app(lambda: {}, lambda: [], lambda: ring, history=store)
+        async with TestClient(TestServer(app)) as client:
+            store.record(bad, emitted_by="cam")
+            store.record(good, emitted_by="cam")
+            ring.insert(0, good)
+            assert (await client.get("/api/history")).status == 503
+            assert (await (await client.get("/api/activity")).json())["activity"] == [good, bad]
+            ring.pop()  # the live ring no longer holds the rejected entry
+            page = await (await client.get("/api/history")).json()
+            assert page["incomplete"] and page["cameraCounts"] == {"cam": 1}
+            assert [row["kind"] for row in page["items"]] == ["face"]
+    with closing(HistoryStore(path)) as restarted:
+        app = create_status_app(lambda: {}, history=restarted)
+        async with TestClient(TestServer(app)) as client:
+            assert (await (await client.get("/api/history")).json())["incomplete"]
+
+
+def test_shutdown_replays_transiently_failed_writes(tmp_path: Path):
+    path = tmp_path / "history.sqlite"
+    stamp = int(time.time() * 1000)
+    with closing(HistoryStore(path)) as store:
+        store._writer.execute("PRAGMA query_only=ON")
+        store.record({"kind": "caption", "timestamp": stamp})
+        store._writer.execute("PRAGMA query_only=OFF")
+    with closing(HistoryStore(path)) as restarted:
+        assert [row["timestamp"] for row in restarted.latest_activity()] == [stamp]
+
+
+async def test_overflow_reports_gap_and_keeps_recent_buffered_writes(tmp_path, monkeypatch):
+    monkeypatch.setattr("keystone.history._MAX_RETRIES", 1)
+    with closing(HistoryStore(tmp_path / "history.sqlite")) as store:
+        now = int(time.time() * 1000)
+        ring = [{"timestamp": now - 1, "kind": "caption"}, {"timestamp": now, "kind": "face"}]
+        store._writer.execute("PRAGMA query_only=ON")
+        for item in ring:
+            store.record(item, emitted_by="cam")
+        store._writer.execute("PRAGMA query_only=OFF")
+        store.record(emitted_by="cam")
+        app = create_status_app(lambda: {}, lambda: [], lambda: ring, history=store)
+        async with TestClient(TestServer(app)) as client:
+            assert (await client.get("/api/history")).status == 503
+            ring.pop(0)
+            page = await (await client.get("/api/history")).json()
+            assert page["incomplete"] and page["cameraCounts"] == {"cam": 2}
+            assert [item["kind"] for item in page["items"]] == ["face"]

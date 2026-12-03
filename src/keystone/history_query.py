@@ -166,8 +166,16 @@ def _camera_counts(conn: sqlite3.Connection, start_ms: int, end_ms: int) -> dict
 def query_history(store: HistoryStore, query: HistoryQuery) -> dict[str, Any]:
     window = "timestamp BETWEEN ? AND ?"
     bounds = (query.start_ms, query.end_ms)
+    dropped = store.unsaved_gap
     with store.read_connection() as conn:
         conn.execute("BEGIN")
+        gap = conn.execute(
+            "SELECT 1 FROM history_gap WHERE first_ms <= ? AND last_ms >= ? LIMIT 1",
+            (query.end_ms, query.start_ms),
+        ).fetchone()
+        incomplete = gap is not None or bool(
+            dropped and dropped[0] <= query.end_ms and dropped[1] >= query.start_ms
+        )
         counts = dict.fromkeys(("all", *CATEGORY_BITS), 0)
         for mask, count in conn.execute(
             f"SELECT categories, count(*) FROM activity WHERE {window} GROUP BY categories", bounds
@@ -208,6 +216,7 @@ def query_history(store: HistoryStore, query: HistoryQuery) -> dict[str, Any]:
     return {
         "items": items,
         "matched": matched,
+        "incomplete": incomplete,
         "counts": counts,
         "cameraCounts": camera_counts,
         "nextCursor": next_cursor,

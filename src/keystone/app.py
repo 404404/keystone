@@ -31,7 +31,7 @@ from .tls import (
 )
 from .vlm import VisionClient
 from .web_ui import create_status_app
-from .worker import WorkerService
+from .worker import ACTIVITY_MAX_ITEMS, WorkerService
 
 LOG = logging.getLogger(__name__)
 
@@ -198,6 +198,13 @@ class KeystoneRuntime:
     def get_activity(self) -> list[dict[str, Any]]:
         return self.history.latest_activity()
 
+    def _live_activity(self) -> list[dict[str, Any]]:
+        items = list(self.worker.recent_activity) if self.worker else []
+        if self.aiport:
+            items.extend(self.aiport.recent_activity)
+        items.sort(key=lambda item: item.get("timestamp", 0), reverse=True)
+        return items[:ACTIVITY_MAX_ITEMS]
+
     def _lpr_status(self) -> dict[str, Any]:
         if self.lpr is None:
             return {"enabled": False}
@@ -359,7 +366,12 @@ class KeystoneRuntime:
 
         # 2. Start optional status web UI
         if self.config.web.enabled:
-            ui_app = create_status_app(self.get_status, history=self.history)
+            ui_app = create_status_app(
+                self.get_status,
+                lambda: list(self.worker.recent_events) if self.worker else [],
+                self._live_activity,
+                history=self.history,
+            )
             self._web_runner = web.AppRunner(ui_app, access_log=None)
             await self._web_runner.setup()
             ui_site = web.TCPSite(

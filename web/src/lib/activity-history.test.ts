@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 
 import { historyUrl, localHistory, PAGE_SIZE } from "@/lib/activity-history"
-import { toFeedItem } from "@/lib/derive"
+import { mergeFeed, toFeedItem } from "@/lib/derive"
 
 const now = Date.UTC(2026, 11, 2, 21)
 const hour = 3_600_000
@@ -26,6 +26,17 @@ describe("activity history", () => {
     const first = toFeedItem({ eventId: "same", kind: "caption", historyId: 14 }, {}, 0)
     const second = toFeedItem({ ...first, historyId: 15 }, {}, 0)
     expect(first.key).not.toEqual(second.key)
+  })
+
+  it("counts the full recent feed when saved history is unavailable", () => {
+    const recent = Array.from({ length: 100 }, (_, i) => ({
+      kind: "caption", cameraId: "cam", eventId: "same", timestamp: now - i,
+    }))
+    // Each ring carries an identical copy of the most recent completed job.
+    const feed = mergeFeed(recent, [recent[0]], {})
+    const page = localHistory(feed, now, "24h", "all", "", null)
+    expect(page.counts.all).toBe(100)
+    expect(page.items).toHaveLength(PAGE_SIZE)
   })
 
   it("paginates rows without truncating totals", () => {

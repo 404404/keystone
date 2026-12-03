@@ -26,7 +26,7 @@ export default function App() {
   const feed = useMemo(() => mergeFeed(events, activity, status.cameras), [events, activity, status.cameras])
   const localHistory = Boolean(data.demo) || data.connection === "snapshot"
   const historyTime = data.connection === "snapshot" ? now : data.lastUpdated ?? now
-  const history = useActivityHistory(localHistory, feed, status.cameras, historyTime, data.live)
+  const history = useActivityHistory(localHistory, feed, status.cameras, historyTime, data.live, data.refresh)
   const services = useMemo(() => deriveServices(status, events, feed), [status, events, feed])
   const cameras = useMemo(() => deriveCameras(status), [status])
   const health = useMemo(() => overallHealth(services), [services])
@@ -80,8 +80,9 @@ export default function App() {
           <Cameras
             cameras={cameras}
             aiportEnabled={Boolean(status.aiport?.enabled)}
-            range={localHistory || history.recentOnly ? null : history.range}
+            range={localHistory || history.fallback ? null : history.range}
             cameraCounts={history.cameraCounts}
+            incomplete={history.incomplete}
           />
           <Activity
             history={history}

@@ -264,7 +264,7 @@ export function Activity({ history, now, onOpen }: {
     <section id="activity" className="scroll-mt-28">
       <SectionHead title="Activity">
         <div className="flex items-center gap-3">
-          {history.recentOnly && <span className="text-xs text-muted-foreground">Recent activity only</span>}
+          {history.fallback === "older-runtime" && <span className="text-xs text-muted-foreground">Recent activity only</span>}
           {meta && <span className="text-sm text-muted-foreground tabular">{meta}</span>}
           <select
             aria-label="Activity time range"
@@ -329,6 +329,17 @@ export function Activity({ history, now, onOpen }: {
           </InputGroup>
         </div>
 
+        {history.incomplete && (
+          <p role="status" className="border-b px-4 py-3 text-sm text-warning">
+            Some activity in this period could not be saved. Event totals may be incomplete.
+          </p>
+        )}
+        {history.fallback === "store-unavailable" && (
+          <div role="status" className="flex items-center justify-between gap-3 border-b px-4 py-3 text-sm text-warning">
+            Saved history is unavailable. Showing recent activity.
+            <Button size="sm" variant="outline" onClick={history.refresh}>Retry</Button>
+          </div>
+        )}
         {history.error && (
           <div role="status" className="flex items-center justify-between gap-3 border-b px-4 py-3 text-sm text-warning">
             {page ? "Activity could not refresh. Showing the last update." : "Could not load activity history."}
@@ -343,12 +354,12 @@ export function Activity({ history, now, onOpen }: {
               <EmptyMedia variant="icon">
                 <Captions strokeWidth={1.75} />
               </EmptyMedia>
-              <EmptyTitle>{page.counts.all ? "No matching events" : "No activity in this time range"}</EmptyTitle>
+              <EmptyTitle>{page.counts.all ? "No matching events" : "No recorded activity in this time range"}</EmptyTitle>
               <EmptyDescription>
                 {page.counts.all
                   ? "Try another category or search term."
                   : range === "30d"
-                    ? "There are no recorded events from the last 30 days."
+                    ? "No events are available for the last 30 days."
                     : "Choose a longer range to see earlier events."}
               </EmptyDescription>
             </EmptyHeader>

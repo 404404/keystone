@@ -91,10 +91,11 @@ function Channels({ cam }: { cam: CameraView }) {
 
 const STATE_COPY = { live: "All channels streaming", partial: "Some channels idle", idle: "Not streaming" }
 
-export function Cameras({ cameras, aiportEnabled, range, cameraCounts }: {
+export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplete }: {
   cameras: CameraView[]
   aiportEnabled: boolean
   range: HistoryRange | null
+  incomplete: boolean
   cameraCounts: Record<string, number> | null
 }) {
   const totals = cameraTotals(cameras)
@@ -175,7 +176,9 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts }: {
                   <TableCell className="hidden text-right font-mono text-xs tabular md:table-cell">
                     {fmtInt(cam.frames)}
                   </TableCell>
-                  <TableCell className="pr-4 text-right font-mono text-xs tabular">
+                  <TableCell className="pr-4 text-right font-mono text-xs tabular"
+                    title={incomplete ? "Some events in this period could not be saved" : undefined}>
+                    {incomplete && "≥"}
                     {range
                       ? cameraCounts ? fmtInt(cameraCounts[cam.id] ?? 0) : "—"
                       : fmtInt(cam.events + cam.audioEvents)}

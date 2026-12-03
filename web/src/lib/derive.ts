@@ -366,8 +366,9 @@ export function toFeedItem(raw: FeedEvent, cameras: KeystoneStatus["cameras"], i
   const camId = str(raw.cameraId)
   const kind = itemKind(raw).label
   const evId = str(raw.eventId)
-  const key = raw.historyId != null ? String(raw.historyId)
-    : evId ? `${evId}|${kind}` : `${num(raw.timestamp)}|${kind}|${camId}|${index}`
+  const key = raw.historyId != null
+    ? String(raw.historyId)
+    : `${num(raw.timestamp)}|${camId}|${kind}|${evId || index}|${str(raw.audioType)}`
   const item = {
     ...raw,
     key,
@@ -379,8 +380,6 @@ export function toFeedItem(raw: FeedEvent, cameras: KeystoneStatus["cameras"], i
   else delete item.thumbnail
   return item
 }
-
-export const FEED_LIMIT = 80
 
 /** Merge the activity ring buffer with recent caption events, newest first, de-duplicated. */
 export function mergeFeed(
@@ -400,7 +399,7 @@ export function mergeFeed(
   ;(activity ?? []).forEach(add)
   ;(events ?? []).forEach((e, i) => add(e, i + 10_000))
   out.sort((a, b) => num(b.timestamp) - num(a.timestamp))
-  return out.slice(0, FEED_LIMIT)
+  return out
 }
 
 export function countCategories(feed: FeedItem[]): Record<"all" | Category, number> {

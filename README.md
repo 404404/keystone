@@ -274,6 +274,8 @@ Keystone keeps 30 days of activity in `<state_dir>/activity.sqlite3`. Only the 2
 
 Use the Activity time selector to browse the last hour, 24 hours, 7 days, or 30 days. Timestamps use your browser’s local time and show when Keystone recorded each item. Search and category filters cover the selected period, including older pages. The Cameras table uses the same period for its Events column, which counts AI Port smart detection and audio messages. One detection can produce several messages as it starts, updates, and ends. Frames are counted since startup.
 
+If the database becomes unavailable, the dashboard shows recent activity and camera counts from the current session. Keystone retries buffered writes when storage recovers and marks known gaps in the archive. Restarting while the database is still unwritable loses entries held only in memory.
+
 ```bash
 cd web
 npm ci
