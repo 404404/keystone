@@ -253,3 +253,153 @@ def test_reconcile_wildlife_preserves_positive_animal_after_negative_clause():
     assert reconciled.species["deer"] == deer
     assert reconciled.append_species == ()
     assert reconciled.overridden_clip == ()
+
+
+def test_reconcile_wildlife_uses_structured_vlm_animals_and_subjects():
+    vocab = RamTagVocabulary()
+    bobcat = WildlifeResult("bobcat", 0.29, True, ("animal",))
+
+    # Structured unlisted species ("capybara") suppresses contradicting CLIP guess without hardcoding.
+    unlisted = reconcile_wildlife_with_vlm(
+        clip_species={"bobcat": bobcat},
+        by_crop={(1, 3000): bobcat},
+        description="Capybara sits by the pond.",
+        vlm_tags=[],
+        vision_enabled=True,
+        has_animal_detection=True,
+        vocab=vocab,
+        vlm_animals=["capybara"],
+        vlm_subjects=["animal"],
+    )
+    assert unlisted.species == {}
+    assert unlisted.by_crop == {}
+    assert unlisted.append_species == ()
+    assert unlisted.overridden_clip == ("bobcat",)
+    assert unlisted.vlm_species == ("capybara",)
+
+    # Compound names like "fox squirrel" or "turkey vulture" resolve only to the head species.
+    squirrel = reconcile_wildlife_with_vlm(
+        clip_species={},
+        by_crop={},
+        description="Fox squirrel climbs the oak tree.",
+        vlm_tags=[],
+        vision_enabled=True,
+        has_animal_detection=True,
+        vocab=vocab,
+        vlm_animals=["fox squirrel"],
+        vlm_subjects=["animal"],
+    )
+    assert list(squirrel.species) == ["squirrel"]
+    assert squirrel.species["squirrel"].is_predator is False
+
+    vulture = reconcile_wildlife_with_vlm(
+        clip_species={},
+        by_crop={},
+        description="Turkey vulture circles overhead.",
+        vlm_tags=[],
+        vision_enabled=True,
+        has_animal_detection=True,
+        vocab=vocab,
+        vlm_animals=["turkey vulture"],
+        vlm_subjects=["animal"],
+    )
+    assert vulture.species == {}
+    assert vulture.vlm_species == ("vulture",)
+
+    # Negative structured animal labels ("none detected", "no animals detected") deny animals
+    # instead of being treated as unlisted species names.
+    for neg_label in ("none detected", "no animals detected", "not visible"):
+        neg = reconcile_wildlife_with_vlm(
+            clip_species={"bobcat": bobcat},
+            by_crop={(1, 3000): bobcat},
+            description="Empty driveway at night.",
+            vlm_tags=["driveway"],
+            vision_enabled=True,
+            has_animal_detection=True,
+            vocab=vocab,
+            vlm_animals=[neg_label],
+            vlm_subjects=None,
+        )
+        assert neg.species == {}
+        assert neg.append_species == ()
+        assert neg.overridden_clip == ("bobcat",)
+
+    # Placeholder/generic values ("unknown species", "small animal", "N/A") fall back cleanly.
+    deer = WildlifeResult("deer", 0.34, False, ("deer",))
+    for placeholder in ("unknown species", "small animal", "N/A"):
+        fb = reconcile_wildlife_with_vlm(
+            clip_species={"deer": deer},
+            by_crop={(1, 3000): deer},
+            description="Deer walks across the driveway.",
+            vlm_tags=["deer"],
+            vision_enabled=True,
+            has_animal_detection=True,
+            vocab=vocab,
+            vlm_animals=[placeholder],
+            vlm_subjects=["animal"],
+        )
+        assert list(fb.species) == ["deer"]
+        assert fb.overridden_clip == ()
+
+    # Generic prose caption + confirmed structured species appends species so Protect does not lose it.
+    generic_prose = reconcile_wildlife_with_vlm(
+        clip_species={"bobcat": bobcat},
+        by_crop={(1, 3000): bobcat},
+        description="An animal walks across the driveway.",
+        vlm_tags=["animal", "driveway"],
+        vision_enabled=True,
+        has_animal_detection=True,
+        vocab=vocab,
+        vlm_animals=["bobcat"],
+        vlm_subjects=["animal"],
+    )
+    assert list(generic_prose.species) == ["bobcat"]
+    assert generic_prose.append_species == ("bobcat",)
+
+    # Structured empty subjects=[] discards CLIP false positive even for non-standard wording.
+    empty = reconcile_wildlife_with_vlm(
+        clip_species={"bobcat": bobcat},
+        by_crop={(1, 3000): bobcat},
+        description="Quiet driveway at dusk.",
+        vlm_tags=["driveway"],
+        vision_enabled=True,
+        has_animal_detection=True,
+        vocab=vocab,
+        vlm_animals=[],
+        vlm_subjects=[],
+    )
+    assert empty.species == {}
+    assert empty.append_species == ()
+    assert empty.overridden_clip == ("bobcat",)
+
+    # Structured subjects=["animal"] with generic/empty animals lets CLIP supply the species.
+    generic = reconcile_wildlife_with_vlm(
+        clip_species={"bobcat": bobcat},
+        by_crop={(1, 3000): bobcat},
+        description="Dark silhouette moves near bushes.",
+        vlm_tags=["yard"],
+        vision_enabled=True,
+        has_animal_detection=True,
+        vocab=vocab,
+        vlm_animals=["animal"],
+        vlm_subjects=["animal"],
+    )
+    assert generic.species == {"bobcat": bobcat}
+    assert generic.append_species == ("bobcat",)
+    assert generic.overridden_clip == ()
+
+    # Structured animals=["hawk", "bird"] collapses superclass "bird".
+    hawk = WildlifeResult("hawk", 0.35, True, species_ram_tags("hawk", vocab))
+    collapsed = reconcile_wildlife_with_vlm(
+        clip_species={"hawk": hawk},
+        by_crop={(1, 3000): hawk},
+        description="A hawk glides past the fence.",
+        vlm_tags=[],
+        vision_enabled=True,
+        has_animal_detection=True,
+        vocab=vocab,
+        vlm_animals=["hawk", "bird"],
+        vlm_subjects=["animal"],
+    )
+    assert list(collapsed.species) == ["hawk"]
+    assert collapsed.append_species == ()

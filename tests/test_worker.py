@@ -391,3 +391,135 @@ async def test_multi_frame_same_tracker_consolidates_before_vlm_hint(worker):
     payload = worker._post_ram_callback.await_args.args[1]
     assert payload["description"] == "An animal stands on the driveway. Detected animal: deer."
     assert worker.recent_activity[0]["wildlife"] == [{"species": "deer", "isPredator": False}]
+
+
+async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logic(worker):
+    from keystone.worker import (
+        _description_mentions_class,
+        _is_empty_description,
+        _is_plausible_vehicle_person_link,
+    )
+
+    # Structured subjects=[] marks quiet non-standard captions empty without regex matching.
+    assert _is_empty_description("Quiet driveway at night.", subjects=[]) is True
+    assert _is_empty_description("Quiet driveway at night.", subjects=["animal"]) is False
+
+    # Multi-subject scenes still require the caption/tags to mention a class before storing it.
+    assert (
+        _description_mentions_class(
+            "White Tesla sedan exits the driveway.",
+            ["white", "tesla", "sedan"],
+            None,
+            "person",
+            subjects=["vehicle", "person"],
+        )
+        is False
+    )
+    assert (
+        _description_mentions_class(
+            "White Tesla sedan exits the driveway.",
+            ["white", "tesla", "sedan"],
+            None,
+            "vehicle",
+            subjects=["vehicle", "person"],
+        )
+        is True
+    )
+    # Fallback vocabulary preserves vehicle types and plural animals without subjects.
+    assert _description_mentions_class("Red coupe exits.", [], None, "vehicle") is True
+    assert _description_mentions_class("Blue hatchback parks.", [], None, "vehicle") is True
+    assert _description_mentions_class("Two foxes walk alongside a man.", [], None, "animal") is True
+    assert _description_mentions_class("Raccoons near the porch.", [], None, "animal") is True
+
+    # Structured vehicle_interaction overrides prose verb matching; fallback uses whole tokens.
+    assert (
+        _is_plausible_vehicle_person_link(
+            "Person climbs out of the parked SUV.",
+            face_inside_vehicle=False,
+            vehicle_interaction="occupant",
+        )
+        is True
+    )
+    assert (
+        _is_plausible_vehicle_person_link(
+            "Person walks past the driver side of the car.",
+            face_inside_vehicle=False,
+            vehicle_interaction="passing",
+        )
+        is False
+    )
+    assert (
+        _is_plausible_vehicle_person_link(
+            "A person stands on the doorstep in front of a parked car.",
+            face_inside_vehicle=False,
+        )
+        is False
+    )
+
+    # Structured animals=["deer"] overrides CLIP bobcat, appends deer to generic prose, and tags thumbnail.
+    worker.wildlife.classify = AsyncMock(return_value=None)
+    worker.vision.describe = AsyncMock(
+        return_value=VisionResult(
+            description="Animal stands still near the right edge of the driveway.",
+            tags=["driveway"],
+            subjects=["animal"],
+            animals=["deer"],
+            vehicle_interaction="none",
+        )
+    )
+    await execute(
+        worker,
+        "recognizeKeyFrames",
+        {
+            "ramType": "video",
+            "reqUrl": "/export",
+            "resUrl": "/result",
+            "camera": "cam",
+            "event": "evt-structured",
+            "start": 1000,
+            "end": 5000,
+            "keyMoments": [3000],
+            "thumbnailMeta": [
+                {
+                    "ts": 3000,
+                    "roi": {"trackerId": 1, "coord": [600, 200, 150, 180], "objectType": "animal"},
+                }
+            ],
+        },
+    )
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert payload["description"] == (
+        "Animal stands still near the right edge of the driveway. Detected animal: deer."
+    )
+    assert "deer" in {t["tag"] for t in payload["thumbnailTags"][0]["tags"]}
+    assert worker.recent_activity[0]["wildlife"] == [{"species": "deer", "isPredator": False}]
+    # Cross-camera sighting also carries the reconciled species for downstream cameras.
+    assert "Detected animal: deer." in worker._recent_sightings[-1].description
+
+    # describeImage path also consumes structured animals into description, tags, and sightings.
+    worker.vision.describe = AsyncMock(
+        return_value=VisionResult(
+            description="An animal crosses the driveway.",
+            tags=["driveway"],
+            subjects=["animal"],
+            animals=["deer"],
+        )
+    )
+    await execute(
+        worker,
+        "recognizeKeyFrames",
+        {
+            "ramType": "image",
+            "reqUrl": "/snapshot.jpg",
+            "resUrl": "/result",
+            "camera": "cam",
+            "event": "evt-desc-img",
+            "start": 6000,
+            "end": 6000,
+            "keyMoment": 6000,
+        },
+    )
+    desc_payload = worker._post_ram_callback.await_args.args[1]
+    assert desc_payload["description"] == "An animal crosses the driveway. Detected animal: deer."
+    assert "deer" in {t["tag"] for t in desc_payload["keyMomentsTags"][0]["tags"]}
+    assert "Detected animal: deer." in worker._recent_sightings[-1].description

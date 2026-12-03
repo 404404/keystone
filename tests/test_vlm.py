@@ -111,6 +111,32 @@ def test_compact_prompt_rules_and_schema_compatibility():
         '{"description":"Brown dog running.","tags":["dog"],"attributes":{"vehicle_color":""}}'
     )
     assert empty_attrs.attributes == {}
+    assert empty_attrs.subjects is None
+    assert empty_attrs.animals is None
+    assert empty_attrs.vehicle_interaction is None
+
+    # Structured subjects, animals, and vehicle_interaction are parsed and validated
+    structured = parse_vision_output(
+        '{"description":"Deer crosses driveway.","tags":["deer"],'
+        '"subjects":["animal","invalid","ANIMAL"],"animals":["Deer","  "],'
+        '"vehicle_interaction":"none"}'
+    )
+    assert structured.subjects == ["animal"]
+    assert structured.animals == ["deer"]
+    assert structured.vehicle_interaction == "none"
+
+    empty_scene = parse_vision_output(
+        '{"description":"Quiet driveway.","tags":[],"subjects":[],"animals":[],"vehicle_interaction":"invalid"}'
+    )
+    assert empty_scene.subjects == []
+    assert empty_scene.animals == []
+    assert empty_scene.vehicle_interaction is None
+
+    # Non-empty invalid subjects (e.g. ["deer"]) degrade to None instead of empty-scene []
+    invalid_subjects = parse_vision_output(
+        '{"description":"Deer on driveway.","tags":["deer"],"subjects":["deer"]}'
+    )
+    assert invalid_subjects.subjects is None
 
 
 # ---------------------------------------------------------------------------
