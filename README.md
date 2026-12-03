@@ -82,6 +82,17 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/seeARMS/keystone/main/sc
 
 It asks for your Protect controller's IPv4 address and your Ollama URL. Then it installs PostgreSQL with `pgvector` for Find Anything, Keystone in `/opt/keystone`, and a `keystone` systemd service that runs as its own user. Settings are in `/etc/keystone/config.yaml`; run `systemctl restart keystone` after you edit it. The first start downloads about 1.6 GB of models. To update, run the script again. It keeps your config, database and state. The script also works in a VM or on any machine running Debian 13 or Ubuntu 24.04 and newer.
 
+## Quick start (Unraid)
+
+The Unraid template runs Keystone and its PostgreSQL search database in one container, `ghcr.io/seearms/keystone-aio`, with everything stored in `/mnt/user/appdata/keystone`. Until it's listed in Community Applications, add the template from the Unraid terminal:
+
+```bash
+wget -O /boot/config/plugins/dockerMan/templates-user/my-Keystone.xml \
+  https://raw.githubusercontent.com/seeARMS/keystone/main/unraid/keystone.xml
+```
+
+Then go to **Docker → Add Container** and choose **Keystone**. Set **Network Type** to `br0` with a fixed IP address, because Protect expects all of Keystone's ports, including 443 and 8080, at one address. Fill in your Protect controller's IP and your Ollama URL, apply, and adopt the AI Key in **UniFi Protect → UniFi Devices**. The template's fields override `config.yaml` in the appdata folder, which holds every other setting.
+
 ## Quick start (Python 3.12+ / LXC / systemd)
 
 ```bash
