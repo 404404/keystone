@@ -253,6 +253,10 @@ class WebConfig:
 MIN_ANALYZE_WIDTH = 320
 
 
+DEFAULT_AUDIO_VAD_MIN_DBFS = -45.0
+DEFAULT_AUDIO_ALARMS_MIN_DBFS = -42.0
+
+
 @dataclass
 class AiPortConfig:
     enabled: bool = False
@@ -285,7 +289,7 @@ class AiPortConfig:
     audio_vad_min_speech_ms: int = 600
     audio_vad_hangover_ms: int = 2000
     audio_vad_max_event_seconds: float = 90.0
-    audio_vad_min_dbfs: float = -45.0
+    audio_vad_min_dbfs: float = DEFAULT_AUDIO_VAD_MIN_DBFS
     # Smart Audio alarm classification (the other 8 Protect alrm* types) via Apache-2.0 YAMNet ONNX.
     # Lazy-loaded only when Protect enables at least one non-speech audio alarm on an audio camera.
     audio_alarms_enabled: bool = True
@@ -297,7 +301,7 @@ class AiPortConfig:
     audio_alarms_hangover_ms: int = 3500
     audio_alarms_cooldown_ms: int = 5000
     audio_alarms_max_event_seconds: float = 90.0
-    audio_alarms_min_dbfs: float = -42.0
+    audio_alarms_min_dbfs: float = DEFAULT_AUDIO_ALARMS_MIN_DBFS
     # Initial FLV audio header wait before falling back to video-only (retried on later reconnects).
     flv_audio_header_timeout: float = 15.0
     # Package detection (Protect "package" + "packageMaincam") via Apache-2.0 D-FINE Small

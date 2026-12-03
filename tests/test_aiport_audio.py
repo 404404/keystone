@@ -38,6 +38,7 @@ from keystone.aiport_audio import (
     AUDIOSET_VEHICLE_HORN,
     CONTEXT_SAMPLES,
     FRAME_MS,
+    SILERO_SILENCE_SKIP_FRAMES,
     SILERO_VAD_SHA256,
     WINDOW_SAMPLES,
     YAMNET_AUDIO_TYPES,
@@ -1038,6 +1039,14 @@ def test_score_yamnet_alarms_maps_all_8_classes_and_guards():
         _scores(**{str(AUDIOSET_GLASS): 0.55, str(AUDIOSET_SHATTER): 0.15}), rms=0.035, peak=0.28
     )
     assert glass_shatter_combo["alrmGlassBreak"] >= 0.50
+    # Stronger shatter evidence must never lower a qualifying glass-impact score (monotonicity)
+    below_shatter = score_yamnet_alarms(
+        _scores(**{str(AUDIOSET_GLASS): 0.80, str(AUDIOSET_SHATTER): 0.19}), rms=0.05, peak=0.36
+    )
+    above_shatter = score_yamnet_alarms(
+        _scores(**{str(AUDIOSET_GLASS): 0.80, str(AUDIOSET_SHATTER): 0.21}), rms=0.05, peak=0.36
+    )
+    assert above_shatter["alrmGlassBreak"] >= below_shatter["alrmGlassBreak"] >= 0.75
 
     with pytest.raises(ValueError, match="Expected 521"):
         score_yamnet_alarms(np.zeros(10, dtype=np.float32))
@@ -1816,19 +1825,97 @@ async def test_silero_vad_skips_onnx_on_silent_batch_when_gated(tmp_path: Path):
     await det.prepare()
     stream = SileroVadStreamState()
 
-    # Loud batch runs ONNX and mutates RNN state
+    # Fresh dormant stream skips ONNX immediately on quiet audio (-54 dBFS)
+    quiet_2 = np.full(WINDOW_SAMPLES * 2, 0.002, dtype=np.float32)
+    probs_init, rms_init = await det.process(stream, quiet_2)
+    assert probs_init.tolist() == [0.0, 0.0]
+    assert rms_init[0] == pytest.approx(0.002, rel=1e-3)
+    assert len(session.calls) == 0 and det.frames_inferred == 0
+
+    # Loud batch wakes ONNX and mutates RNN state
     loud = np.full(WINDOW_SAMPLES * 2, 0.2, dtype=np.float32)
     probs, _ = await det.process(stream, loud)
     assert probs.tolist() == [1.0, 1.0] and len(session.calls) == 2 and det.frames_inferred == 2
     assert float(stream.state.mean()) == 2.0
 
-    # Quiet batch (-54 dBFS) skips ONNX entirely and resets RNN state
-    quiet = np.full(WINDOW_SAMPLES * 2, 0.002, dtype=np.float32)
-    probs_q, rms_q = await det.process(stream, quiet)
-    assert probs_q.tolist() == [0.0, 0.0]
-    assert rms_q[0] == pytest.approx(0.002, rel=1e-3)
-    assert len(session.calls) == 2 and det.frames_inferred == 2
+    # Brief quiet gap (< SILERO_SILENCE_SKIP_FRAMES) keeps carrying state through ONNX
+    probs_gap, _ = await det.process(stream, quiet_2)
+    assert len(probs_gap) == 2 and len(session.calls) == 4 and det.frames_inferred == 4
+    assert float(stream.state.mean()) == 4.0
+
+    # Sustained silence reaching SILERO_SILENCE_SKIP_FRAMES resets RNN state and skips further ONNX
+    remaining = SILERO_SILENCE_SKIP_FRAMES - 2
+    quiet_tail = np.full(WINDOW_SAMPLES * (remaining + 4), 0.002, dtype=np.float32)
+    probs_tail, _ = await det.process(stream, quiet_tail)
+    assert len(session.calls) == 2 + SILERO_SILENCE_SKIP_FRAMES
+    assert det.frames_inferred == 2 + SILERO_SILENCE_SKIP_FRAMES
+    assert probs_tail[-4:].tolist() == [0.0, 0.0, 0.0, 0.0]
     assert float(stream.state.mean()) == 0.0
+
+    # Subsequent all-quiet batch hits the fast path with zero ONNX calls
+    probs_dormant, _ = await det.process(stream, quiet_2)
+    assert probs_dormant.tolist() == [0.0, 0.0]
+    assert len(session.calls) == 2 + SILERO_SILENCE_SKIP_FRAMES
+
+
+async def test_silero_vad_quiet_gap_is_batch_boundary_invariant(tmp_path: Path):
+    model_dir = tmp_path / "vad_invariance"
+    sha = _write_model(model_dir)
+
+    class _StatefulSession(_FakeSession):
+        def run(self, _names, feeds):
+            state = feeds["state"]
+            x = feeds["input"]
+            # Output depends nonlinearly on carried recurrent state and current frame
+            next_state = state * 0.9 + float(np.mean(np.abs(x)))
+            prob = float(np.clip(next_state.mean(), 0.0, 1.0))
+            self.calls.append((x.copy(), state.copy()))
+            return [np.array([[prob]], dtype=np.float32), next_state.astype(np.float32)]
+
+    det_a = SileroVadDetector(
+        model_dir=model_dir,
+        auto_download=False,
+        min_dbfs=-45.0,
+        sha256=sha,
+        session_factory=lambda _p: _StatefulSession(),
+    )
+    det_b = SileroVadDetector(
+        model_dir=model_dir,
+        auto_download=False,
+        min_dbfs=-45.0,
+        sha256=sha,
+        session_factory=lambda _p: _StatefulSession(),
+    )
+    await det_a.prepare()
+    await det_b.prepare()
+
+    loud_4 = np.full(WINDOW_SAMPLES * 4, 0.25, dtype=np.float32)
+    quiet_8 = np.full(WINDOW_SAMPLES * 8, 0.002, dtype=np.float32)
+    quiet_40 = np.full(WINDOW_SAMPLES * 40, 0.002, dtype=np.float32)
+    pcm = np.concatenate([loud_4, quiet_8, loud_4, quiet_40, loud_4])
+
+    # Partition A: 8-frame batches (puts quiet_8 in one batch)
+    stream_a = SileroVadStreamState()
+    out_a = []
+    for pos in range(0, len(pcm), WINDOW_SAMPLES * 8):
+        p, _ = await det_a.process(stream_a, pcm[pos : pos + WINDOW_SAMPLES * 8])
+        out_a.append(p)
+
+    # Partition B: shifted batches (4 frames first, then 8-frame batches, splitting quiet_8 across batches)
+    stream_b = SileroVadStreamState()
+    out_b = []
+    p0, _ = await det_b.process(stream_b, pcm[: WINDOW_SAMPLES * 4])
+    out_b.append(p0)
+    for pos in range(WINDOW_SAMPLES * 4, len(pcm), WINDOW_SAMPLES * 8):
+        p, _ = await det_b.process(stream_b, pcm[pos : pos + WINDOW_SAMPLES * 8])
+        out_b.append(p)
+
+    probs_a = np.concatenate(out_a)
+    probs_b = np.concatenate(out_b)
+    assert np.allclose(probs_a, probs_b, atol=1e-7)
+    assert np.allclose(stream_a.state, stream_b.state, atol=1e-7)
+    assert np.allclose(stream_a.context, stream_b.context, atol=1e-7)
+    assert det_a.frames_inferred == det_b.frames_inferred
 
 
 async def test_yamnet_skips_onnx_on_silent_windows_and_handles_mixed_bursts(tmp_path: Path):

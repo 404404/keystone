@@ -30,6 +30,7 @@ from typing import Any
 
 import numpy as np
 
+from .config import DEFAULT_AUDIO_ALARMS_MIN_DBFS, DEFAULT_AUDIO_VAD_MIN_DBFS
 from .ort_runtime import guard_session
 
 LOG = logging.getLogger(__name__)
@@ -140,8 +141,7 @@ AUDIO_STATES = ("enter", "moving", "leave", "none")
 MIN_DBFS = -90.0
 USER_AGENT = "keystone-aiport-audio/1.0"
 DEFAULT_AUDIO_ALARMS_THRESHOLD = 0.35
-DEFAULT_AUDIO_VAD_MIN_DBFS = -45.0
-DEFAULT_AUDIO_ALARMS_MIN_DBFS = -42.0
+SILERO_SILENCE_SKIP_FRAMES = 32  # ~1.024 s of below-floor audio before resetting RNN state
 _ZERO_ALARM_SCORES: dict[str, float] = {k: 0.0 for k in YAMNET_AUDIO_TYPES}
 
 
@@ -321,12 +321,11 @@ def score_yamnet_alarms(
     has_glass_impact = (peak_val >= 0.35 and rms_val >= 0.045) or (
         peak_val >= 0.25 and rms_val >= 0.03 and crest >= 4.0 and s_shatter >= 0.10
     )
+    glass_break = 0.0
     if s_shatter >= 0.20 and has_shatter_energy:
-        glass_break = min(1.0, max(s_shatter, 0.70 * s_shatter + 0.35 * s_glass))
-    elif has_glass_impact:
-        glass_break = min(1.0, 0.85 * s_glass + 0.50 * s_shatter)
-    else:
-        glass_break = 0.0
+        glass_break = max(glass_break, min(1.0, max(s_shatter, 0.70 * s_shatter + 0.35 * s_glass)))
+    if has_glass_impact:
+        glass_break = max(glass_break, min(1.0, 0.85 * s_glass + 0.50 * s_shatter))
 
     return {
         "alrmBark": bark,
@@ -894,11 +893,13 @@ class SileroVadStreamState:
         default_factory=lambda: np.zeros((1, CONTEXT_SAMPLES), dtype=np.float32)
     )
     pending: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    quiet_frames: int = SILERO_SILENCE_SKIP_FRAMES  # starts dormant (state is all zeros)
 
     def reset(self) -> None:
         self.state = np.zeros(STATE_SHAPE, dtype=np.float32)
         self.context = np.zeros((1, CONTEXT_SAMPLES), dtype=np.float32)
         self.pending = np.zeros(0, dtype=np.float32)
+        self.quiet_frames = SILERO_SILENCE_SKIP_FRAMES
 
 
 def ensure_silero_vad_model(
@@ -991,13 +992,25 @@ class SileroVadDetector:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 raise
 
-    def infer_frames_sync(self, stream: SileroVadStreamState, frames: np.ndarray) -> np.ndarray:
+    def infer_frames_sync(
+        self,
+        stream: SileroVadStreamState,
+        frames: np.ndarray,
+        frame_rms: np.ndarray | None = None,
+    ) -> np.ndarray:
         """Run consecutive [N, 512] frames through Silero, carrying ``stream`` state."""
         if self._session is None:
             raise RuntimeError("Silero VAD is not prepared")
         frames = np.asarray(frames, dtype=np.float32).reshape(-1, WINDOW_SAMPLES)
         probs = np.zeros(len(frames), dtype=np.float32)
+        min_rms = self._min_rms
+        if min_rms > 0.0 and frame_rms is None:
+            frame_rms = np.sqrt(np.mean(np.square(frames, dtype=np.float32), axis=1))
         for i, frame in enumerate(frames):
+            is_quiet = min_rms > 0.0 and float(frame_rms[i]) < min_rms  # type: ignore[index]
+            if is_quiet and stream.quiet_frames >= SILERO_SILENCE_SKIP_FRAMES:
+                stream.context = frame[-CONTEXT_SAMPLES:].reshape(1, CONTEXT_SAMPLES).copy()
+                continue
             x = np.concatenate([stream.context, frame[None, :]], axis=1)
             out, state = self._session.run(
                 None, {"input": x, "state": stream.state, "sr": self._sr}
@@ -1005,7 +1018,13 @@ class SileroVadDetector:
             stream.state = np.asarray(state, dtype=np.float32)
             stream.context = x[:, -CONTEXT_SAMPLES:]
             probs[i] = float(np.asarray(out).reshape(-1)[0])
-        self.frames_inferred += len(frames)
+            self.frames_inferred += 1
+            if is_quiet:
+                stream.quiet_frames += 1
+                if stream.quiet_frames >= SILERO_SILENCE_SKIP_FRAMES:
+                    stream.state.fill(0.0)
+            else:
+                stream.quiet_frames = 0
         return probs
 
     async def process(
@@ -1022,11 +1041,14 @@ class SileroVadDetector:
             return empty, empty
         frames = buf[: n * WINDOW_SAMPLES].reshape(n, WINDOW_SAMPLES)
         rms = np.sqrt(np.mean(np.square(frames, dtype=np.float32), axis=1)).astype(np.float32)
-        if self._min_rms > 0.0 and float(rms.max()) < self._min_rms:
-            stream.state.fill(0.0)
+        if (
+            self._min_rms > 0.0
+            and stream.quiet_frames >= SILERO_SILENCE_SKIP_FRAMES
+            and float(rms.max()) < self._min_rms
+        ):
             stream.context = frames[-1:, -CONTEXT_SAMPLES:].copy()
             return np.zeros(n, dtype=np.float32), rms
-        probs = await asyncio.to_thread(self.infer_frames_sync, stream, frames)
+        probs = await asyncio.to_thread(self.infer_frames_sync, stream, frames, rms)
         return probs, rms
 
     def status(self) -> dict[str, Any]:
@@ -1266,10 +1288,7 @@ class YamnetAudioClassifier:
             float(np.sqrt(np.mean(np.square(win, dtype=np.float32)))) for win, _ in windows
         ]
         if self._min_rms > 0.0 and all(r < self._min_rms for r in rms_list):
-            return [
-                (dict(_ZERO_ALARM_SCORES), r, trailing_ms)
-                for (_, trailing_ms), r in zip(windows, rms_list, strict=True)
-            ]
+            return self._infer_batch_sync(windows, rms_list)
         return await asyncio.to_thread(self._infer_batch_sync, windows, rms_list)
 
     def status(self) -> dict[str, Any]:
