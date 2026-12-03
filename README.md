@@ -268,7 +268,11 @@ pytest -v
 
 #### Dashboard
 
-The status dashboard (`:8088`) is a React + [shadcn/ui](https://ui.shadcn.com) app in `web/` (Vite, Tailwind CSS v4, TypeScript). It compiles to a single self-contained HTML file, `src/keystone/ui/index.html`, which is committed so `pip install` and Docker builds don't need Node. Keystone serves that file with the current status embedded as JSON, then the page refreshes itself from `/api/status`, `/api/events` and `/api/activity` every 3 seconds.
+The status dashboard (`:8088`) is a React + [shadcn/ui](https://ui.shadcn.com) app in `web/` (Vite, Tailwind CSS v4, TypeScript). It compiles to a single self-contained HTML file, `src/keystone/ui/index.html`, which is committed so `pip install` and Docker builds don't need Node. Keystone embeds a status snapshot in the page and polls for updates while the dashboard is live.
+
+Keystone keeps 30 days of activity in `<state_dir>/activity.sqlite3`. Only the 20 most recent entries can retain thumbnail images. Keep the state directory across upgrades and restarts (Docker Compose already mounts it). History starts with the first run of a version that supports it. Events discarded by an older version are unavailable.
+
+Use the Activity time selector to browse the last hour, 24 hours, 7 days, or 30 days. Timestamps use your browser’s local time and show when Keystone recorded each item. Search and category filters cover the selected period, including older pages. The Cameras table uses the same period for its Events column, which counts AI Port smart detection and audio messages. One detection can produce several messages as it starts, updates, and ends. Frames are counted since startup.
 
 ```bash
 cd web

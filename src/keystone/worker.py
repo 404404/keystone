@@ -31,6 +31,7 @@ from .control import CommandError, DeviceStateStore
 from .embedder import CLIP_DIM, Embedder
 from .enhancer import FaceEnhancer
 from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
+from .history import MAX_THUMB_ITEMS, HistoryStore
 from .lpr import (
     LicensePlateRecognizer,
     PlateEventResult,
@@ -253,7 +254,7 @@ _STT_BUDGET_SECONDS = 120.0
 _STT_REQUIRED_FIELDS = ("camera", "event", "reqUrl")
 
 ACTIVITY_MAX_ITEMS = 60
-ACTIVITY_MAX_THUMB_ITEMS = 20
+ACTIVITY_MAX_THUMB_ITEMS = MAX_THUMB_ITEMS
 ACTIVITY_MAX_THUMB_BYTES = 12 * 1024  # Strict 12 KB cap per thumbnail (20 * 12 KB <= 240 KB)
 
 
@@ -1038,6 +1039,7 @@ class WorkerService:
         stt: Transcriber | None = None,
         lpr: LicensePlateRecognizer | None = None,
         detector: YoloxDetector | None = None,
+        history: HistoryStore | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -1052,6 +1054,7 @@ class WorkerService:
         self.stt = stt
         self.lpr = lpr
         self.detector = detector
+        self.history = history
         self.wildlife = WildlifeClassifier(embedder, vocab)
 
         # Live jobs (recognizeKeyFrames, describeImage, on_demand, reverify) and retroactive
@@ -1126,14 +1129,17 @@ class WorkerService:
             return cam.name
         return camera_id
 
-    def record_activity(
-        self, entry: dict[str, Any], *, thumb_jpeg: bytes | None = None
+    async def record_activity(
+        self, entry: dict[str, Any], *, thumb_jpeg: bytes | None = None, worker_event: bool = False
     ) -> dict[str, Any]:
         item = dict(entry)
         cam_id = str(item.get("cameraId") or "")
         if cam_id and not item.get("cameraName"):
             item["cameraName"] = self._camera_label(cam_id)
-        return append_activity(self.recent_activity, item, thumb_jpeg=thumb_jpeg)
+        item = append_activity(self.recent_activity, item, thumb_jpeg=thumb_jpeg)
+        if self.history is not None:
+            await self.history.record_async(dict(item), worker_event=worker_event)
+        return item
 
     @staticmethod
     def _pick_activity_thumb(
@@ -2966,7 +2972,7 @@ class WorkerService:
             len(jpeg),
             elapsed_ms / 1000.0,
         )
-        self.record_activity(
+        await self.record_activity(
             {
                 "kind": "enhance",
                 "cameraId": cam_id,
@@ -3110,12 +3116,13 @@ class WorkerService:
             "elapsedMs": elapsed_ms,
         }
         self.recent_events.appendleft(stt_record)
-        self.record_activity(
+        await self.record_activity(
             {
                 **stt_record,
                 "kind": "stt",
                 "audioSeconds": round(audio_seconds, 1),
-            }
+            },
+            worker_event=True,
         )
 
     async def _classify_animal(self, vector: list[float]) -> WildlifeResult | None:
@@ -3720,8 +3727,9 @@ class WorkerService:
             event_record["wildlife"] = [{"species": w.species, "isPredator": w.is_predator}
                                        for w in wildlife_species.values()]
         self.recent_events.appendleft(event_record)
-        self.record_activity(
+        await self.record_activity(
             {**event_record, "kind": "caption"},
+            worker_event=True,
             thumb_jpeg=self._pick_activity_thumb(face_result, plate_result),
         )
         await self.notifier.notify(
@@ -3869,7 +3877,7 @@ class WorkerService:
         self.caption_count += 1
         self.caption_total_ms += elapsed_ms
         self.last_caption_ms = elapsed_ms
-        self.record_activity(
+        await self.record_activity(
             {
                 "kind": "caption",
                 "subtype": "image",
@@ -4164,7 +4172,7 @@ class WorkerService:
         self.caption_count += 1
         self.caption_total_ms += elapsed_ms
         self.last_caption_ms = elapsed_ms
-        self.record_activity(
+        await self.record_activity(
             {
                 "kind": "caption",
                 "subtype": "on_demand",

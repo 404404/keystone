@@ -8,6 +8,7 @@ import { ServiceSheet, Services } from "@/components/services"
 import { SiteFooter } from "@/components/site-footer"
 import { SiteHeader } from "@/components/site-header"
 import { TooltipProvider } from "@/components/ui/tooltip"
+import { useActivityHistory } from "@/hooks/use-activity-history"
 import { useKeystoneData } from "@/hooks/use-keystone-data"
 import { useNow, useTheme } from "@/hooks/use-theme"
 import type { FeedItem, ServiceId } from "@/lib/derive"
@@ -23,6 +24,9 @@ export default function App() {
   const now = data.connection === "snapshot" && data.generatedAt ? data.generatedAt : clock
 
   const feed = useMemo(() => mergeFeed(events, activity, status.cameras), [events, activity, status.cameras])
+  const localHistory = Boolean(data.demo) || data.connection === "snapshot"
+  const historyTime = data.connection === "snapshot" ? now : data.lastUpdated ?? now
+  const history = useActivityHistory(localHistory, feed, status.cameras, historyTime, data.live)
   const services = useMemo(() => deriveServices(status, events, feed), [status, events, feed])
   const cameras = useMemo(() => deriveCameras(status), [status])
   const health = useMemo(() => overallHealth(services), [services])
@@ -50,13 +54,13 @@ export default function App() {
           live={data.live}
           setLive={data.setLive}
           lastUpdated={data.lastUpdated}
-          refresh={data.refresh}
+          refresh={() => { data.refresh(); history.refresh() }}
           theme={preference}
           setTheme={setPreference}
           sections={[
             { id: "services", label: "Services", tone: health.tone === "ok" ? undefined : health.tone },
             { id: "cameras", label: "Cameras" },
-            { id: "activity", label: "Activity", count: feed.length },
+            { id: "activity", label: "Activity", count: history.counts?.all },
           ]}
         />
         <main className="mx-auto max-w-[1200px] space-y-12 px-4 pb-16 sm:px-6">
@@ -73,12 +77,16 @@ export default function App() {
             onOpenService={(s) => setOpenServiceId(s.id)}
           />
           <Services services={services} onOpen={(s) => setOpenServiceId(s.id)} />
-          <Cameras cameras={cameras} aiportEnabled={Boolean(status.aiport?.enabled)} />
+          <Cameras
+            cameras={cameras}
+            aiportEnabled={Boolean(status.aiport?.enabled)}
+            range={localHistory || history.recentOnly ? null : history.range}
+            cameraCounts={history.cameraCounts}
+          />
           <Activity
-            feed={feed}
+            history={history}
             now={now}
             onOpen={setOpenEvent}
-            live={data.connection !== "snapshot"}
           />
         </main>
         <SiteFooter

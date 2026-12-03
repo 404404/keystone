@@ -259,9 +259,10 @@ function detectAccelerationBase(status: KeystoneStatus): AccelView {
 // Activity feed
 // ---------------------------------------------------------------------------
 
-export type Category = "caption" | "face" | "lpr" | "audio" | "package"
+export type Category = "detection" | "caption" | "face" | "lpr" | "audio" | "package"
 export const CATEGORIES: { key: "all" | Category; label: string }[] = [
   { key: "all", label: "All" },
+  { key: "detection", label: "Detections" },
   { key: "caption", label: "Captions" },
   { key: "face", label: "Faces" },
   { key: "lpr", label: "Plates" },
@@ -275,10 +276,11 @@ export interface FeedItem extends FeedEvent {
   key: string
 }
 
-export type KindTone = "caption" | "face" | "lpr" | "audio" | "package"
+export type KindTone = Category
 
 export function itemKind(item: FeedEvent): { label: string; tone: KindTone } {
   const k = str(item.kind || item.type).toLowerCase()
+  if (k === "detection") return { label: "Detection", tone: "detection" }
   if (k === "stt" || k === "speechtotext") return { label: "Speech", tone: "audio" }
   if (k === "audio") return { label: "Audio", tone: "audio" }
   if (k === "enhance") return { label: "Enhance", tone: "face" }
@@ -302,6 +304,7 @@ export function itemCategories(item: FeedEvent): Category[] {
     if (!cats.includes(c)) cats.push(c)
   }
   const k = str(item.kind || item.type).toLowerCase()
+  if (k === "detection") add("detection")
   if (!k || ["caption", "recognizekeyframes", "describeimage", "on_demand"].includes(k)) add("caption")
   if (k === "face" || k === "enhance") add("face")
   if (k === "lpr") add("lpr")
@@ -358,6 +361,25 @@ export function resolveCameraName(
   return camId || "Unknown camera"
 }
 
+/** Normalize stored history, recent activity, and embedded snapshots for display. */
+export function toFeedItem(raw: FeedEvent, cameras: KeystoneStatus["cameras"], index: number): FeedItem {
+  const camId = str(raw.cameraId)
+  const kind = itemKind(raw).label
+  const evId = str(raw.eventId)
+  const key = raw.historyId != null ? String(raw.historyId)
+    : evId ? `${evId}|${kind}` : `${num(raw.timestamp)}|${kind}|${camId}|${index}`
+  const item = {
+    ...raw,
+    key,
+    cameraName: resolveCameraName(camId, raw.cameraName, cameras),
+    categories: itemCategories(raw),
+  }
+  const thumb = safeThumb(item.thumbnail)
+  if (thumb) item.thumbnail = thumb
+  else delete item.thumbnail
+  return item
+}
+
 export const FEED_LIMIT = 80
 
 /** Merge the activity ring buffer with recent caption events, newest first, de-duplicated. */
@@ -370,23 +392,9 @@ export function mergeFeed(
   const seen = new Set<string>()
   const add = (raw: FeedEvent, index: number) => {
     if (!raw || typeof raw !== "object") return
-    const item = { ...raw } as FeedItem
-    const camId = str(item.cameraId)
-    item.cameraName = resolveCameraName(camId, item.cameraName, cameras)
-    const thumb = safeThumb(item.thumbnail)
-    if (thumb) item.thumbnail = thumb
-    else delete item.thumbnail
-    const kind = itemKind(item).label
-    const evId = str(item.eventId)
-    if (evId) {
-      const dedupe = `${evId}|${kind}`
-      if (seen.has(dedupe)) return
-      seen.add(dedupe)
-      item.key = dedupe
-    } else {
-      item.key = `${num(item.timestamp)}|${kind}|${camId}|${index}`
-    }
-    item.categories = itemCategories(item)
+    const item = toFeedItem(raw, cameras, index)
+    if (seen.has(item.key)) return
+    seen.add(item.key)
     out.push(item)
   }
   ;(activity ?? []).forEach(add)
@@ -396,7 +404,7 @@ export function mergeFeed(
 }
 
 export function countCategories(feed: FeedItem[]): Record<"all" | Category, number> {
-  const counts = { all: feed.length, caption: 0, face: 0, lpr: 0, audio: 0, package: 0 }
+  const counts = { all: feed.length, detection: 0, caption: 0, face: 0, lpr: 0, audio: 0, package: 0 }
   for (const item of feed) for (const c of item.categories) counts[c] += 1
   return counts
 }

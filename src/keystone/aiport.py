@@ -65,6 +65,7 @@ from .config import Config
 from .control import DeviceStateStore
 from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
+from .history import HistoryStore
 from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection, PlateVoteTracker
 from .ort_runtime import probe_vaapi_device
 from .tls import (
@@ -245,8 +246,10 @@ class AiPortService:
         lpr: LicensePlateRecognizer | None = None,
         embedder: Embedder | None = None,
         package_detector: DFinePackageDetector | None = None,
+        history: HistoryStore | None = None,
     ) -> None:
         self.config = config
+        self.history = history
         # Shared with the AI Key worker (no duplicate model weights in RAM).
         self.face_recognizer = face_recognizer
         self.lpr = lpr
@@ -1628,7 +1631,9 @@ class AiPortService:
         return wall_ms, stream_ms, int(now_mono * 1000)
 
     async def _emit_audio_event(self, cam: PairedCameraState, payload: dict[str, Any]) -> None:
-        await self._send_msg("EventSmartAudio", payload)
+        if not await self._send_msg("EventSmartAudio", payload):
+            return
+        activities = []
         cam.audio_events_emitted += 1
         self.total_audio_events += 1
         transitions: list[str] = []
@@ -1666,7 +1671,7 @@ class AiPortService:
                         if audio_type == "alrmSpeak"
                         else f"Smart audio {audio_type} detected via YAMNet{level_suffix}"
                     )
-                    append_activity(
+                    item = append_activity(
                         self.recent_activity,
                         {
                             "kind": "audio",
@@ -1681,6 +1686,9 @@ class AiPortService:
                             "description": desc,
                         },
                     )
+                    activities.append(dict(item))
+        if self.history is not None:
+            await self.history.record_async(*activities, emitted_by=cam.device_id)
 
     async def _flush_audio_leave(self, cam: PairedCameraState) -> None:
         tracker = cam.audio_tracker
@@ -1920,8 +1928,7 @@ class AiPortService:
                 if names
                 else f"AI Port detected {len(faces)} quality face(s) for Protect"
             )
-            append_activity(
-                self.recent_activity,
+            await self._record_activity(
                 {
                     "kind": "face",
                     "source": "aiport",
@@ -1969,7 +1976,7 @@ class AiPortService:
             voter.add(plate)
             chosen = voter.consensus() or plate
             if cam.tracker.set_plate(tid, chosen.text, chosen.confidence, chosen.candidates):
-                self._record_plate(cam, chosen)
+                await self._record_plate(cam, chosen)
 
     async def _scan_plates(
         self, cam: PairedCameraState, frame: bytes, wall_ms: int,
@@ -1987,13 +1994,17 @@ class AiPortService:
             LOG.debug("AI Port LPR failed for %s: %s", cam.device_id, exc)
             return []
 
-    def _record_plate(self, cam: PairedCameraState, plate: PlateDetection) -> None:
+    async def _record_activity(self, entry: dict[str, Any], *, thumb_jpeg: bytes | None = None) -> None:
+        item = append_activity(self.recent_activity, entry, thumb_jpeg=thumb_jpeg)
+        if self.history is not None:
+            await self.history.record_async(dict(item))
+
+    async def _record_plate(self, cam: PairedCameraState, plate: PlateDetection) -> None:
         cam.plates_recognized += 1
         self.total_plates += 1
         cam_name = self._camera_name(cam.device_id) or cam.device_id
         vehicle_label = self.config.vehicles.get(plate.text) or plate.text
-        append_activity(
-            self.recent_activity,
+        await self._record_activity(
             {
                 "kind": "lpr",
                 "source": "aiport",
@@ -2105,8 +2116,7 @@ class AiPortService:
             self.total_packages += len(arrivals)
             best_conf = max(d.confidence for d in arrivals)
             cam_name = self._camera_name(cam.device_id) or cam.device_id
-            append_activity(
-                self.recent_activity,
+            await self._record_activity(
                 {
                     "kind": "package",
                     "source": "aiport",
@@ -2126,6 +2136,34 @@ class AiPortService:
                 best_conf,
             )
         return arrivals
+
+    async def _emit_smart_event(self, cam: PairedCameraState, payload: dict[str, Any]) -> None:
+        if not await self._send_msg("EventSmartDetect", payload):
+            return
+        cam.events_emitted += 1
+        self.total_smart_events += 1
+        activities = []
+        edge = payload.get("edgeType")
+        if edge in {"enter", "leave"}:
+            types = sorted({d["objectType"] for d in payload.get("descriptors") or []})
+            LOG.info(
+                "AI Port EventSmartDetect %s cam=%s objects=%s snaps=%d",
+                edge, cam.device_id, types, len(payload.get("smartDetectSnapshots") or []),
+            )
+            # The package detector already records its own arrival activity with confidence.
+            detected = [t for t in types if t != "package"]
+            if edge == "enter" and detected:
+                item = append_activity(self.recent_activity, {
+                    "kind": "detection",
+                    "source": "aiport",
+                    "cameraId": cam.device_id,
+                    "cameraName": self._camera_name(cam.device_id) or cam.device_id,
+                    "tags": detected,
+                    "description": f"Detected {', '.join(detected)}",
+                })
+                activities.append(dict(item))
+        if self.history is not None:
+            await self.history.record_async(*activities, emitted_by=cam.device_id)
 
     async def _analyze_camera_loop(self, cam: PairedCameraState) -> None:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
@@ -2243,7 +2281,7 @@ class AiPortService:
                                 )
                                 if cam.tracker.matches_zone(det):
                                     all_dets.append(det)
-                                    self._record_plate(cam, plate)
+                                    await self._record_plate(cam, plate)
 
                         events = cam.tracker.update(
                             all_dets,
@@ -2255,33 +2293,7 @@ class AiPortService:
                         )
                         self._update_package_person_state(cam, dets, now_mono)
                         for ev_payload in events:
-                            await self._send_msg("EventSmartDetect", ev_payload)
-                            cam.events_emitted += 1
-                            self.total_smart_events += 1
-                            if ev_payload.get("edgeType") in {"enter", "leave"}:
-                                types = sorted(
-                                    {d["objectType"] for d in ev_payload.get("descriptors") or []}
-                                )
-                                LOG.info(
-                                    "AI Port EventSmartDetect %s cam=%s objects=%s snaps=%d",
-                                    ev_payload.get("edgeType"),
-                                    cam.device_id,
-                                    types,
-                                    len(ev_payload.get("smartDetectSnapshots") or []),
-                                )
-                                if ev_payload.get("edgeType") == "enter" and "package" in types:
-                                    cam_name = self._camera_name(cam.device_id) or cam.device_id
-                                    append_activity(
-                                        self.recent_activity,
-                                        {
-                                            "kind": "package",
-                                            "source": "aiport",
-                                            "cameraId": cam.device_id,
-                                            "cameraName": cam_name,
-                                            "tags": ["package"],
-                                            "description": "Package detected on paired ONVIF camera",
-                                        },
-                                    )
+                            await self._emit_smart_event(cam, ev_payload)
                         if (
                             now_mono - cam.lpr_last_mono >= LPR_MIN_INTERVAL_S
                             and has_vehicle

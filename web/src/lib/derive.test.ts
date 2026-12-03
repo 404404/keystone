@@ -101,7 +101,7 @@ describe("activity feed", () => {
   })
 
   it("categorises items for the filter bar", () => {
-    expect(countCategories(feed)).toEqual({ all: 9, caption: 5, face: 4, lpr: 2, audio: 2, package: 2 })
+    expect(countCategories(feed)).toEqual({ all: 9, detection: 0, caption: 5, face: 4, lpr: 2, audio: 2, package: 2 })
     expect(itemCategories({ kind: "lpr" })).toEqual(["lpr"])
     expect(itemCategories({ tags: ["Parcel"] })).toEqual(["caption", "package"])
     expect(itemCategories({ kind: "stt", transcript: "hi" })).toEqual(["audio"])
