@@ -54,6 +54,7 @@ def setup_compose(tmp_path, monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     (tmp_path / "config.example.yaml").write_bytes((REPO / "config.example.yaml").read_bytes())
+    (tmp_path / "docker-compose.yml").write_bytes((REPO / "docker-compose.yml").read_bytes())
     monkeypatch.setattr(module, "REPO", tmp_path)
     monkeypatch.setattr(module, "subprocess", SimpleNamespace(run=Mock()))
     monkeypatch.setattr(

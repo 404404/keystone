@@ -1,4 +1,13 @@
-"""Prepare the local files used by docker-compose.yml on a Linux Docker host."""
+"""Prepare the local files used by docker-compose.yml on a Linux Docker host.
+
+Works either inside a cloned repository (scripts/setup-compose.py) or standalone
+in an empty directory without cloning. When config.example.yaml or a Compose
+file is not present locally, it downloads them from GitHub (override the branch
+or tag with KEYSTONE_REF; pass KEYSTONE_CONTROLLER_IP and
+KEYSTONE_VISION_BASE_URL to skip prompts).
+"""
+
+from __future__ import annotations
 
 import ipaddress
 import json
@@ -6,19 +15,61 @@ import os
 import re
 import secrets
 import subprocess
+import urllib.request
 from collections.abc import Mapping
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-REPO = Path(__file__).resolve().parents[1]
 KEYSTONE_ID = "10001"  # UID and GID of the keystone user in the image
+RAW_BASE_URL = "https://raw.githubusercontent.com/seeARMS/keystone"
+COMPOSE_FILENAMES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
 
 
-def create_private_file(path: Path, contents: str) -> None:
-    # Publish a complete, owner-only file. An existing file always wins.
+def resolve_target_dir() -> Path:
+    script = globals().get("__file__")
+    if script:
+        script_path = Path(script).resolve()
+        if (
+            script_path.parent.name == "scripts"
+            and (script_path.parents[1] / "config.example.yaml").is_file()
+        ):
+            return script_path.parents[1]
+    return Path.cwd().resolve()
+
+
+REPO = resolve_target_dir()
+
+
+def github_ref() -> str:
+    ref = os.environ.get("KEYSTONE_REF", "main").strip() or "main"
+    if (
+        not re.fullmatch(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*", ref)
+        or ".." in ref.split("/")
+    ):
+        raise SystemExit(f"Invalid KEYSTONE_REF: {ref!r}")
+    return ref
+
+
+def fetch_repo_file(rel_path: str) -> str:
+    base = (os.environ.get("KEYSTONE_RAW_BASE_URL", RAW_BASE_URL).strip() or RAW_BASE_URL).rstrip("/")
+    if not base.startswith(("https://", "http://")):
+        raise SystemExit(f"Invalid KEYSTONE_RAW_BASE_URL: {base!r}")
+    url = f"{base}/{github_ref()}/{rel_path}"
+    request = urllib.request.Request(url, headers={"User-Agent": "keystone-setup-compose"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SystemExit(f"Could not download {rel_path} from {url}: {exc}") from exc
+
+
+def create_file(path: Path, contents: str, *, mode: int = 0o600) -> None:
+    # Publish a complete file atomically. An existing file always wins.
     with NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8") as temp:
         temp.write(contents)
         temp.flush()
+        if mode != 0o600:
+            os.chmod(temp.name, mode)
         try:
             os.link(temp.name, path)
         except FileExistsError:
@@ -61,10 +112,11 @@ def vision_server_url() -> str:
     return url
 
 
-def main() -> None:
-    env_file = REPO / ".env"
-    config = REPO / "config.yaml"
-    state = REPO / "state"
+def main(target: Path | None = None) -> None:
+    work_dir = target if target is not None else REPO
+    env_file = work_dir / ".env"
+    config = work_dir / "config.yaml"
+    state = work_dir / "state"
     for path in (env_file, config, state):
         if path.is_symlink():
             raise SystemExit(f"Setup requires a regular local path for {path.name}.")
@@ -73,13 +125,13 @@ def main() -> None:
             "config.yaml is a directory, which Docker creates if Compose starts before setup. "
             "Remove it with 'sudo rmdir config.yaml' and rerun setup."
         )
-    if not env_file.exists() and (REPO / "pgdata").exists():
+    if not env_file.exists() and (work_dir / "pgdata").exists():
         raise SystemExit("Existing pgdata found. Restore its .env with the original database password.")
 
     if not env_file.exists():
         if config.exists():
             print("Use the controller.host address from your existing config.yaml.")
-        create_private_file(
+        create_file(
             env_file,
             f"KEYSTONE_CONTROLLER_IP={controller_address(os.environ)}\n"
             f"KEYSTONE_PG_ADMIN_PASSWORD={secrets.token_hex(32)}\n"
@@ -95,7 +147,11 @@ def main() -> None:
             f.write(f"{separator}KEYSTONE_CONFIG_GID={env['KEYSTONE_CONFIG_GID']}\n")
     vision_url = None
     if not config.exists():
-        template = (REPO / "config.example.yaml").read_text(encoding="utf-8")
+        example_path = work_dir / "config.example.yaml"
+        if example_path.is_file():
+            template = example_path.read_text(encoding="utf-8")
+        else:
+            template = fetch_repo_file("config.example.yaml")
         contents, count = re.subn(
             r"(?m)^(controller:\n  host:) .+$", rf'\g<1> "{controller_address(env)}"', template
         )
@@ -117,7 +173,13 @@ def main() -> None:
         )
         if count != 1:
             raise SystemExit(f"Could not find vision.{field} in config.example.yaml.")
-        create_private_file(config, contents)
+        create_file(config, contents)
+
+    compose_file = work_dir / "docker-compose.yml"
+    if not any((work_dir / name).is_file() for name in COMPOSE_FILENAMES):
+        if compose_file.is_symlink() or compose_file.exists():
+            raise SystemExit(f"Setup requires a regular local path for {compose_file.name}.")
+        create_file(compose_file, fetch_repo_file("docker-compose.yml"), mode=0o644)
 
     # The operator edits the config and Keystone reads it. Keystone owns state.
     privileged = [] if os.geteuid() == 0 else ["sudo"]
