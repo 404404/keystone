@@ -386,6 +386,10 @@ def test_analyzer_video_filter_strings():
     assert analyzer_video_filter(1.0, 960) == "fps=1.0,scale=w='trunc(min(iw,960)/2)*2':h=-2"
     assert analyzer_video_filter(2, 640) == "fps=2,scale=w='trunc(min(iw,640)/2)*2':h=-2"
     assert analyzer_video_filter(1.0, 417) == "fps=1.0,scale=w='trunc(min(iw,416)/2)*2':h=-2"
+    assert (
+        analyzer_video_filter(1.0, 960, vaapi=True)
+        == "fps=1.0,scale_vaapi=w='trunc(min(iw,960)/2)*2':h=-2:format=nv12,hwdownload,format=nv12"
+    )
 
 
 def _jpeg_size(data: bytes) -> tuple[int, int]:

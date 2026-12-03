@@ -845,12 +845,19 @@ def test_build_analyzer_ffmpeg_args_with_and_without_vaapi():
         vaapi_device="/dev/dri/renderD128",
     )
     i_idx = hw.index("-i")
-    assert hw[i_idx - 4 : i_idx] == [
+    assert hw[i_idx - 6 : i_idx] == [
         "-hwaccel",
         "vaapi",
         "-hwaccel_device",
         "/dev/dri/renderD128",
+        "-hwaccel_output_format",
+        "vaapi",
     ]
+    vf = hw[hw.index("-vf") + 1]
+    assert "scale_vaapi=w='trunc(min(iw,960)/2)*2':h=-2:format=nv12,hwdownload,format=nv12" in vf
+    sw_vf = sw[sw.index("-vf") + 1]
+    assert "scale_vaapi" not in sw_vf
+    assert "scale=w='trunc(min(iw,960)/2)*2':h=-2" in sw_vf
 
 
 class _FakeDetector:
@@ -891,8 +898,18 @@ class _FakeProc:
         return self.returncode or 0
 
 
+@pytest.mark.parametrize(
+    "stderr_line",
+    [
+        b"Failed to initialise VAAPI connection\n",
+        b"No such filter: 'scale_vaapi'\n",
+    ],
+)
 async def test_aiport_vaapi_auto_probing_and_zero_frame_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    stderr_line: bytes,
 ):
     cfg = Config(state_dir=tmp_path / "state")
     cfg.device.advertise_ip = "127.0.0.1"
@@ -913,8 +930,7 @@ async def test_aiport_vaapi_auto_probing_and_zero_frame_fallback(
     async def fake_exec(*args: str, **_kwargs: Any) -> _FakeProc:
         captured_cmds.append(args)
         if len(captured_cmds) == 1:
-            # First attempt (with VA-API) fails during VA-API init with 0 frames decoded
-            return _FakeProc([], returncode=1, stderr=[b"Failed to initialise VAAPI connection\n"])
+            return _FakeProc([], returncode=1, stderr=[stderr_line])
         # Second attempt (software fallback) produces 1 valid JPEG frame, then stops the loop
         svc._cameras.pop("CAM_VAAPI", None)
         return _FakeProc([frame], returncode=0)
@@ -927,7 +943,9 @@ async def test_aiport_vaapi_auto_probing_and_zero_frame_fallback(
     assert "-hwaccel" in captured_cmds[0]
     assert captured_cmds[0][captured_cmds[0].index("-hwaccel") + 1] == "vaapi"
     assert captured_cmds[0].index("-hwaccel") < captured_cmds[0].index("-i")
+    assert "scale_vaapi" in captured_cmds[0][captured_cmds[0].index("-vf") + 1]
     assert "-hwaccel" not in captured_cmds[1]
+    assert "scale_vaapi" not in captured_cmds[1][captured_cmds[1].index("-vf") + 1]
     assert cam.vaapi_disabled is True
     assert cam.vaapi_active is False
     assert "disabling VA-API" in caplog.text

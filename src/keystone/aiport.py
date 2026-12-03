@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -175,20 +175,32 @@ _NETWORK_FAILURE = re.compile(
     re.IGNORECASE,
 )
 _HARDWARE_FAILURE = re.compile(
-    r"va-?api|hwaccel|renderd|\bihd|libva|device creation failed|impossible to convert between the formats",
+    r"va-?api|hwaccel|hwdownload|renderd|\bihd|libva|device creation failed|"
+    r"no such filter|impossible to convert between the formats",
     re.IGNORECASE,
 )
+_URI_CAMERA_SEGMENT_RE = re.compile(r"/camera/([^/]+)", re.IGNORECASE)
+_URI_MAC_TOKEN_RE = re.compile(r"(?<![0-9A-F])[0-9A-F]{12}(?![0-9A-F])")
 
 
-def analyzer_video_filter(detect_fps: float, max_width: int) -> str:
+def analyzer_video_filter(detect_fps: float, max_width: int, *, vaapi: bool = False) -> str:
     """ffmpeg -vf chain for the detector sampler: cap width at max_width, never upscale.
 
     Height is derived (-2 keeps aspect ratio and an even height). Detector boxes, zone tests and
     snapshot crops all work in normalized 0..1 / 0..1000 coordinates of whatever frame size this
     produces, so lowering the cap only reduces decode/scale/JPEG CPU and snapshot resolution.
+
+    When ``vaapi=True``, frames stay on GPU surfaces through ``fps`` and ``scale_vaapi`` so only
+    the downscaled ``detect_fps`` frames are copied to system RAM instead of downloading every
+    full-resolution decoded frame before dropping 90%+ of them.
     """
     width = max(2, int(max_width))
     width -= width % 2
+    if vaapi:
+        return (
+            f"fps={detect_fps},scale_vaapi=w='trunc(min(iw,{width})/2)*2':h=-2:format=nv12,"
+            "hwdownload,format=nv12"
+        )
     return f"fps={detect_fps},scale=w='trunc(min(iw,{width})/2)*2':h=-2"
 
 
@@ -200,7 +212,7 @@ def build_analyzer_ffmpeg_args(
     analyze_max_width: int,
     vaapi_device: str | None = None,
 ) -> list[str]:
-    """Build the AI Port analyzer ffmpeg command (with optional VA-API hardware decode)."""
+    """Build the AI Port analyzer ffmpeg command (with optional VA-API hardware decode & scale)."""
     args = [
         ffmpeg_path,
         "-nostdin",
@@ -211,14 +223,23 @@ def build_analyzer_ffmpeg_args(
         "tcp",
     ]
     if vaapi_device:
-        args.extend(["-hwaccel", "vaapi", "-hwaccel_device", vaapi_device])
+        args.extend(
+            [
+                "-hwaccel",
+                "vaapi",
+                "-hwaccel_device",
+                vaapi_device,
+                "-hwaccel_output_format",
+                "vaapi",
+            ]
+        )
     args.extend(
         [
             "-i",
             stream_url,
             "-an",
             "-vf",
-            analyzer_video_filter(detect_fps, analyze_max_width),
+            analyzer_video_filter(detect_fps, analyze_max_width, vaapi=bool(vaapi_device)),
             "-q:v",
             "4",
             "-f",
@@ -1473,6 +1494,34 @@ class AiPortService:
                     cam.tracker.set_loiter_zones(list(cam.loiter_zones))
         return payload
 
+    def _resolve_uri_camera(self, uri: str) -> tuple[PairedCameraState | None, bool]:
+        """Resolve a camera referenced in ``uri``; returns ``(camera, uri_had_camera_hint)``.
+
+        When the URI explicitly targets a camera (via ``/camera/<id>``, camera/device query
+        params, or a 12-hex MAC token) that is no longer paired, ``uri_had_camera_hint`` is
+        True and ``camera`` is None so callers return 404 instead of serving another camera.
+        """
+        parsed = urlsplit(uri)
+        qs = parse_qs(parsed.query)
+        for key, vals in qs.items():
+            if key.lower() in {"cameraid", "deviceid", "mac"} and vals:
+                hint = vals[0].strip().upper()
+                if hint:
+                    return self._cameras.get(hint), True
+        seg = _URI_CAMERA_SEGMENT_RE.search(parsed.path)
+        if seg:
+            hint = seg.group(1).strip().upper()
+            if hint:
+                return self._cameras.get(hint), True
+        target = f"{parsed.path}?{parsed.query}".upper()
+        for cid, cam in self._cameras.items():
+            key = cid.upper()
+            if key and re.search(rf"(?<![A-Z0-9]){re.escape(key)}(?![A-Z0-9])", target):
+                return cam, True
+        if _URI_MAC_TOKEN_RE.search(parsed.path.upper()):
+            return None, True
+        return None, False
+
     async def _handle_get_request(self, payload: dict[str, Any]) -> dict[str, Any]:
         what = str(payload.get("what") or "")
         uri = str(payload.get("uri") or "")
@@ -1486,9 +1535,15 @@ class AiPortService:
         if filename:
             jpeg_bytes = self.snapshots.get(filename)
         else:
-            cam = self._cameras.get(dev_id)
-            if not dev_id and what == "snapshot":
-                cam = next((c for c in self._cameras.values() if c.latest_frame), None)
+            if dev_id:
+                cam = self._cameras.get(dev_id)
+            else:
+                cam, uri_scoped = self._resolve_uri_camera(uri)
+                if cam is None and not uri_scoped:
+                    if what == "snapshot":
+                        cam = next((c for c in self._cameras.values() if c.latest_frame), None)
+                    elif what == "smartDetectZoneSnapshot" and len(self._cameras) == 1:
+                        cam = next(iter(self._cameras.values()))
             if cam is not None:
                 if what == "snapshot" and payload.get("quality") == "max":
                     jpeg_bytes = await self._source_snapshot(cam)
