@@ -29,6 +29,8 @@ def _seed_state(state_dir: Path) -> None:
         "controller-control.pem",
         "controller-search.sha256",
         "controller-search.pem",
+        "controller-api.sha256",
+        "controller-api.pem",
     ):
         (state_dir / name).write_text("pin", encoding="utf-8")
 
@@ -51,15 +53,16 @@ def test_reset_adoption_all_clears_identity_and_preserves_models_and_history(tmp
     _seed_state(state_dir)
 
     preview = reset_adoption_state(state_dir, dry_run=True)
-    assert len(preview) == 12
+    assert len(preview) == 14
     assert (state_dir / "device-state.json").is_file()
 
     removed = reset_adoption_state(state_dir, dry_run=False)
-    assert len(removed) == 12
+    assert len(removed) == 14
     assert not (state_dir / "device-state.json").exists()
     assert not (state_dir / "device.crt").exists()
     assert not (state_dir / "device.key").exists()
     assert not (state_dir / "controller-control.sha256").exists()
+    assert not (state_dir / "controller-api.sha256").exists()
     assert not (state_dir / "aiport").exists()
     _assert_preserved(state_dir)
 

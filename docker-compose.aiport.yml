@@ -20,8 +20,10 @@
 #        KEYSTONE_AIPORT_IP=192.0.2.61
 #   3. Start with:
 #        docker compose -f docker-compose.aiport.yml up -d
-#      (Add another copy of this service with a new container_name, hostname, IP, and state folder
+#      (Add another service to this file with a new service name, container_name, hostname, IP, and state folder
 #      for each additional virtual AI Port.)
+
+name: keystone-aiport-2
 
 services:
   keystone-aiport-2:
@@ -40,6 +42,8 @@ services:
     environment:
       KEYSTONE_STATE_DIR: /state
       KEYSTONE_CONTROLLER_HOST: ${KEYSTONE_CONTROLLER_IP:?Set KEYSTONE_CONTROLLER_IP in .env}
+      KEYSTONE_CONTROLLER_API_KEY: ${KEYSTONE_CONTROLLER_API_KEY:-}
+      KEYSTONE_CONTROLLER_API_FINGERPRINT: ${KEYSTONE_CONTROLLER_API_FINGERPRINT:-}
       KEYSTONE_DEVICE_ENABLED: "false"
       KEYSTONE_AIPORT_ENABLED: "true"
       KEYSTONE_AIPORT_HOSTNAME: ${KEYSTONE_AIPORT_HOSTNAME:-keystone-aiport-2}

@@ -43,6 +43,7 @@ def normalize_mac(mac: str) -> str:
 
 
 CONTROL_PROFILES = ("device-service", "ucp4")
+PROTECT_API_PORT = 443
 
 
 @dataclass
@@ -56,6 +57,8 @@ class ControllerConfig:
     search_fingerprint: str = ""
     auto_pin_tls: bool = True  # Trust-on-first-use if fingerprint not pinned yet
     trusted_peers: list[str] = field(default_factory=list)
+    api_key: str = field(default="", repr=False)  # Optional Protect integration API key for camera names
+    api_fingerprint: str = ""  # UniFi OS HTTPS (443) can use a different cert from Protect
 
 
 @dataclass
@@ -795,6 +798,8 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("CONTROLLER_PROFILE", cfg.controller, "control_profile", str),
         ("CONTROLLER_FINGERPRINT", cfg.controller, "control_fingerprint", str),
         ("CONTROLLER_SEARCH_FINGERPRINT", cfg.controller, "search_fingerprint", str),
+        ("CONTROLLER_API_KEY", cfg.controller, "api_key", str),
+        ("CONTROLLER_API_FINGERPRINT", cfg.controller, "api_fingerprint", str),
         ("CONTROLLER_AUTO_PIN_TLS", cfg.controller, "auto_pin_tls", _as_bool),
         ("DEVICE_ENABLED", cfg.device, "enabled", _as_bool),
         ("DEVICE_HOSTNAME", cfg.device, "hostname", str),
