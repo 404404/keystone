@@ -682,7 +682,8 @@ export function deriveServices(
   const lat = captionLatencies(wrk, events)
   const layout = str(vis.frameLayout || vis.layout) || (num(vis.maxFrames) > 0 ? `${num(vis.maxFrames)}-frame` : "")
   const streak = captionFailureStreak(wrk)
-  const visionFailing = streak >= JOB_FAILING_AFTER
+  const authError = errorText(vis.lastError)
+  const visionFailing = vis.ready === false || streak >= JOB_FAILING_AFTER
   const vision: ServiceView = {
     id: "vision",
     title: "Vision captions",
@@ -693,14 +694,14 @@ export function deriveServices(
         : wActive > 0
           ? { tone: "info" as const, state: "Running" }
           : { tone: "ok" as const, state: "Ready" }),
-    // Only while the most recent job failed: one bad job (e.g. Protect had no clip yet)
-    // is shown, not alarmed on; a streak turns the service Failing.
-    ...(vOn && streak > 0 && str(wrk.captionLastError)
-      ? {
-          error: str(wrk.captionLastError),
-          errorLabel: visionFailing ? `${streak} caption jobs failed in a row` : "Last caption job failed",
-        }
-      : {}),
+    ...(vOn && authError
+      ? { error: authError, errorLabel: "Vision backend error" }
+      : vOn && streak > 0 && str(wrk.captionLastError)
+        ? {
+            error: str(wrk.captionLastError),
+            errorLabel: visionFailing ? `${streak} caption jobs failed in a row` : "Last caption job failed",
+          }
+        : {}),
     headline: vOn ? vModel : undefined,
     headlineMono: true,
     chips: vOn ? [{ label: vProvider, tone: "neutral" }, ...(layout ? [{ label: layout, tone: "info" as const }] : [])] : [],
