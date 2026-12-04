@@ -142,9 +142,12 @@ async def test_empty_detection_posts_empty_results(worker):
 
 
 @pytest.mark.parametrize("use_roi", [True, False])
-async def test_animal_without_indexed_animal_thumbnail(worker, use_roi):
+# With vision off there is no VLM caption to localize, so vision.language must not drop the suffix.
+@pytest.mark.parametrize("language", ["", "French"])
+async def test_animal_without_indexed_animal_thumbnail(worker, use_roi, language):
     worker.wildlife.classify = AsyncMock(return_value=WildlifeResult("deer", 0.4, False, ("deer",)))
     worker.vision.enabled = False
+    worker.config.vision.language = language
     body = {
         "ramType": "video",
         "reqUrl": "/export",
@@ -550,6 +553,83 @@ async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logi
     assert desc_payload["description"] == "An animal crosses the driveway. Detected animal: deer."
     assert "deer" in {t["tag"] for t in desc_payload["keyMomentsTags"][0]["tags"]}
     assert "Detected animal: deer." in worker._recent_sightings[-1].description
+
+
+def test_localized_mixed_class_sightings_use_structured_subjects(worker):
+    worker.config.vision.language = "French"
+    worker._record_sightings(
+        camera_id="cam",
+        start_ms=1000,
+        end_ms=5000,
+        description="Une personne marche près d'une voiture brune.",
+        queries=[("person", VECTOR), ("vehicle", VECTOR), ("animal", VECTOR)],
+        tags=["driveway"],
+        attributes={"vehicle_color": "brown"},
+        subjects=["person", "vehicle"],
+    )
+
+    assert {s.object_class for s in worker._recent_sightings} == {"person", "vehicle"}
+    assert all(s.event_classes == {"person", "vehicle"} for s in worker._recent_sightings)
+
+
+def test_localized_sightings_without_subjects_ignore_prose_class_words(worker):
+    worker.config.vision.language = "French"
+    worker._record_sightings(
+        camera_id="cam",
+        start_ms=1000,
+        end_ms=5000,
+        # French "car" means "because"; it must not mark the caption as a vehicle sighting.
+        description="Une femme marche vers la porte car il pleut.",
+        queries=[("person", VECTOR), ("vehicle", VECTOR)],
+        tags=["person"],
+        attributes={"clothing": "red coat"},
+    )
+
+    assert {s.object_class for s in worker._recent_sightings} == {"person"}
+
+
+@pytest.mark.parametrize("ram_type", ["video", "image"])
+async def test_localized_description_uses_structured_ram_tags(worker, ram_type):
+    worker.config.vision.language = "  French "
+    worker.wildlife.classify = AsyncMock(return_value=None)
+    description = "Un cerf longe une voiture brune car la voie est fermée pour travaux."
+    worker.vision.describe.return_value = VisionResult(
+        description=description,
+        tags=["driveway"],
+        attributes={"vehicle_color": "brown"},
+        subjects=["animal", "vehicle"],
+        animals=["deer"],
+    )
+    await execute(
+        worker,
+        "recognizeKeyFrames",
+        {
+            "ramType": ram_type,
+            "reqUrl": "/media",
+            "resUrl": "/result",
+            "camera": "cam",
+            "event": "evt",
+            "start": 1000,
+            "end": 5000,
+            "keyMoments": [3000],
+            "thumbnailMeta": [
+                {
+                    "ts": 3000,
+                    "roi": {"trackerId": 1, "coord": [600, 200, 150, 180], "objectType": "animal"},
+                }
+            ],
+        },
+    )
+
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert payload["description"] == description
+    scene_tags = {t["tag"] for t in payload["keyMomentsTags"][0]["tags"]}
+    assert {"driveway", "brown", "deer"} <= scene_tags
+    assert {"car", "pour"}.isdisjoint(scene_tags)
+    if ram_type == "video":
+        thumbnail_tags = {t["tag"] for t in payload["thumbnailTags"][0]["tags"]}
+        assert {"driveway", "deer"} <= thumbnail_tags
+        assert {"car", "pour"}.isdisjoint(thumbnail_tags)
 
 
 @asynccontextmanager

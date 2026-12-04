@@ -1665,14 +1665,18 @@ class WorkerService:
             if attributes
             else {}
         )
-        person_mentioned = _description_mentions_class(
-            desc, tags, attributes, "person", subjects=subjects
-        )
-        event_classes_set: set[str] = {
-            c
-            for c in distinct_classes
-            if _description_mentions_class(desc, tags, attributes, c, subjects=subjects)
-        }
+        localized = bool(self.config.vision.localized_description_language)
+
+        def mentions_class(object_class: str) -> bool:
+            if not localized:
+                return _description_mentions_class(desc, tags, attributes, object_class, subjects=subjects)
+            if subjects is not None:
+                return object_class in subjects
+            # Localized prose can't be matched against English class words (French "car" = because).
+            return _description_mentions_class("", tags, attributes, object_class)
+
+        person_mentioned = mentions_class("person")
+        event_classes_set = {c for c in distinct_classes if mentions_class(c)}
         if person_mentioned:
             event_classes_set.add("person")
         if not event_classes_set:
@@ -1691,18 +1695,12 @@ class WorkerService:
 
         added = 0
         for norm_class, raw_vecs in grouped.items():
-            if norm_class and not _description_mentions_class(
-                desc, tags, attributes, norm_class, subjects=subjects
-            ):
+            if norm_class and not mentions_class(norm_class):
                 # In mixed-class events (e.g. vehicle + distant person), never attach a
                 # vehicle-only caption to the person class; also guard single-class events
                 # whose caption clearly describes a different object class instead.
                 other_mentioned = any(
-                    other != norm_class
-                    and _description_mentions_class(
-                        desc, tags, attributes, other, subjects=subjects
-                    )
-                    for other in SUBJECT_TYPES
+                    other != norm_class and mentions_class(other) for other in SUBJECT_TYPES
                 )
                 if multi_class or other_mentioned:
                     continue
@@ -3551,6 +3549,7 @@ class WorkerService:
         # Run VLM for rich description + tags + attributes.
         # Build context hint and record sightings inside _vlm_sem so back-to-back queued
         # events across cameras immediately see each other's completed descriptions.
+        description_is_english = not self.config.vision.localized_description_language
         vlm_result = VisionResult(description="", tags=[], attributes={})
         t_vlm_start = time.monotonic()
         wildlife_by_crop, clip_wildlife = consolidate_wildlife_crops(wildlife_by_crop, scene_wildlife)
@@ -3768,6 +3767,7 @@ class WorkerService:
                     vocab=self.vocab,
                     vlm_animals=vlm_result.animals,
                     vlm_subjects=vlm_result.subjects,
+                    description_is_english=description_is_english,
                 )
                 for species in reconciled_wildlife.append_species:
                     vlm_result.description = (
@@ -3830,6 +3830,7 @@ class WorkerService:
             candidate_tags=vlm_result.tags,
             attributes=vlm_result.attributes,
             description=vlm_result.description,
+            mine_description=description_is_english,
         )
 
         for match in wildlife_species.values():
@@ -3873,6 +3874,7 @@ class WorkerService:
                         attributes=obj_attrs,
                         description=vlm_result.description if single_class_scene else "",
                         object_class=kind,
+                        mine_description=description_is_english,
                     )
                     if match := wildlife_by_crop.get((tracker, ts)):
                         _add_wildlife_tags(obj_tags, match)
@@ -4073,6 +4075,7 @@ class WorkerService:
             face_result.identities if face_result else [],
         )
         self._remember_event_identities(event_id, identities)
+        description_is_english = not self.config.vision.localized_description_language
         vlm_result = VisionResult(description="", tags=[], attributes={})
         describe_wildlife = None
         trigger_objects = extract_trigger_objects(body)
@@ -4155,6 +4158,7 @@ class WorkerService:
                         vocab=self.vocab,
                         vlm_animals=vlm_result.animals,
                         vlm_subjects=vlm_result.subjects,
+                        description_is_english=description_is_english,
                     )
                     if vlm_result.animals
                     else None
@@ -4185,6 +4189,7 @@ class WorkerService:
             candidate_tags=vlm_result.tags,
             attributes=vlm_result.attributes,
             description=vlm_result.description,
+            mine_description=description_is_english,
         )
         if self.vision.enabled and describe_wildlife is not None:
             for match in describe_wildlife.species.values():
