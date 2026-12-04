@@ -382,6 +382,7 @@ def test_doctor_postgres_probes_permissions_without_persisting_changes(monkeypat
     ({"discovery": {"datagramsReceived": 0, "replyAttempts": 0, "socketErrors": 0}}, "WARN"),
     ({"discovery": {"datagramsReceived": 2, "replyAttempts": 1, "socketErrors": 0}}, "INFO  UDP"),
     ({"discovery": {"datagramsReceived": 1, "replyAttempts": 1, "socketErrors": 1}}, "WARN"),
+    ({"discovery": {"datagramsReceived": 0, "replyAttempts": 0, "unicastAnnounces": 1, "socketErrors": 0}}, "INFO  UDP"),
     ({}, "counters unavailable"),
     ({"discovery": None}, "counters unavailable"),
 ])

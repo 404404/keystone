@@ -324,6 +324,8 @@ async def test_discovery_unicast_announce_loop_sends_0x2f_and_stops_when_adopted
         pkt = await asyncio.wait_for(loop.sock_recv(receiver, 4096), timeout=3)
         expected_primary = b"\x2f\x00\x0a" + bytes.fromhex("021122334455") + bytes([192, 0, 2, 50])
         assert expected_primary in pkt
+        assert svc.status()["unicastAnnounces"] >= 1
+        assert svc.status()["replyAttempts"] == 0
 
         adopted_flag = True
         await _wait_until(lambda: svc._unicast_task is not None and svc._unicast_task.done())

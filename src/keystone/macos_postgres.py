@@ -271,6 +271,7 @@ def provision(cluster: Cluster, controller: str, user: str) -> None:
         _provision(cluster, PG_SOCKET, controller, user)
         cluster.ctl("reload")
         print(f"Restart the running {cluster.formula} service to apply any listen address changes.")
+        print("If you started this cluster manually, stop it before running install-daemons.")
         return
 
     # Bootstrap a stopped cluster in isolation. Its first regular start loads TLS and HBA.

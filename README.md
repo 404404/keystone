@@ -137,7 +137,7 @@ Then go to **Docker → Add Container** and choose **Keystone**. Set **Network T
 
 ### macOS / Apple Silicon (Homebrew)
 
-Use macOS Sequoia (15) or newer on an Apple Silicon or Intel Mac on the same LAN as UniFi Protect. Keystone runs natively on macOS so Protect can discover it over UDP without a Docker VM (Docker Desktop does not support LAN host networking). Run these commands as the Homebrew owner:
+Use macOS Sequoia (15) or newer on an Apple Silicon or Intel Mac on the same LAN as UniFi Protect. Keystone runs natively on macOS so Protect can discover it over UDP without a Docker VM (Docker Desktop does not support LAN host networking). Run these commands as the Homebrew owner. If you started the selected PostgreSQL cluster manually with `pg_ctl`, stop it with the same cluster manager after setup and before `install-daemons`. The LaunchDaemon then starts the cluster with its updated listen address:
 
 ```bash
 brew tap seearms/keystone
@@ -151,7 +151,7 @@ During setup, enter your Protect console's IPv4 address and an optional Ollama U
 
 If Protect lists an AI Key with a blank host and adoption fails under `brew services`, check **System Settings → Privacy & Security → Local Network** for Homebrew Python. A user LaunchAgent can miss multicast and broadcast discovery while a foreground run answers the same probes. To switch an existing setup, run the `install-daemons` command above (add `-c /path/to/config.yaml` for a custom config). System LaunchDaemons have automatic Local Network access. [Apple’s Local Network privacy technote](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)
 
-Open **UniFi Devices** and run `keystone doctor` again. With the dashboard enabled, it reports UDP datagrams received, reply attempts, and socket errors since startup. If the reply count stays at zero, run `sudo tcpdump -ni en0 udp port 10001` during discovery (substitute your LAN interface) to see whether console probes reach the Mac. Use `sudo lsof -nP -iUDP:10001` to identify other listeners such as a discovery relay.
+Open **UniFi Devices** and run `keystone doctor` again. With the dashboard enabled, it reports UDP datagrams received, reply attempts, direct unicast announces, and socket errors since startup. If you rely on inbound discovery and the reply count stays at zero, run `sudo tcpdump -ni en0 udp port 10001` during discovery (substitute your LAN interface) to see whether console probes reach the Mac. Use `sudo lsof -nP -iUDP:10001` to identify other listeners such as a discovery relay.
 
 <details>
 <summary>Headless Mac mini (LaunchDaemons), AI Port TCP 443, local Ollama, config paths & upgrades</summary>
@@ -213,7 +213,7 @@ The **Home Assistant OS app** starts with Speech-to-Text, License Plate Recognit
 | **Third-party cameras (AI Port)** | Off | `aiport.enabled: true` | Adopt **AI Port** in **UniFi Devices**, pair ONVIF cameras, enable smart detections |
 | **Backfill older events** | Off | `embeddings.retroactive_processing: true` | Starts automatically once enabled |
 
-After editing `config.yaml`, restart Keystone (`docker compose restart`, `systemctl restart keystone`, `sudo launchctl kickstart -k system/com.seearms.keystone` on macOS, or restart the Unraid container). On macOS, rerun `install-daemons` with your original flags if AI Port settings changed. Protect picks up newly enabled features automatically — no re-adoption needed.
+After editing `config.yaml`, restart Keystone (`docker compose restart`, `systemctl restart keystone`, `sudo launchctl kickstart -k system/com.seearms.keystone` for a macOS system LaunchDaemon, `brew services restart keystone` for a Homebrew user service, or restart the Unraid container). For system LaunchDaemons, rerun `install-daemons` with your original flags if AI Port settings changed. Protect picks up newly enabled features automatically — no re-adoption needed.
 
 > **Tip:** Not seeing descriptions or transcripts? Open the Keystone dashboard (`:8088`). Every service card shows whether it's **Ready**, **Off / Disabled** (with the config key to turn it on), or reporting an error. Note also that **Speech-to-Text** transcribes spoken audio from camera microphones into text — Keystone does not generate spoken audio narration of descriptions.
 
@@ -234,9 +234,11 @@ systemctl stop keystone
 systemctl start keystone
 
 # macOS Homebrew with system LaunchDaemons
-sudo launchctl bootout system/com.seearms.keystone
-keystone reset-adoption -c "$(brew --prefix)/etc/keystone/config.yaml" --yes
-sudo launchctl bootstrap system /Library/LaunchDaemons/com.seearms.keystone.plist
+plist=/Library/LaunchDaemons/com.seearms.keystone.plist
+config=$(/usr/bin/plutil -extract ProgramArguments.3 raw "$plist") &&
+  sudo launchctl bootout system/com.seearms.keystone &&
+  env -u KEYSTONE_STATE_DIR keystone reset-adoption -c "$config"
+sudo launchctl bootstrap system "$plist"
 ```
 
 Pass `--target aikey` or `--target aiport` to reset only one virtual device, or `--dry-run` to preview which files will be removed. Restarting generates fresh MAC(s) and certificates; if Protect still shows the old cached MAC card, hard-refresh your browser and restart UniFi Protect to clear its stale discovery entry.

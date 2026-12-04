@@ -236,18 +236,20 @@ def _report_discovery(cfg: Config) -> None:
             received = stats["datagramsReceived"]
             replies = stats["replyAttempts"]
             errors = stats["socketErrors"]
-            if not all(type(n) is int and n >= 0 for n in (received, replies, errors)):
+            announces = stats.get("unicastAnnounces", 0)
+            if not all(type(n) is int and n >= 0 for n in (received, replies, errors, announces)):
                 raise ValueError
     except (OSError, HTTPException, KeyError, TypeError, ValueError):
         print("INFO  Discovery counters unavailable from the running daemon")
         return
 
-    level = "WARN" if replies == 0 or errors else "INFO"
+    quiet = replies == 0 and announces == 0
+    level = "WARN" if quiet or errors else "INFO"
     print(
         f"{level}  UDP discovery since startup: {received} datagrams received, "
-        f"{replies} reply attempts, {errors} socket errors"
+        f"{replies} reply attempts, {announces} direct unicast announces submitted, {errors} socket errors"
     )
-    if replies == 0:
+    if quiet:
         print(f"      Open UniFi Devices in Protect and check for probes on UDP {cfg.device.discovery_port}.")
         if sys.platform == "darwin" and cfg.device.enabled:
             print("      With brew services, check Local Network access for Python or switch to "

@@ -198,6 +198,7 @@ class DiscoveryService:
                     adopted_provider=adopted_provider,
                 )
             ]
+        self._unicast_announces = 0
         self._unicast_host = (unicast_controller_host or "").strip()
         self._unicast_port = int(unicast_controller_port or 0)
         self._unicast_interval_s = float(unicast_interval_s)
@@ -212,6 +213,7 @@ class DiscoveryService:
             "datagramsReceived": self._protocol.datagrams_received,
             "replyAttempts": self._protocol.reply_attempts,
             "socketErrors": self._protocol.socket_errors,
+            "unicastAnnounces": self._unicast_announces,
         }
 
     async def start(self) -> None:
@@ -232,6 +234,7 @@ class DiscoveryService:
         )
         summary = ", ".join(f"{t.hostname}@{t.advertise_ip}({t.mac})" for t in self._targets)
         LOG.info("UDP discovery listening on 0.0.0.0:%d (advertising %s)", self._port, summary)
+        self._unicast_announces = 0
         if self._unicast_host and 1 <= self._unicast_port <= 65535:
             self._unicast_task = asyncio.create_task(
                 self._unicast_announce_loop(),
@@ -272,6 +275,7 @@ class DiscoveryService:
                         command=0,
                     )
                     self._transport.sendto(pkt, (dest_ip, self._unicast_port))
+                    self._unicast_announces += 1
                     sent += 1
                 except Exception as exc:
                     LOG.warning(
