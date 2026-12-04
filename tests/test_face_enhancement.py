@@ -716,10 +716,9 @@ async def test_e2e_enhance_image_loopback(tmp_path: Path):
         out = _decode(parts["file"]["data"])
         assert out.mode == "RGB" and out.size == (128, 176)
 
-        for _ in range(100):
-            if runtime.worker and runtime.worker.status()["enhanceCompleted"] == 1:
-                break
-            await asyncio.sleep(0.02)
+        # The callback can succeed while the worker is still saving activity history.
+        assert runtime.worker is not None
+        await asyncio.wait_for(runtime.worker._queue.join(), timeout=5)
         status = runtime.get_status()
         assert status["worker"]["enhanceCompleted"] == 1
         assert status["worker"]["enhance"] == 0
