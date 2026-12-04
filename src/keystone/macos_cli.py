@@ -140,17 +140,12 @@ def _setup(args: argparse.Namespace, prefix: Path) -> None:
 
     default_path = config_path(prefix).expanduser().absolute()
     print(f"Configured {path}")
-    if path == default_path:
-        print(f"Desktop: brew services start {cluster.formula} && brew services start keystone")
-        print("Headless or AI Port TCP 443: sudo keystone macos install-daemons")
-        print(f"Dashboard port: {cfg.web.port}. Logs: {prefix / 'var/log/keystone'}")
-        print("Start the services, run keystone doctor, then adopt Keystone in UniFi Protect.")
-    else:
-        quoted = shlex.quote(str(path))
-        print(f"Desktop: brew services start {cluster.formula} && keystone run -c {quoted}")
-        print(f"Headless or AI Port TCP 443: sudo keystone macos install-daemons -c {quoted}")
-        print(f"Dashboard port: {cfg.web.port}. Logs: {prefix / 'var/log/keystone'}")
-        print(f"Start the services, run keystone doctor -c {quoted}, then adopt Keystone in UniFi Protect.")
+    config_flag = "" if path == default_path else f" -c {shlex.quote(str(path))}"
+    print(f"Start Keystone and PostgreSQL: sudo keystone macos install-daemons{config_flag}")
+    print("System LaunchDaemons have Local Network access for UDP discovery.")
+    print(f"For a foreground test instead: brew services start {cluster.formula} && keystone run -c {shlex.quote(str(path))}")
+    print(f"Dashboard port: {cfg.web.port}. Logs: {prefix / 'var/log/keystone'}")
+    print(f"After startup, run keystone doctor{config_flag}, then adopt Keystone in UniFi Protect.")
 
 
 def _plists(

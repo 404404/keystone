@@ -97,6 +97,9 @@ async def test_standalone_aiport_runtime_skips_aikey_and_uses_aiport_ip(
     captured_targets = []
 
     class _FakeDiscovery:
+        def status(self):
+            return {"datagramsReceived": 1, "replyAttempts": 1, "socketErrors": 0}
+
         def __init__(
             self,
             *,
@@ -147,6 +150,7 @@ async def test_standalone_aiport_runtime_skips_aikey_and_uses_aiport_ip(
         assert captured_targets[0].advertise_ip == "192.0.2.61"
 
         status = runtime.get_status()
+        assert status["discovery"]["replyAttempts"] == 1
         assert status["control"]["enabled"] is False
         assert status["embeddings"]["enabled"] is False
         assert status["vision"]["provider"] == "disabled"

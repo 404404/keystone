@@ -3,6 +3,7 @@
 import argparse
 import ctypes
 import errno
+import json
 import plistlib
 import pwd
 import socket
@@ -193,7 +194,7 @@ def test_setup_preserves_config_on_rerun(tmp_path, monkeypatch, capsys):
     )
     macos_cli._setup(default_args, tmp_path)
     default_out = capsys.readouterr().out
-    assert "brew services start postgresql@18 && brew services start keystone" in default_out
+    assert "brew services start keystone" not in default_out
     assert "sudo keystone macos install-daemons\n" in default_out
 
 
@@ -375,3 +376,46 @@ def test_doctor_postgres_probes_permissions_without_persisting_changes(monkeypat
     assert doctor._postgres_checks(cfg, "/example/psql") == (True, True, True)
     assert process.call_args_list[0].kwargs["stdin"].endswith("ROLLBACK;\n")
     assert process.call_args_list[1].args[0][-2:] == ["-d", "unifi-protect"]
+
+
+@pytest.mark.parametrize(("status", "expected"), [
+    ({"discovery": {"datagramsReceived": 0, "replyAttempts": 0, "socketErrors": 0}}, "WARN"),
+    ({"discovery": {"datagramsReceived": 2, "replyAttempts": 1, "socketErrors": 0}}, "INFO  UDP"),
+    ({"discovery": {"datagramsReceived": 1, "replyAttempts": 1, "socketErrors": 1}}, "WARN"),
+    ({"discovery": {"datagramsReceived": 0, "replyAttempts": 0, "unicastAnnounces": 1, "socketErrors": 0}}, "INFO  UDP"),
+    ({}, "counters unavailable"),
+    ({"discovery": None}, "counters unavailable"),
+])
+def test_doctor_live_discovery_counts(status, expected, monkeypatch, capsys):
+    cfg = Config()
+    cfg.web.bind_host = "0.0.0.0"
+    conn = MagicMock()
+    http = MagicMock(return_value=conn)
+    monkeypatch.setattr(doctor, "HTTPConnection", http)
+    response = conn.getresponse.return_value
+    response.status = 200
+    response.read.return_value = json.dumps(status).encode()
+    doctor._report_discovery(cfg)
+    assert expected in capsys.readouterr().out
+    http.assert_called_once_with("127.0.0.1", cfg.web.port, timeout=2)
+    conn.request.assert_called_once_with("GET", "/api/status")
+
+
+def test_discovery_counts_datagrams_separately_from_replies_and_errors():
+    target = discovery.DiscoveryTarget(
+        mac="020000000001", advertise_ip="192.0.2.20", hostname="keystone",
+        info_provider=lambda: {"mac": "020000000001"}, adopted_provider=bool,
+    )
+    protocol = discovery.DiscoveryProtocol([target])
+    transport = MagicMock()
+    protocol.connection_made(transport)
+    addr = ("192.0.2.10", 50000)
+    protocol.datagram_received(b"invalid", addr)
+    assert protocol.datagrams_received == 1
+    assert protocol.reply_attempts == 0
+    # asyncio reports UDP errors through error_received, even before sendto returns.
+    transport.sendto.side_effect = lambda *_: protocol.error_received(OSError("unreachable"))
+    protocol.datagram_received(bytes.fromhex("01000000"), addr)
+    assert protocol.datagrams_received == 2
+    assert protocol.reply_attempts == 1
+    assert protocol.socket_errors == 1

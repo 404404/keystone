@@ -137,24 +137,27 @@ Then go to **Docker → Add Container** and choose **Keystone**. Set **Network T
 
 ### macOS / Apple Silicon (Homebrew)
 
-Use macOS Sequoia (15) or newer on an Apple Silicon or Intel Mac on the same LAN as UniFi Protect. Keystone runs natively on macOS so Protect can discover it over UDP without a Docker VM (Docker Desktop does not support LAN host networking). Run these commands as the Homebrew owner:
+Use macOS Sequoia (15) or newer on an Apple Silicon or Intel Mac on the same LAN as UniFi Protect. Keystone runs natively on macOS so Protect can discover it over UDP without a Docker VM (Docker Desktop does not support LAN host networking). Run these commands as the Homebrew owner. If you started the selected PostgreSQL cluster manually with `pg_ctl`, stop it with the same cluster manager after setup and before `install-daemons`. The LaunchDaemon then starts the cluster with its updated listen address:
 
 ```bash
 brew tap seearms/keystone
 brew install keystone
 keystone macos setup
-brew services start postgresql@18
-brew services start keystone
+sudo "$(brew --prefix)/bin/keystone" macos install-daemons
 keystone doctor
 ```
 
-During setup, enter your Protect console's IPv4 address and an optional Ollama URL (leave it blank to start with Find Anything search only). Open the dashboard at `http://127.0.0.1:8088`, allow Local Network access if macOS prompts, and adopt **AI Key** in **UniFi Protect → UniFi Devices**. On Apple Silicon, see [Apple Silicon acceleration & Mac mini sizing](#hardware-acceleration-apple-silicon) to enable CoreML, VideoToolbox decode, and local captions.
+During setup, enter your Protect console's IPv4 address and an optional Ollama URL (leave it blank to start with Find Anything search only). The installer starts Keystone and PostgreSQL as the Homebrew owner and migrates existing Homebrew user services. Open the dashboard at `http://127.0.0.1:8088` and adopt **AI Key** in **UniFi Protect → UniFi Devices**. On Apple Silicon, see [Apple Silicon acceleration & Mac mini sizing](#hardware-acceleration-apple-silicon) to enable CoreML, VideoToolbox decode, and local captions.
+
+If Protect lists an AI Key with a blank host and adoption fails under `brew services`, check **System Settings → Privacy & Security → Local Network** for Homebrew Python. A user LaunchAgent can miss multicast and broadcast discovery while a foreground run answers the same probes. To switch an existing setup, run the `install-daemons` command above (add `-c /path/to/config.yaml` for a custom config). System LaunchDaemons have automatic Local Network access. [Apple’s Local Network privacy technote](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)
+
+Open **UniFi Devices** and run `keystone doctor` again. With the dashboard enabled, it reports UDP datagrams received, reply attempts, direct unicast announces, and socket errors since startup. If you rely on inbound discovery and the reply count stays at zero, run `sudo tcpdump -ni en0 udp port 10001` during discovery (substitute your LAN interface) to see whether console probes reach the Mac. Use `sudo lsof -nP -iUDP:10001` to identify other listeners such as a discovery relay.
 
 <details>
 <summary>Headless Mac mini (LaunchDaemons), AI Port TCP 443, local Ollama, config paths & upgrades</summary>
 
-- **Config, state & upgrades:** Config lives at `$(brew --prefix)/etc/keystone/config.yaml`, state and downloaded models at `$(brew --prefix)/var/lib/keystone`, and logs at `$(brew --prefix)/var/log/keystone`. Upgrade with `brew upgrade keystone`, then restart (`brew services restart keystone`, or rerun `install-daemons` with your original flags for system LaunchDaemons). These paths persist across upgrades.
-- **Unattended setup & existing PostgreSQL clusters:** Run `keystone macos setup --non-interactive --controller 192.0.2.10 --ollama disabled` with your console's address. Setup selects an initialized Homebrew cluster with `pgvector` (or a compatible cluster already serving port `5432`) and restricts Protect's PostgreSQL login to the controller's IPv4 address. Use the PostgreSQL formula printed by setup if it differs from `postgresql@18`, and restart PostgreSQL if it was already running so the new listen address applies. If the controller moves, rerun setup with the new address. `keystone doctor` checks the binaries, TLS, database extensions, password-rotation permissions, listeners, controller reachability, and any configured Ollama endpoint.
+- **Config, state & upgrades:** Config lives at `$(brew --prefix)/etc/keystone/config.yaml`, state and downloaded models at `$(brew --prefix)/var/lib/keystone`, and logs at `$(brew --prefix)/var/log/keystone`. Upgrade with `brew upgrade keystone`, then rerun `install-daemons` with your original flags. These paths persist across upgrades.
+- **Unattended setup & existing PostgreSQL clusters:** Run `keystone macos setup --non-interactive --controller 192.0.2.10 --ollama disabled` with your console's address. Setup selects an initialized Homebrew cluster with `pgvector` (or a compatible cluster already serving port `5432`) and restricts Protect's PostgreSQL login to the controller's IPv4 address. If the controller moves, rerun setup with the new address. `keystone doctor` checks the binaries, TLS, database extensions, password-rotation permissions, listeners, controller reachability, and any configured Ollama endpoint.
 - **Headless Mac mini & AI Port TCP 443 (LaunchDaemons):** For startup before login or to bind the virtual AI Port on TCP `443`, set `aiport.enabled: true` in config (if wanted), then run:
 
   ```bash
@@ -210,7 +213,7 @@ The **Home Assistant OS app** starts with Speech-to-Text, License Plate Recognit
 | **Third-party cameras (AI Port)** | Off | `aiport.enabled: true` | Adopt **AI Port** in **UniFi Devices**, pair ONVIF cameras, enable smart detections |
 | **Backfill older events** | Off | `embeddings.retroactive_processing: true` | Starts automatically once enabled |
 
-After editing `config.yaml`, restart Keystone (`docker compose restart`, `systemctl restart keystone`, `brew services restart keystone`, or restart the Unraid container; for headless macOS LaunchDaemons, run `sudo launchctl kickstart -k system/com.seearms.keystone`, or rerun `install-daemons` with your original flags if AI Port settings changed). Protect picks up newly enabled features automatically — no re-adoption needed.
+After editing `config.yaml`, restart Keystone (`docker compose restart`, `systemctl restart keystone`, `sudo launchctl kickstart -k system/com.seearms.keystone` for a macOS system LaunchDaemon, `brew services restart keystone` for a Homebrew user service, or restart the Unraid container). For system LaunchDaemons, rerun `install-daemons` with your original flags if AI Port settings changed. Protect picks up newly enabled features automatically — no re-adoption needed.
 
 > **Tip:** Not seeing descriptions or transcripts? Open the Keystone dashboard (`:8088`). Every service card shows whether it's **Ready**, **Off / Disabled** (with the config key to turn it on), or reporting an error. Note also that **Speech-to-Text** transcribes spoken audio from camera microphones into text — Keystone does not generate spoken audio narration of descriptions.
 
@@ -230,10 +233,12 @@ systemctl stop keystone
 /opt/keystone/venv/bin/keystone reset-adoption -c /etc/keystone/config.yaml --state-dir /var/lib/keystone --yes
 systemctl start keystone
 
-# macOS Homebrew
-brew services stop keystone
-keystone reset-adoption --yes
-brew services start keystone
+# macOS Homebrew with system LaunchDaemons
+plist=/Library/LaunchDaemons/com.seearms.keystone.plist
+config=$(/usr/bin/plutil -extract ProgramArguments.3 raw "$plist") &&
+  sudo launchctl bootout system/com.seearms.keystone &&
+  env -u KEYSTONE_STATE_DIR keystone reset-adoption -c "$config"
+sudo launchctl bootstrap system "$plist"
 ```
 
 Pass `--target aikey` or `--target aiport` to reset only one virtual device, or `--dry-run` to preview which files will be removed. Restarting generates fresh MAC(s) and certificates; if Protect still shows the old cached MAC card, hard-refresh your browser and restart UniFi Protect to clear its stale discovery entry.
