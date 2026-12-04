@@ -1,9 +1,14 @@
+import asyncio
+import time
+from contextlib import asynccontextmanager, closing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from keystone.config import Config
+from keystone.history import HistoryStore
+from keystone.history_query import HistoryQuery, query_history
 from keystone.ram_tags import RamTagVocabulary
 from keystone.vlm import VisionResult
 from keystone.wildlife import WildlifeResult
@@ -30,7 +35,7 @@ def worker(tmp_path):
         RamTagVocabulary(),
         SimpleNamespace(notify=AsyncMock()),
         client_ssl_context=None,
-        media_fingerprint="",
+        media_fingerprint="00" * 32,
     )
     service._post_ram_callback = AsyncMock()
     service._post_json_callback = AsyncMock()
@@ -523,3 +528,114 @@ async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logi
     assert desc_payload["description"] == "An animal crosses the driveway. Detected animal: deer."
     assert "deer" in {t["tag"] for t in desc_payload["keyMomentsTags"][0]["tags"]}
     assert "Detected animal: deer." in worker._recent_sightings[-1].description
+
+
+@asynccontextmanager
+async def running(worker):
+    await worker.start()
+    try:
+        yield
+    finally:
+        await worker.stop()
+
+
+def caption_request(event, ram_type="video"):
+    return {
+        "command": "recognizeKeyFrames",
+        "payload": {
+            "event": event,
+            "camera": f"cam-{event}",
+            "ramType": ram_type,
+            "reqUrl": "/export",
+            "start": 1000,
+            "end": 5000,
+            "keyMoments": [3000],
+            "thumbnailMeta": [{
+                "ts": 3000,
+                "roi": {"trackerId": 1, "coord": [200, 100, 300, 400], "objectType": "person"},
+            }],
+        },
+    }
+
+
+@pytest.mark.parametrize("retain", [True, False])
+async def test_caption_burst_shares_one_vision_slot(worker, monkeypatch, retain):
+    # Advance admission and asyncio's timeout clock together, keeping real I/O responsive.
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    elapsed = 0
+    monkeypatch.setattr(loop, "time", lambda: real_time() + elapsed)
+    monkeypatch.setattr("keystone.worker.time", SimpleNamespace(monotonic=loop.time, time=time.time))
+    worker.config.vision.process_past_deadline = retain
+    started = [asyncio.Event(), asyncio.Event()]
+    finish = [asyncio.Event(), asyncio.Event()]
+
+    async def describe(*args, **kwargs):
+        idx = worker.vision.describe.await_count - 1
+        started[idx].set()
+        await finish[idx].wait()
+        return VisionResult(description="Person walking.")
+
+    worker.vision.describe.side_effect = describe
+    async with running(worker):
+        await worker.submit(caption_request("first"))
+        await asyncio.wait_for(started[0].wait(), 1)
+        elapsed = 18
+        await worker.submit(caption_request("second"))
+        await asyncio.sleep(0)
+        assert worker.active == 2 and not started[1].is_set()
+        elapsed = 96
+        finish[0].set()
+        await asyncio.wait_for(started[1].wait(), 1)
+        # The second caption needs 60s of inference, but its admission deadline is t=138.
+        elapsed = 156
+        loop.call_later(0.001, finish[1].set)
+        await asyncio.wait_for(worker._queue.join(), 1)
+
+    expected = ["first", "second"] if retain else ["first"]
+    posted = [call.args[1] for call in worker._post_ram_callback.await_args_list]
+    assert [payload["eventId"] for payload in posted] == expected
+    assert all(payload["thumbnailTags"][0]["imgEmbed"] == VECTOR for payload in posted)
+    assert [row["eventId"] for row in reversed(worker.recent_activity)] == expected
+    assert (worker.completed, worker.failed) == (len(expected), 2 - len(expected))
+    if not retain:
+        assert "TimeoutError" in worker.caption_last_error
+
+
+@pytest.mark.parametrize("ram_type", ["videoWithRecognition", "image"])
+async def test_expired_caption_survives_callback_rejection(worker, ram_type, tmp_path):
+    with closing(HistoryStore(tmp_path / "history.sqlite")) as history:
+        worker.history = history
+        worker._post_ram_callback.side_effect = RuntimeError("RAM callback HTTP 410")
+        await worker.submit(caption_request("late", ram_type))
+        worker._queue._queue[0].deadline = time.monotonic() - 1
+        async with running(worker):
+            await asyncio.wait_for(worker._queue.join(), 2)
+
+        worker._post_ram_callback.assert_awaited_once()
+        assert (worker.completed, worker.failed) == (1, 0)
+        [row] = query_history(history, HistoryQuery.parse({"q": "motion in the yard"}))["items"]
+        assert row["eventId"] == "late" and row["protectCallbackDelivered"] is False
+        if ram_type == "videoWithRecognition":
+            assert row["indexedObjects"] == 0
+            worker.notifier.notify.assert_awaited_once()
+
+
+async def test_on_time_caption_callback_failure_surfaces(worker):
+    worker._post_ram_callback.side_effect = RuntimeError("RAM callback HTTP 401")
+    with pytest.raises(RuntimeError, match="HTTP 401"):
+        await execute(worker, "recognizeKeyFrames", caption_request("early")["payload"])
+
+
+async def test_expired_on_demand_summary_keeps_its_deadline(worker):
+    await worker.submit({
+        "command": "RequestAI",
+        "payload": {"targetUri": ":7968/on_demand_inference", "resUrl": "/result"},
+    })
+    worker._queue._queue[0].deadline = time.monotonic() - 1
+    async with running(worker):
+        await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert (worker.completed, worker.failed) == (0, 1)
+    assert "expired before it could run" in worker.caption_last_error
+    worker.vision.describe.assert_not_awaited()

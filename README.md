@@ -265,6 +265,10 @@ vision:
 - **Hosted OpenAI or Anthropic:** set `provider` to `openai` or `anthropic`, `base_url` to `https://api.openai.com/v1` or `https://api.anthropic.com/v1`, plus `model` and `api_key`.
 - **Skip descriptions:** set `vision.provider: disabled`. Find Anything search and detections still work with no vision server.
 
+When several cameras trigger together, Keystone keeps processing video and image event captions past its 120-second window for replying to Protect. Each job has up to 10 minutes from the time a worker takes it from the queue. Individual model requests still use `vision.timeout_seconds`. Keystone attempts to send late results to Protect. If Protect rejects one, you can still search its caption in the Keystone dashboard's activity history. Protect must accept the result to index its CLIP embeddings for Find Anything.
+
+To stop spending compute on expired captions, set `vision.process_past_deadline: false` or `KEYSTONE_VISION_PROCESS_PAST_DEADLINE=false`. This restores the 120-second limit from admission, including time spent waiting.
+
 <details>
 <summary>Extra vision options (single-image models, camera layout hints)</summary>
 
