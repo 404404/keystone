@@ -11,10 +11,12 @@ import ssl
 import struct
 import subprocess
 import sys
+import time
+from collections.abc import Mapping
 from contextlib import closing
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import urlopen
 
 import yaml
@@ -27,6 +29,7 @@ from .homebrew import resolve_tool
 from .macos_cli import default_config_path
 from .macos_postgres import PG_ADMIN_URL, PG_EXTENSIONS, PG_PORT, PG_SOCKET
 from .ort_runtime import available_providers
+from .pg_forward import ForwardConfig
 
 
 def _tcp_open(host: str, port: int) -> bool:
@@ -61,6 +64,11 @@ def _postgres_tls(host: str, port: int) -> bool:
                 return tls.version() in {"TLSv1.2", "TLSv1.3"}
     except OSError:
         return False
+
+
+def _postgres_accepting(host: str, port: int) -> bool:
+    """Whether the server accepts sessions. It still completes TLS while starting up."""
+    return _probe_process(["pg_isready", "-q", "-h", host, "-p", str(port), "-t", "2"]) is not None
 
 
 def _probe_process(argv: list[str], *, stdin: str | None = None, env=None) -> str | None:
@@ -135,7 +143,11 @@ def _postgres_checks(cfg: Config, psql: str) -> tuple[bool, bool, bool]:
     # configured (for example a sidecar). Unix-socket setups still need TCP TLS.
     host, port = _postgres_tcp_target(dsn)
     tls = _postgres_tls(host, port)
+    role, extensions = _postgres_permissions(dsn, psql)
+    return tls, role, extensions
 
+
+def _postgres_permissions(dsn: str, psql: str) -> tuple[bool, bool]:
     argv, env = ControlService._build_psql_command(dsn, psql)
     role = _probe_process(
         argv, env=env, stdin='BEGIN; ALTER ROLE "unifi-protect" LOGIN; ROLLBACK;\n'
@@ -151,7 +163,55 @@ def _postgres_checks(cfg: Config, psql: str) -> tuple[bool, bool, bool]:
         pg_argv = argv
         pg_sql = '\\connect unifi-protect\n\\pset tuples_only on\n\\pset format unaligned\n' + pg_sql
     extensions = _probe_process(pg_argv, stdin=pg_sql, env=env) == "3"
-    return tls, role, extensions
+    return role, extensions
+
+
+def external_postgres_url(env: Mapping[str, str]) -> str:
+    """Return keystone-aio's admin URL for an external server. psql reads the password from PGPASSWORD."""
+    upstream = ForwardConfig.from_env(env).upstream
+    user = quote(env.get("KEYSTONE_POSTGRES_USER") or "keystone", safe="")
+    return f"postgresql://{user}@{upstream}/postgres?sslmode=require"
+
+
+def external_postgres_admin_url(env: Mapping[str, str]) -> str:
+    """Validate the AIO external PostgreSQL settings and return Keystone's admin URL."""
+    print(f"Using external PostgreSQL at {ForwardConfig.from_env(env).upstream}.", file=sys.stderr)
+    dsn = external_postgres_url(env)
+    check_external_postgres(dsn)
+    return dsn
+
+
+def check_external_postgres(dsn: str) -> None:
+    """Validate an AIO upstream, allowing startup if it is not accepting sessions yet."""
+    host, port = _postgres_tcp_target(dsn)
+    for attempt in range(10):
+        if attempt:
+            time.sleep(1)
+        if _postgres_accepting(host, port):
+            break
+    else:
+        print(
+            "ERROR: External PostgreSQL is not accepting connections after 10 attempts. "
+            "Starting Keystone anyway. Password sync will retry.",
+            file=sys.stderr,
+        )
+        return
+    if not _postgres_tls(host, port):
+        raise ValueError("External PostgreSQL needs TLS 1.2 or newer. Enable ssl = on and configure a certificate.")
+
+    role, extensions = _postgres_permissions(dsn, "psql")
+    if not role:
+        raise ValueError(
+            'The external PostgreSQL login could not rotate the "unifi-protect" password. '
+            "Check KEYSTONE_POSTGRES_USER, KEYSTONE_POSTGRES_PASSWORD and access to the postgres database, "
+            "then apply docker/init-protect-db.sql as a superuser."
+        )
+    if not extensions:
+        raise ValueError(
+            'The "unifi-protect" database must be accessible to KEYSTONE_POSTGRES_USER and have '
+            "vector, pg_trgm and intarray. Check CONNECT privileges and pg_hba.conf, "
+            "then apply docker/init-protect-db.sql."
+        )
 
 
 def _decode_proc_ip(hex_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -326,6 +386,10 @@ def command(path: str | None) -> int:
             if _probe_process([psql, "--version"]) is not None:
                 check("psql executable", True)
                 try:
+                    if os.environ.get("KEYSTONE_POSTGRES_HOST"):
+                        # keystone-aio external mode passes this URL and password to the daemon only.
+                        cfg.device.postgres_admin_url = external_postgres_url(os.environ)
+                        os.environ.setdefault("PGPASSWORD", os.environ.get("KEYSTONE_POSTGRES_PASSWORD", ""))
                     tls, role, extensions = _postgres_checks(cfg, psql)
                 except ValueError:
                     tls, role, extensions = False, False, False
