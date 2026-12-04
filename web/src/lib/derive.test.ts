@@ -311,6 +311,54 @@ describe("services", () => {
     })
   })
 
+  it("flags Speech to text when Protect disables enableSTT and notes postVLM=false on Vision", () => {
+    const sttOff: KeystoneStatus = {
+      ...status,
+      control: { ...status.control, protectAiSettings: { ram: true, stt: false, aiSummary: false } },
+      stt: { ...status.stt, enabled: true, ready: true, protectEnabled: false },
+      vision: { ...status.vision, protectAiSummary: false },
+    }
+    const speech = service("stt", sttOff)
+    expect(speech).toMatchObject({
+      tone: "warn",
+      state: "Off in Protect",
+      noticeLabel: "Disabled in UniFi Protect",
+    })
+    expect(speech.notice).toContain("Basic Understanding")
+
+    const vision = service("vision", sttOff)
+    expect(vision).toMatchObject({ tone: "ok", state: "Ready" })
+    expect(vision.chips.map((c) => c.label)).toContain("Protect AI Summary off")
+
+    const feed = mergeFeed(events, activity, sttOff.cameras)
+    const health = overallHealth(deriveServices(sttOff, events, feed))
+    expect(health).toMatchObject({ tone: "warn", title: "Speech to text needs attention" })
+    expect(health.attention.map((s) => s.id)).toEqual(["stt"])
+
+    const sttOn: KeystoneStatus = {
+      ...status,
+      control: { ...status.control, protectAiSettings: { ram: true, stt: true, aiSummary: true } },
+      stt: { ...status.stt, enabled: true, ready: true, protectEnabled: true },
+      vision: { ...status.vision, protectAiSummary: true },
+    }
+    const speechOn = service("stt", sttOn)
+    expect(speechOn).toMatchObject({ tone: "ok", state: "Ready" })
+    expect(speechOn.notice).toBeUndefined()
+    expect(service("vision", sttOn).chips.map((c) => c.label)).not.toContain("Protect AI Summary off")
+
+    // Protect 7.3 consoles have separate AI Summary / Speech-to-Text toggles, not Basic Understanding.
+    const legacyOff: KeystoneStatus = {
+      ...sttOff,
+      control: { ...sttOff.control, protectVersion: "7.3.74" },
+    }
+    const legacySpeech = service("stt", legacyOff)
+    expect(legacySpeech.notice).toContain("Settings → Intelligence")
+    expect(legacySpeech.notice).not.toContain("Basic Understanding")
+    const legacyChip = service("vision", legacyOff).chips.find((c) => c.label === "Protect AI Summary off")
+    expect(legacyChip?.title).toContain("Settings → Intelligence")
+    expect(legacyChip?.title).not.toContain("Basic Understanding")
+  })
+
   it("rolls subsystem tones up into one headline", () => {
     const feed = mergeFeed(events, activity, status.cameras)
     expect(overallHealth(deriveServices(status, events, feed))).toMatchObject({

@@ -55,6 +55,14 @@ _QUEUE_FIELDS = (
     "UI_TASK_NUM",
 )
 
+_PROTECT_AI_SETTING_KEYS: tuple[tuple[str, str], ...] = (
+    ("enableRAM", "ram"),
+    ("enableSTT", "stt"),
+    ("enableFaceRecognize", "faceRecognition"),
+    ("enableLprRecognize", "lpr"),
+    ("enableFaceEnhance", "faceEnhance"),
+)
+
 # Protect 7.3.74 runRetroactiveProcessing dispatches min(remaining, 50 * aiprocessors -
 # UI_TASK_NUM) multipleImages jobs per batch and waits 10s whenever that budget is <= 0.
 PROTECT_RETRO_BUDGET_PER_PROCESSOR = 50
@@ -172,6 +180,8 @@ class ControlService:
         self.last_error: str | None = None
         self.connections = 0
         self.command_counts: dict[str, int] = {}
+        self._last_protect_stt_enabled: bool | None = None
+        self._post_vlm_by_camera: dict[str, bool] = {}
 
     @property
     def control_url(self) -> str:
@@ -204,6 +214,29 @@ class ControlService:
         emb = self.config.embeddings
         return bool(emb.enabled and emb.backend.lower() == "clip" and emb.retroactive_processing)
 
+    @property
+    def _post_vlm_summary(self) -> bool | None:
+        if not self._post_vlm_by_camera:
+            return None
+        return any(self._post_vlm_by_camera.values())
+
+    @property
+    def protect_ai_settings(self) -> dict[str, bool]:
+        """Sanitized snapshot of Protect-side AI feature toggles reported to this AI Key."""
+        if not self.store.adopted:
+            return {}
+        out: dict[str, bool] = {}
+        raw = self.store.state.get("changeAiInferAgentSettings")
+        if isinstance(raw, dict):
+            for protect_key, out_key in _PROTECT_AI_SETTING_KEYS:
+                val = raw.get(protect_key)
+                if isinstance(val, bool):
+                    out[out_key] = val
+        post_vlm = self._post_vlm_summary
+        if post_vlm is not None:
+            out["aiSummary"] = post_vlm
+        return out
+
     def get_info(self) -> dict[str, Any]:
         vision_on = self.config.vision.captions_enabled
         emb_on = self.config.embeddings.enabled
@@ -233,6 +266,9 @@ class ControlService:
             "supportTts": {"enabled": bool(self.config.stt.enabled), "version": "v1"},
             "supportStt": {"enabled": bool(self.config.stt.enabled), "version": "v1"},
             "supportPersonReId": {"enabled": clip_on, "version": "v1"},
+            # Stay in Basic Understanding (legacy dispatch, aiSched omitted/0): Protect 7.4+ gates
+            # Deep Understanding to internal Ubiquiti accounts and deep mode replaces
+            # recognizeKeyFrames/CLIP search with a separate dedup/describe/embed pipeline.
             "supportDeepMode": False,
             "supportVlm": False,
             "aiMode": "basic",
@@ -375,6 +411,9 @@ class ControlService:
 
             if is_readopt:
                 self.store.state["adopted"] = False
+            self.store.state.pop("changeAiInferAgentSettings", None)
+            self._last_protect_stt_enabled = None
+            self._post_vlm_by_camera.clear()
             self.store.state["management"] = {
                 "hosts": [f"{self.config.controller.host}:{self.config.controller.control_port}"],
                 "protocol": "wss",
@@ -714,7 +753,32 @@ class ControlService:
         if action in {"firmwareState", "sshService"}:
             return {}
 
-        if action in {"updateLcmSettings", "changeAiInferAgentSettings", "networkStatus"}:
+        if action == "changeAiInferAgentSettings":
+            if "modelMode" in body and body.get("modelMode") != "basic":
+                raise CommandError(95, f"Unsupported AI mode: {body.get('modelMode')!r}")
+            async with self._lock:
+                existing = self.store.state.get(action)
+                merged = dict(existing) if isinstance(existing, dict) else {}
+                merged.update(body)
+                self.store.state[action] = merged
+                self.store.save()
+            enable_stt = body.get("enableSTT")
+            if isinstance(enable_stt, bool):
+                if self.config.stt.enabled and not enable_stt and self._last_protect_stt_enabled is not False:
+                    LOG.warning(
+                        "Protect reports Speech-to-Text disabled (enableSTT=false) while "
+                        "stt.enabled=true; Protect will not dispatch speechToText tasks until "
+                        "enabled in Protect → Settings → Intelligence (on Protect 7.4+, Basic "
+                        "Understanding can show On/All while Speech to Text is still off "
+                        "underneath — toggle Basic Understanding Off then On and click Apply "
+                        "Changes, or switch it to Selected Only to enable Speech to Text per camera)"
+                    )
+                elif self.config.stt.enabled and enable_stt and self._last_protect_stt_enabled is False:
+                    LOG.info("Protect enabled Speech-to-Text (enableSTT=true)")
+                self._last_protect_stt_enabled = enable_stt
+            return body
+
+        if action in {"updateLcmSettings", "networkStatus"}:
             async with self._lock:
                 self.store.state[action] = body
                 self.store.save()
@@ -763,6 +827,22 @@ class ControlService:
             return body
 
         if action == "recognizeKeyFrames":
+            post_vlm = body.get("postVLM")
+            if isinstance(post_vlm, bool):
+                prev_summary = self._post_vlm_summary
+                self._post_vlm_by_camera[str(body.get("camera") or "")] = post_vlm
+                new_summary = self._post_vlm_summary
+                vision_on = self.config.vision.captions_enabled
+                if vision_on and new_summary is False and prev_summary is not False:
+                    LOG.info(
+                        "Protect sent recognizeKeyFrames with postVLM=false (AI Summary is off "
+                        "in Protect); Keystone still captions and uploads descriptions (click "
+                        "the NeXT AI Summary icon in Protect's event player to view them). On "
+                        "Protect 7.4+, toggle Settings → Intelligence → Basic Understanding Off "
+                        "then On and click Apply Changes (or use Selected Only) to enable AI Summary"
+                    )
+                elif vision_on and new_summary is True and prev_summary is False:
+                    LOG.info("Protect sent recognizeKeyFrames with postVLM=true (AI Summary enabled)")
             return await self.job_handler({"command": "recognizeKeyFrames", "payload": body})
 
         if action == "speechToText":

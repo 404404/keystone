@@ -47,6 +47,8 @@ export interface ServiceView {
   people?: { name: string; refs: number }[]
   rejections?: Chip[]
   disabledHint?: string
+  notice?: string
+  noticeLabel?: string
   error?: string
   /** Heading for `error`: "Last error" (may predate a recovery) or the failing model. */
   errorLabel?: string
@@ -572,6 +574,14 @@ export function captionFailureStreak(worker: WorkerStatus): number {
   return num(worker.completed) === 0 ? Math.trunc(num(worker.failed)) : 0
 }
 
+function isPre74Protect(version: string | undefined): boolean {
+  const match = (version ?? "").trim().match(/^(\d+)\.(\d+)/)
+  if (!match) return false
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  return major < 7 || (major === 7 && minor < 4)
+}
+
 export function deriveServices(
   status: KeystoneStatus,
   events: FeedEvent[],
@@ -684,6 +694,9 @@ export function deriveServices(
   const streak = captionFailureStreak(wrk)
   const authError = errorText(vis.lastError)
   const visionFailing = vis.ready === false || streak >= JOB_FAILING_AFTER
+  const legacyProtect = isPre74Protect(ctrl.protectVersion)
+  const protectAiSummaryOff =
+    vOn && (vis.protectAiSummary === false || ctrl.protectAiSettings?.aiSummary === false)
   const vision: ServiceView = {
     id: "vision",
     title: "Vision captions",
@@ -704,7 +717,23 @@ export function deriveServices(
         : {}),
     headline: vOn ? vModel : undefined,
     headlineMono: true,
-    chips: vOn ? [{ label: vProvider, tone: "neutral" }, ...(layout ? [{ label: layout, tone: "info" as const }] : [])] : [],
+    chips: vOn
+      ? [
+          { label: vProvider, tone: "neutral" },
+          ...(layout ? [{ label: layout, tone: "info" as const }] : []),
+          ...(protectAiSummaryOff
+            ? [
+                {
+                  label: "Protect AI Summary off",
+                  tone: "neutral" as const,
+                  title: legacyProtect
+                    ? "Protect sent postVLM=false (AI Summary is off in Protect → Settings → Intelligence). Keystone still uploads captions; click the NeXT AI Summary icon in Protect's event player to view them, or enable AI Summary in Protect."
+                    : "Protect sent postVLM=false (AI Summary is off under Settings → Intelligence → Basic Understanding). Keystone still uploads captions; click the NeXT AI Summary icon in Protect's event player to view them, or toggle Basic Understanding Off then On and click Apply Changes.",
+                },
+              ]
+            : []),
+        ]
+      : [],
     rows: vOn ? [{ label: "Latency", value: `${fmtLatency(lat.avg)} avg · ${fmtLatency(lat.last)} last` }] : [],
     stats: vOn
       ? [
@@ -843,13 +872,17 @@ export function deriveServices(
 
   // Speech to text
   const sttDone = num(stt.completed || stt.transcriptions)
+  const sttOffInProtect =
+    Boolean(stt.enabled) && (stt.protectEnabled === false || ctrl.protectAiSettings?.stt === false)
   const speech: ServiceView = {
     id: "stt",
     title: "Speech to text",
     ...(!stt.enabled
       ? { tone: "off" as const, state: "Off" }
       : stt.ready
-        ? { tone: "ok" as const, state: "Ready" }
+        ? sttOffInProtect
+          ? { tone: "warn" as const, state: "Off in Protect" }
+          : { tone: "ok" as const, state: "Ready" }
         : stt.lastError
           ? { tone: "error" as const, state: "Error" }
           : { tone: "warn" as const, state: "Loading" }),
@@ -863,6 +896,14 @@ export function deriveServices(
         ]
       : [],
     disabledHint: stt.enabled ? undefined : "stt.enabled: true",
+    ...(sttOffInProtect
+      ? {
+          noticeLabel: "Disabled in UniFi Protect",
+          notice: legacyProtect
+            ? "Protect is not sending Speech-to-Text jobs. Enable Speech-to-Text under Protect → Settings → Intelligence."
+            : "Protect is not sending Speech-to-Text jobs. In Protect → Settings → Intelligence → Basic Understanding, toggle it Off then On and click Apply Changes (or choose Selected Only to enable Speech to Text per camera).",
+        }
+      : {}),
     error: errorText(stt.lastError),
     raw: status.stt ?? {},
   }

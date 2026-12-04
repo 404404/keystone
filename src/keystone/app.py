@@ -114,6 +114,7 @@ class KeystoneRuntime:
         console_info = (self.store.state.get("console_info") or {}) if self.store else {}
         vision_auth_error = getattr(self.vision, "auth_error", None) if ai_key else None
         emb_enabled = ai_key and self.config.embeddings.enabled and self.embedder is not None
+        protect_ai = self.control.protect_ai_settings if self.control else {}
         return {
             "app": APP_NAME,
             "version": APP_VERSION,
@@ -131,6 +132,7 @@ class KeystoneRuntime:
                 "lastError": self.control.last_error if self.control else None,
                 "consoleName": console_info.get("consoleName"),
                 "protectVersion": console_info.get("protectVersion"),
+                "protectAiSettings": protect_ai,
                 "commands": dict(self.control.command_counts) if self.control else {},
             },
             "search": {
@@ -154,6 +156,11 @@ class KeystoneRuntime:
                 "maxFrames": self.config.vision.max_frames,
                 "ready": ai_key and getattr(self.vision, "enabled", False) and not vision_auth_error,
                 "lastError": vision_auth_error,
+                **(
+                    {"protectAiSummary": protect_ai["aiSummary"]}
+                    if ai_key and "aiSummary" in protect_ai
+                    else {}
+                ),
             },
             "cameras": {
                 cid: cam.name for cid, cam in self.config.cameras.items() if cam.name
@@ -162,7 +169,7 @@ class KeystoneRuntime:
             "inference": inference_health(),
             "faces": self.faces.status() if self.faces else {"enabled": False},
             "enhance": self.enhancer.status() if self.enhancer else {"enabled": False},
-            "stt": self._stt_status(),
+            "stt": self._stt_status(protect_ai),
             "lpr": self._lpr_status(),
             "embeddings": (
                 {
@@ -253,13 +260,18 @@ class KeystoneRuntime:
             "aiKeyUploads": worker.get("lprUploads", 0),
         }
 
-    def _stt_status(self) -> dict[str, Any]:
+    def _stt_status(self, protect_ai: dict[str, bool]) -> dict[str, Any]:
         if self.stt is None:
             return {"enabled": False}
         worker = self.worker.status() if self.worker else {}
         return {
             "enabled": True,
             **self.stt.status(),
+            **(
+                {"protectEnabled": protect_ai["stt"]}
+                if "stt" in protect_ai
+                else {}
+            ),
             "queued": worker.get("sttQueued", 0),
             "active": worker.get("sttActive", 0),
             "completed": worker.get("sttCompleted", 0),
