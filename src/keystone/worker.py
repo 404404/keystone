@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import heapq
 import itertools
 import json
 import logging
@@ -435,6 +436,23 @@ class _QueuedJob:
     res_url: str = field(compare=False)
     admitted_at: float = field(compare=False)
     deadline: float = field(compare=False)
+
+
+class _LiveJobQueue(asyncio.PriorityQueue[_QueuedJob]):
+    """Bounded live queue with nonblocking admission and dispatch."""
+
+    def get_runnable(self, *, allow_captions: bool) -> _QueuedJob | None:
+        if self.empty():
+            return None
+        if allow_captions or self._queue[0].operation not in _EVENT_CAPTIONS:
+            return self.get_nowait()
+
+        # Only scan the heap when its head is waiting on caption capacity.
+        job = min((j for j in self._queue if j.operation not in _EVENT_CAPTIONS), default=None)
+        if job is not None:
+            self._queue.remove(job)
+            heapq.heapify(self._queue)
+        return job
 
 
 @dataclass(slots=True)
@@ -1150,9 +1168,8 @@ class WorkerService:
         # Live jobs (recognizeKeyFrames, describeImage, on_demand, reverify) and retroactive
         # indexImages jobs use separate bounded queues: a retroactive burst can never take a
         # live slot, and workers only drain the retroactive queue while the live queue is empty.
-        self._queue: asyncio.PriorityQueue[_QueuedJob] = asyncio.PriorityQueue(
-            maxsize=config.max_queue_size
-        )
+        self._queue = _LiveJobQueue(maxsize=config.max_queue_size)
+        self._active_captions = 0
         self._retro_queue: asyncio.Queue[_QueuedJob] = asyncio.Queue(
             maxsize=max(1, int(config.embeddings.retroactive_max_queued))
         )
@@ -2723,10 +2740,23 @@ class WorkerService:
             deadline=now + _ENHANCE_BUDGET_SECONDS,
         )
 
+    @property
+    def _retain_event_captions(self) -> bool:
+        return self.config.vision.process_past_deadline and self.vision.enabled
+
     def _take_job(self) -> tuple[_QueuedJob, bool] | None:
         """Pop the next runnable job: live first; retroactive only when no live job waits."""
         if not self._queue.empty():
-            job = self._queue.get_nowait()
+            # Leave excess captions queued so an on-demand job can claim the next
+            # vision slot instead of waiting behind captions already on the semaphore.
+            job = self._queue.get_runnable(
+                allow_captions=(
+                    self._active_captions < max(1, self.config.vision.max_concurrency)
+                    or not self._retain_event_captions
+                )
+            )
+            if job is None:
+                return None
             if self._queue.empty():
                 self._live_queue_empty.set()
             return job, False
@@ -2746,6 +2776,9 @@ class WorkerService:
     async def _worker_loop(self) -> None:
         while True:
             job, is_retro = await self._next_job()
+            is_caption = job.operation in _CAPTION_OPERATIONS
+            if is_caption:
+                self._active_captions += 1
             category = _job_category(job.operation)
             self._queued_by_category[category] = max(0, self._queued_by_category[category] - 1)
             self._active_by_category[category] += 1
@@ -2766,7 +2799,7 @@ class WorkerService:
                 remaining = job.deadline - time.monotonic()
                 # The Protect delivery window includes queue and VLM semaphore waits.
                 # Give retained event captions an independent, bounded worker lifetime.
-                if job.operation in _EVENT_CAPTIONS and self.config.vision.process_past_deadline:
+                if job.operation in _EVENT_CAPTIONS and self._retain_event_captions:
                     remaining = _LOCAL_CAPTION_BUDGET_S
                 if remaining <= 1.0:
                     cam_id, evt_id = _job_camera_event(job.payload)
@@ -2802,6 +2835,9 @@ class WorkerService:
                     _format_exc(exc),
                 )
             finally:
+                if is_caption:
+                    self._active_captions -= 1
+                    self._work_ready.set()
                 self.active -= 1
                 self._op_counts[job.operation] -= 1
                 if self._op_counts[job.operation] <= 0:
@@ -3025,7 +3061,7 @@ class WorkerService:
     async def _deliver_event_caption(
         self, job: _QueuedJob, callback: Awaitable[None]
     ) -> bool:
-        if not self.config.vision.process_past_deadline:
+        if not self._retain_event_captions:
             await callback
             return True
 
