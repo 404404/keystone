@@ -105,6 +105,10 @@ class VisionConfig:
     extra_body: dict[str, Any] = field(default_factory=dict)
     reasoning_first: bool = False
 
+    @property
+    def captions_enabled(self) -> bool:
+        return self.provider.lower() != "disabled" and bool(self.model)
+
     def resolved_api_key(self) -> str:
         key = str(self.api_key)
         if not key.startswith("${"):

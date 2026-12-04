@@ -453,7 +453,7 @@ class VisionClient:
 
     @property
     def enabled(self) -> bool:
-        return self.config.provider.lower() != "disabled" and bool(self.config.model)
+        return self.config.captions_enabled
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -703,7 +703,8 @@ class VisionClient:
     def _check_auth(self, label: str, status: int) -> None:
         if status in {401, 403}:
             # Some providers echo the rejected credential in the response body.
-            self.auth_error = f"{label} HTTP {status}: check vision.api_key and backend permissions"
+            hint = "check backend permissions" if label == "Ollama" else "check vision.api_key and backend permissions"
+            self.auth_error = f"{label} HTTP {status}: {hint}"
             raise RuntimeError(self.auth_error)
         if status == 200:
             self.auth_error = None
@@ -713,8 +714,7 @@ class VisionClient:
     ) -> dict[str, Any]:
         session = await self._get_session()
         async with session.post(url, json=payload, headers=headers) as resp:
-            if label == "Anthropic":
-                self._check_auth(label, resp.status)
+            self._check_auth(label, resp.status)
             if resp.status != 200:
                 body = (await resp.text())[:300]
                 raise RuntimeError(f"{label} HTTP {resp.status}: {body}")

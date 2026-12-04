@@ -205,7 +205,7 @@ class ControlService:
         return bool(emb.enabled and emb.backend.lower() == "clip" and emb.retroactive_processing)
 
     def get_info(self) -> dict[str, Any]:
-        vision_on = self.config.vision.provider.lower() != "disabled" and bool(self.config.vision.model)
+        vision_on = self.config.vision.captions_enabled
         emb_on = self.config.embeddings.enabled
         clip_on = emb_on and self.config.embeddings.backend.lower() == "clip"
         flags: dict[str, Any] = {

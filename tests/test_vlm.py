@@ -464,6 +464,18 @@ async def test_vision_auth_failure_and_recovery(tmp_path, monkeypatch, status):
             runtime.history.close()
 
 
+@pytest.mark.parametrize("vision_server", ["ollama"], indirect=True)
+async def test_ollama_proxy_auth_failure_and_recovery(vision_server):
+    client, replies, _ = vision_server
+    replies.append(401)
+    images = [_jpeg((32, 32), (0, 0, 0))]
+    with pytest.raises(RuntimeError, match="Ollama HTTP 401") as exc:
+        await client.describe(images)
+    assert client.auth_error == str(exc.value)
+    await client.describe(images)
+    assert client.auth_error is None
+
+
 @pytest.mark.parametrize("value", [None, "", "   "])
 def test_missing_vision_api_key_reference_fails_at_startup(monkeypatch, value):
     if value is None:
