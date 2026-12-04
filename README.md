@@ -672,10 +672,7 @@ You can also set `device.discovery_controller_port` (`KEYSTONE_DEVICE_DISCOVERY_
 
 ### Development
 
-```bash
-ruff check src tests
-pytest -v
-```
+See the [contributor guide](CONTRIBUTING.md) to set up a checkout, run the checks, and open a pull request.
 
 <details>
 <summary>Status dashboard architecture, history storage, and frontend build</summary>
