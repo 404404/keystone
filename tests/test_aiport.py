@@ -105,6 +105,89 @@ def test_flv_clock_sync_and_destination_parser():
     assert normalize_avc_sequence_header(canon) == canon
 
 
+@pytest.mark.parametrize(
+    ("first_ms", "second_ms", "first_epoch", "second_epoch"),
+    [
+        (40_000, 8_000, None, None),
+        (40_000, 8_000, None, object()),
+        (8_000, 40_333, object(), None),
+        (16_000, 37_000, object(), object()),
+    ],
+)
+def test_tracker_preserves_tracks_across_clock_changes(
+    first_ms, second_ms, first_epoch, second_epoch,
+):
+    tracker = SmartDetectTracker(device_id="GATE", snapshots=SnapshotRingBuffer())
+    frame = _make_jpeg()
+    person = Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
+    (first,) = tracker.update(
+        [person], frame, wall_ms=1_000_000 + first_ms, stream_ms=first_ms,
+        clock_epoch=first_epoch, frame_timeline_ms=10_000,
+    )
+    leave, second = tracker.update(
+        [person], frame, wall_ms=1_000_000 + second_ms, stream_ms=second_ms,
+        clock_epoch=second_epoch, frame_timeline_ms=10_333,
+        box_motion_fn=lambda _: False,
+    )
+    assert tracker.active
+    assert second["descriptors"][0]["trackerID"] == first["descriptors"][0]["trackerID"]
+    assert first["edgeType"] == second["edgeType"] == "enter"
+    assert leave["edgeType"] == "leave"
+    assert leave["clockWall"] == first["clockWall"] == 1_000_000 + first_ms
+    assert leave["clockStream"] == first["clockStream"] == first_ms
+    (end,) = tracker.update(
+        [], frame, wall_ms=1_004_000 + second_ms, stream_ms=second_ms + 4_000,
+        clock_epoch=second_epoch,
+    )
+    assert end["edgeType"] == "leave"
+    assert end["clockWall"] >= second["clockWall"]
+
+
+def test_tracker_expires_missing_track_after_outage_during_clock_switch():
+    tracker = SmartDetectTracker(device_id="GATE", snapshots=SnapshotRingBuffer())
+    frame = _make_jpeg()
+    person = Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
+    (enter,) = tracker.update(
+        [person], frame, wall_ms=1_008_000, stream_ms=8_000,
+        clock_epoch=object(), frame_timeline_ms=40_000,
+    )
+
+    (leave,) = tracker.update(
+        [], frame, wall_ms=1_070_000, stream_ms=70_000, frame_timeline_ms=70_000,
+    )
+    assert leave["edgeType"] == "leave"
+    assert leave["clockWall"] == enter["clockWall"]
+    assert not tracker.active
+
+
+def test_tracker_ignores_small_backward_wall_clock_adjustment():
+    tracker = SmartDetectTracker(device_id="GATE", snapshots=SnapshotRingBuffer(), allowed_types={"vehicle", "licensePlate"},
+    )
+    frame = _make_jpeg()
+    vehicle = Detection("vehicle", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
+    (enter,) = tracker.update([vehicle], frame, wall_ms=1_000_000, stream_ms=1000)
+    assert enter["edgeType"] == "enter"
+    assert tracker.update([vehicle], frame, wall_ms=999_995, stream_ms=995) == []
+    assert tracker.active
+    assert tracker.last_frame_wall_ms == 1_000_000
+    assert tracker.lpr_candidates(tracker.last_frame_wall_ms, lock_conf=0.99)
+    # A subsequent forced leave must still use the original clock floor.
+    tracker._tracks.clear()
+    (leave,) = tracker.update([], frame, wall_ms=999_996, stream_ms=996)
+    assert (leave["clockWall"], leave["clockStream"]) == (1_000_000, 1000)
+
+
+def test_tracker_clamps_small_stream_regression_when_wall_time_advances():
+    tracker = SmartDetectTracker(device_id="GATE", snapshots=SnapshotRingBuffer())
+    frame = _make_jpeg()
+    person = Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
+    (enter,) = tracker.update([person], frame, wall_ms=1_000_000, stream_ms=1000)
+    (moving,) = tracker.update([person], frame, wall_ms=1_000_500, stream_ms=995)
+    assert moving["edgeType"] == "moving"
+    assert moving["clockWall"] == 1_000_500
+    assert moving["clockStream"] == enter["clockStream"] == 1000
+
+
 def test_motion_gate_and_smart_detect_tracker_lifecycle():
     gate = MotionGate(threshold=3.0)
     dark = _make_jpeg((10, 10, 10))
@@ -1321,6 +1404,33 @@ def _analyzer_camera(tmp_path, lpr=None):
     return svc, cam
 
 
+async def test_camera_clock_retries_after_transient_rtsp_failure(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.camera_clock = "ALL"
+    launch = asyncio.create_subprocess_exec
+    used_probe = []
+
+    async def fake_exec(*args, **kwargs):
+        used_probe.append("-write_prft" in args)
+        if len(used_probe) == 1:
+            raise TimeoutError
+        if len(used_probe) == 2:
+            return await launch(
+                sys.executable, "-c", "import sys; sys.exit('Connection refused')", **kwargs
+            )
+        if len(used_probe) == 3:
+            return await launch(
+                sys.executable, "-c", "import sys; sys.exit('Unrecognized option stats_mux_pre')", **kwargs
+            )
+        svc._cameras.clear()
+        raise OSError("test finished")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=10)
+    assert used_probe == [True, True, True, False]
+
+
 async def test_stderr_retains_only_last_4k():
     stream = asyncio.StreamReader()
     stream.feed_data(b"a" * 12000 + b"end")
@@ -1522,6 +1632,131 @@ async def test_max_snapshot_upload_preserves_source_resolution(tmp_path, monkeyp
         image.load()
     await svc._handle_get_request({**payload, "quality": "medium"})
     assert upload.await_args.args[1] == cam.latest_frame
+
+
+async def test_analyzer_keeps_elapsed_time_when_restarted_with_the_same_tracker(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    now = 100.0
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+    monkeypatch.setattr(
+        aiport, "MotionGate",
+        lambda **_kwargs: SimpleNamespace(
+            has_motion=lambda _: True, box_has_motion=lambda _: True, box_has_foreground=lambda _: True,
+        ),
+    )
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc, "_send_msg", send)
+    waiting_for_frame = asyncio.Event()
+    never = asyncio.Event()
+    frame = _make_jpeg()
+    first_frames = iter([frame, frame])
+    next_frames = iter([frame, frame])
+
+    async def first_read(_size):
+        chunk = next(first_frames, None)
+        if chunk is not None:
+            return chunk
+        waiting_for_frame.set()
+        await never.wait()
+
+    async def next_read(_size):
+        chunk = next(next_frames, b"")
+        if not chunk:
+            svc._cameras.clear()
+        return chunk
+
+    sources = [
+        SimpleNamespace(stdout=SimpleNamespace(read=read), stderr=None, returncode=0, wait=AsyncMock(return_value=0))
+        for read in (first_read, next_read)
+    ]
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(side_effect=sources))
+    person = Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
+    monkeypatch.setattr(svc.detector, "detect", AsyncMock(side_effect=[[], [person], [], []]))
+
+    task = asyncio.create_task(svc._analyze_camera_loop(cam))
+    try:
+        await asyncio.wait_for(waiting_for_frame.wait(), timeout=2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    now += 30
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=2)
+    assert [call.args[1]["edgeType"] for call in send.await_args_list] == ["enter", "leave"]
+    assert not cam.tracker.active
+
+
+@pytest.mark.parametrize("with_relay", [False, True])
+@pytest.mark.parametrize("input_stall_s", [0, 15])
+async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeypatch, with_relay, input_stall_s):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.tracker.stationary_timeout_ms = 120_000
+    svc._started_at = 90.0
+    svc._clock_offset_ms = 250
+    now = 100.0
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+    if with_relay:
+        cam.relay = SimpleNamespace(
+            current_clocks=lambda: (int(now * 1000) + svc._clock_offset_ms, int((now - 80) * 1000)),
+        )
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc, "_send_msg", send)
+    # Use local motion inside the detection box so the real tracker opens an event.
+    image = Image.new("RGB", (320, 180), "black")
+    image.paste("white", (32, 36, 96, 144))
+    frame = BytesIO()
+    image.save(frame, format="JPEG")
+    burst_frames = 3 if input_stall_s else 1
+    frames = iter([_make_jpeg((0, 0, 0)), frame.getvalue() * burst_frames])
+
+    async def next_frame(_size):
+        nonlocal now
+        frame = next(frames, b"")
+        if frame and now == 120.0:
+            now += input_stall_s
+        if not frame:
+            svc._cameras.clear()
+        return frame
+
+    async def detect(_frame):
+        nonlocal now
+        if now == 100.0:
+            now += 20
+            return []
+        if input_stall_s and now == 120 + input_stall_s:
+            svc._clock_offset_ms += 32_000
+        now += 20
+        return [Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))]
+
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=next_frame),
+        stderr=None,
+        returncode=0,
+        wait=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+
+    update = Mock(wraps=cam.tracker.update)
+    monkeypatch.setattr(cam.tracker, "update", update)
+    await svc._analyze_camera_loop(cam)
+
+    assert [call.kwargs["frame_timeline_ms"] for call in update.call_args_list] == (
+        [max(1000, input_stall_s * 1000)] * burst_frames
+    )
+    fn, event = send.await_args_list[0].args
+    assert fn == "EventSmartDetect"
+    assert event["edgeType"] == "enter"
+    assert now == 120.0 + input_stall_s + 20 * burst_frames
+    assert event["clockWall"] == 120_250 + input_stall_s * 1000
+    assert event["clockStream"] == (40_000 if with_relay else 30_000) + input_stall_s * 1000
+    if input_stall_s:
+        old, corrected = [call.kwargs["clock_epoch"] for call in update.call_args_list[:2]]
+        assert corrected is not old
+        events = [call.args[1] for call in send.await_args_list]
+        assert [event["edgeType"] for event in events[:3]] == ["enter", "leave", "enter"]
+        assert events[0]["descriptors"][0]["trackerID"] == events[2]["descriptors"][0]["trackerID"]
 
 
 @pytest.mark.parametrize("enabled", [False, True])

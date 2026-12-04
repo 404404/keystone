@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from .aiport_camera_clock import CLOCK_STEP_TOLERANCE_MS
 from .brand import USER_AGENT
 from .color import classify_person_color, classify_vehicle_color
 from .config import AccelerationConfig
@@ -840,6 +841,28 @@ class _Track:
     plate_candidates: list[tuple[str, float]] = field(default_factory=list)
     lpr_attempts: int = 0
 
+    def rebase_after_clock_change(self, wall_ms: int, delta_ms: int) -> None:
+        """Keep matching and dwell state while starting a fresh event."""
+        self.first_seen_ms = wall_ms
+        self.last_seen_ms += delta_ms
+        self.last_moved_ms += delta_ms
+        if self.idle_since_ms:
+            self.idle_since_ms += delta_ms
+        if self.color_wall_ms is not None:
+            self.color_wall_ms += delta_ms
+        for timestamps in (self.line_last_cross_ms, self.loiter_entered, self.loitering):
+            for zone_id in timestamps:
+                timestamps[zone_id] += delta_ms
+
+        self.best_conf = 0.0
+        self.best_wall_ms = 0
+        self.best_stream_ms = 0
+        self.best_frame_bytes = b""
+        self.reset_face()
+        self.lines_active.clear()
+        self.lines_crossed.clear()
+        self.loiter_hit = set(self.loitering)
+
     def reset_face(self) -> None:
         self.face = None
         self.face_tracker_id = 0
@@ -895,6 +918,8 @@ class SmartDetectTracker:
     _event_started_ms: int = 0
     _event_tracks: dict[int, _Track] = field(default_factory=dict)
     _last_moving_ms: int = 0
+    _last_frame_clocks: tuple[int, int, object | None] | None = None
+    _last_frame_timeline_ms: int | None = None
     # Per line -> per objectType -> [cumulative A2B, cumulative B2A]
     _line_counts: dict[int, dict[str, list[int]]] = field(default_factory=dict)
     # Per line -> per objectType -> [A2B add, B2A add] not yet reported
@@ -907,6 +932,10 @@ class SmartDetectTracker:
     @property
     def lpr_enabled(self) -> bool:
         return "licensePlate" in self.allowed_types
+
+    @property
+    def last_frame_wall_ms(self) -> int | None:
+        return self._last_frame_clocks[0] if self._last_frame_clocks is not None else None
 
     def lpr_candidates(
         self, wall_ms: int, *, lock_conf: float, max_attempts: int = 20
@@ -1304,6 +1333,8 @@ class SmartDetectTracker:
         *,
         wall_ms: int,
         stream_ms: int,
+        clock_epoch: object | None = None,
+        frame_timeline_ms: int | None = None,
         box_motion_fn: Callable[[tuple[float, float, float, float]], bool] | None = None,
         box_foreground_fn: Callable[[tuple[float, float, float, float]], bool] | None = None,
         faces: Sequence[DetectedFace] | None = None,
@@ -1313,6 +1344,32 @@ class SmartDetectTracker:
         ``faces`` (optional) are native Protect face observations for this same frame; each is
         linked to the person track containing it and reported as an ``objectType: "face"`` track.
         """
+        events: list[dict[str, Any]] = []
+        previous_wall_ms, previous_stream_ms, previous_clock_epoch = self._last_frame_clocks or (
+            wall_ms, stream_ms, clock_epoch,
+        )
+        if (
+            clock_epoch is not previous_clock_epoch
+            or previous_wall_ms - wall_ms > CLOCK_STEP_TOLERANCE_MS
+            or previous_stream_ms - stream_ms > CLOCK_STEP_TOLERANCE_MS
+        ):
+            # Finish the old event in its own clock domain before tracking this frame.
+            if self._event_open:
+                events.append(self._build_leave_payload(wall_ms=previous_wall_ms, stream_ms=previous_stream_ms))
+            self._event_open = False
+            self._event_tracks.clear()
+            elapsed_ms = 0
+            if frame_timeline_ms is not None and self._last_frame_timeline_ms is not None:
+                elapsed_ms = max(0, frame_timeline_ms - self._last_frame_timeline_ms)
+            clock_offset_ms = wall_ms - previous_wall_ms - elapsed_ms
+            for track in self._tracks.values():
+                track.rebase_after_clock_change(wall_ms, clock_offset_ms)
+        else:
+            wall_ms = max(wall_ms, previous_wall_ms)
+            stream_ms = max(stream_ms, previous_stream_ms)
+        self._last_frame_clocks = wall_ms, stream_ms, clock_epoch
+        self._last_frame_timeline_ms = frame_timeline_ms
+
         filtered: list[tuple[Detection, list[int]]] = []
         for d in detections:
             zids = self._matching_zones(d)
@@ -1519,8 +1576,6 @@ class SmartDetectTracker:
         ]
         for tr in confirmed_active:
             self._event_tracks[tr.tracker_id] = tr
-
-        events: list[dict[str, Any]] = []
 
         # Force-close very long events so Protect + AI Key caption them promptly
         if self._event_open and (wall_ms - self._event_started_ms >= self.max_event_ms or not confirmed_active):
