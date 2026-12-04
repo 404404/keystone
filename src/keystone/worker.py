@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import heapq
 import itertools
 import json
 import logging
@@ -339,6 +340,9 @@ _PRIORITY_ORDER = {
     "indexImages": 4,
 }
 ENHANCE_RES_PATH = "/internal/aiprocessors/image/enhanced"
+_PROTECT_CAPTION_BUDGET_S = 120.0
+_LOCAL_CAPTION_BUDGET_S = 600.0
+_LATE_CALLBACK_GRACE_S = 15.0
 _ENHANCE_BUDGET_SECONDS = 90.0
 _STT_BUDGET_SECONDS = 120.0
 _STT_REQUIRED_FIELDS = ("camera", "event", "reqUrl")
@@ -413,8 +417,9 @@ def append_activity(
     return item
 
 
+_EVENT_CAPTIONS = frozenset({"recognizeKeyFrames", "describeImage"})
 #: Worker operations that produce a vision caption (the dashboard's "Vision captions").
-_CAPTION_OPERATIONS = frozenset({"recognizeKeyFrames", "describeImage", "on_demand"})
+_CAPTION_OPERATIONS = _EVENT_CAPTIONS | {"on_demand"}
 
 
 def _job_category(operation: str) -> str:
@@ -431,6 +436,23 @@ class _QueuedJob:
     res_url: str = field(compare=False)
     admitted_at: float = field(compare=False)
     deadline: float = field(compare=False)
+
+
+class _LiveJobQueue(asyncio.PriorityQueue[_QueuedJob]):
+    """Bounded live queue with nonblocking admission and dispatch."""
+
+    def get_runnable(self, *, allow_captions: bool) -> _QueuedJob | None:
+        if self.empty():
+            return None
+        if allow_captions or self._queue[0].operation not in _EVENT_CAPTIONS:
+            return self.get_nowait()
+
+        # Only scan the heap when its head is waiting on caption capacity.
+        job = min((j for j in self._queue if j.operation not in _EVENT_CAPTIONS), default=None)
+        if job is not None:
+            self._queue.remove(job)
+            heapq.heapify(self._queue)
+        return job
 
 
 @dataclass(slots=True)
@@ -1146,9 +1168,8 @@ class WorkerService:
         # Live jobs (recognizeKeyFrames, describeImage, on_demand, reverify) and retroactive
         # indexImages jobs use separate bounded queues: a retroactive burst can never take a
         # live slot, and workers only drain the retroactive queue while the live queue is empty.
-        self._queue: asyncio.PriorityQueue[_QueuedJob] = asyncio.PriorityQueue(
-            maxsize=config.max_queue_size
-        )
+        self._queue = _LiveJobQueue(maxsize=config.max_queue_size)
+        self._active_captions = 0
         self._retro_queue: asyncio.Queue[_QueuedJob] = asyncio.Queue(
             maxsize=max(1, int(config.embeddings.retroactive_max_queued))
         )
@@ -2559,10 +2580,10 @@ class WorkerService:
             ram_type = body.get("ramType")
             if ram_type in ("video", "videoWithRecognition"):
                 op = "recognizeKeyFrames"
-                budget = 120.0
+                budget = _PROTECT_CAPTION_BUDGET_S
             elif ram_type == "image":
                 op = "describeImage"
-                budget = 120.0
+                budget = _PROTECT_CAPTION_BUDGET_S
             elif ram_type == "multipleImages":
                 if (
                     not self.config.embeddings.enabled
@@ -2719,10 +2740,23 @@ class WorkerService:
             deadline=now + _ENHANCE_BUDGET_SECONDS,
         )
 
+    @property
+    def _retain_event_captions(self) -> bool:
+        return self.config.vision.process_past_deadline and self.vision.enabled
+
     def _take_job(self) -> tuple[_QueuedJob, bool] | None:
         """Pop the next runnable job: live first; retroactive only when no live job waits."""
         if not self._queue.empty():
-            job = self._queue.get_nowait()
+            # Leave excess captions queued so an on-demand job can claim the next
+            # vision slot instead of waiting behind captions already on the semaphore.
+            job = self._queue.get_runnable(
+                allow_captions=(
+                    self._active_captions < max(1, self.config.vision.max_concurrency)
+                    or not self._retain_event_captions
+                )
+            )
+            if job is None:
+                return None
             if self._queue.empty():
                 self._live_queue_empty.set()
             return job, False
@@ -2742,6 +2776,9 @@ class WorkerService:
     async def _worker_loop(self) -> None:
         while True:
             job, is_retro = await self._next_job()
+            is_caption = job.operation in _CAPTION_OPERATIONS
+            if is_caption:
+                self._active_captions += 1
             category = _job_category(job.operation)
             self._queued_by_category[category] = max(0, self._queued_by_category[category] - 1)
             self._active_by_category[category] += 1
@@ -2760,6 +2797,10 @@ class WorkerService:
                         grace = max_batches * _MACOS_RETRO_FOREGROUND_WAIT_S
                     job.deadline = time.monotonic() + _RETRO_EXEC_BUDGET_S + grace
                 remaining = job.deadline - time.monotonic()
+                # The Protect delivery window includes queue and VLM semaphore waits.
+                # Give retained event captions an independent, bounded worker lifetime.
+                if job.operation in _EVENT_CAPTIONS and self._retain_event_captions:
+                    remaining = _LOCAL_CAPTION_BUDGET_S
                 if remaining <= 1.0:
                     cam_id, evt_id = _job_camera_event(job.payload)
                     LOG.warning(
@@ -2794,6 +2835,9 @@ class WorkerService:
                     _format_exc(exc),
                 )
             finally:
+                if is_caption:
+                    self._active_captions -= 1
+                    self._work_ready.set()
                 self.active -= 1
                 self._op_counts[job.operation] -= 1
                 if self._op_counts[job.operation] <= 0:
@@ -3013,6 +3057,31 @@ class WorkerService:
                 LOG.warning("Transient RAM callback failure (attempt %d/%d): %s", attempt, len(retry_delays), last_err)
         assert last_err is not None
         raise last_err
+
+    async def _deliver_event_caption(
+        self, job: _QueuedJob, callback: Awaitable[None]
+    ) -> bool:
+        if not self._retain_event_captions:
+            await callback
+            return True
+
+        # A controller may still accept late vectors. Bound the extra time spent on
+        # delivery so an unresponsive controller doesn't hold up local history.
+        remaining = max(0.0, job.deadline - time.monotonic())
+        try:
+            async with asyncio.timeout(remaining + _LATE_CALLBACK_GRACE_S):
+                await callback
+        except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
+            if time.monotonic() < job.deadline:
+                raise
+            LOG.warning(
+                "Protect callback failed past deadline for event=%s; retaining caption locally: %s",
+                job.payload["event"], _format_exc(exc),
+            )
+            return False
+        if time.monotonic() >= job.deadline:
+            LOG.info("Protect accepted late caption callback for event=%s", job.payload["event"])
+        return True
 
     async def _post_json_callback(self, url: str, payload: dict[str, Any]) -> None:
         assert self._session is not None
@@ -3911,14 +3980,18 @@ class WorkerService:
             if lpr_images:
                 extra_parts["lpr"] = lpr_payload
                 snapshot_images.extend(lpr_images)
-                self.lpr_uploads += 1
 
         if extra_parts:
-            await self._post_ram_callback(
+            callback = self._post_ram_callback(
                 job.res_url, ram_payload, images=snapshot_images, extra_json_parts=extra_parts
             )
         else:
-            await self._post_ram_callback(job.res_url, ram_payload, images=snapshot_images)
+            callback = self._post_ram_callback(job.res_url, ram_payload, images=snapshot_images)
+        delivered = await self._deliver_event_caption(job, callback)
+        if not delivered:
+            indexed_objects = 0
+        elif "lpr" in extra_parts:
+            self.lpr_uploads += 1
 
         tag_names = [t["tag"] for t in scene_ram_tags]
         identity_dicts = [i.to_dict() for i in identities]
@@ -3950,6 +4023,7 @@ class WorkerService:
             "faces": face_result.to_dict() if face_result else None,
             "plates": plate_result.to_dict() if plate_result else None,
             "indexedObjects": indexed_objects,
+            "protectCallbackDelivered": delivered,
             "elapsedMs": total_ms,
         }
         if wildlife_species:
@@ -4128,7 +4202,9 @@ class WorkerService:
             "preProcessMs": 0,
             "timeElapsedMs": elapsed_ms,
         }
-        await self._post_ram_callback(job.res_url, payload)
+        delivered = await self._deliver_event_caption(
+            job, self._post_ram_callback(job.res_url, payload)
+        )
         self.caption_count += 1
         self.caption_total_ms += elapsed_ms
         self.last_caption_ms = elapsed_ms
@@ -4136,6 +4212,7 @@ class WorkerService:
             {
                 "kind": "caption",
                 "subtype": "image",
+                "protectCallbackDelivered": delivered,
                 "cameraId": camera_id,
                 "cameraName": self._camera_label(camera_id),
                 "eventId": event_id,

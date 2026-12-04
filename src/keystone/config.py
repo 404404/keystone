@@ -95,6 +95,7 @@ class VisionConfig:
     max_frames: int = 3
     frame_layout: str = "separate"  # "separate" | "strip" | "hybrid"
     max_concurrency: int = 1
+    process_past_deadline: bool = True
     custom_prompt: str = ""
     cross_camera_context_seconds: int = 90  # 0 disables cross-camera context sharing
     cross_camera_min_similarity: float = 0.62
@@ -691,6 +692,8 @@ class Config:
         """Normalize and validate vision.* layout, token budget and cross-camera settings."""
         from .vlm import normalize_frame_layout
 
+        if isinstance(self.vision.process_past_deadline, str):
+            self.vision.process_past_deadline = _as_bool(self.vision.process_past_deadline)
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
         self.vision.cross_camera_context_seconds = max(0, int(self.vision.cross_camera_context_seconds))
         self.vision.reasoning_max_tokens = max(0, int(self.vision.reasoning_max_tokens))
@@ -855,6 +858,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("VISION_API_KEY", cfg.vision, "api_key", str),
         ("VISION_KEEP_ALIVE", cfg.vision, "keep_alive", str),
         ("VISION_TIMEOUT", cfg.vision, "timeout_seconds", float),
+        ("VISION_PROCESS_PAST_DEADLINE", cfg.vision, "process_past_deadline", _as_bool),
         ("VISION_MAX_FRAMES", cfg.vision, "max_frames", int),
         ("VISION_FRAME_LAYOUT", cfg.vision, "frame_layout", str),
         ("VISION_CROSS_CAMERA_SECONDS", cfg.vision, "cross_camera_context_seconds", int),
