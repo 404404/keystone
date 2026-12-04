@@ -417,6 +417,21 @@ class AiPortService:
                 return entry.name
         return self._protect_camera_names.get(norm, "")
 
+    def _update_camera_names(self, cameras: Any) -> None:
+        if not isinstance(cameras, list):
+            raise ValueError("Expected a list of Protect cameras")
+        names: dict[str, str] = {}
+        for camera in cameras:
+            if not isinstance(camera, dict) or not isinstance(camera.get("mac"), str):
+                continue
+            # Configured AI Key aliases are keyed by Protect ID; stream-control RPCs use the MAC.
+            camera_id = camera.get("id")
+            alias = self.config.cameras.get(camera_id) if isinstance(camera_id, str) else None
+            name = (alias and alias.name) or camera.get("name")
+            if isinstance(name, str):
+                names[_camera_key(camera["mac"])] = name.strip()
+        self._protect_camera_names = names
+
     async def _camera_names_loop(self) -> None:
         """Refresh display names off the pairing path; the stream-control RPCs carry only MACs."""
         controller = self.config.controller
@@ -451,16 +466,7 @@ class AiPortService:
                         if response.status != 200:
                             LOG.warning("Protect camera name lookup returned HTTP %d", response.status)
                         else:
-                            cameras = await response.json()
-                            if not isinstance(cameras, list):
-                                raise ValueError("Expected a list of Protect cameras")
-                            self._protect_camera_names = {
-                                _camera_key(camera["mac"]): camera["name"].strip()
-                                for camera in cameras
-                                if isinstance(camera, dict)
-                                and isinstance(camera.get("mac"), str)
-                                and isinstance(camera.get("name"), str)
-                            }
+                            self._update_camera_names(await response.json())
                 except (OSError, ValueError, aiohttp.ClientError) as exc:
                     LOG.warning("Protect camera name lookup failed (%s)", type(exc).__name__)
                 await asyncio.sleep(CAMERA_NAME_REFRESH_SECONDS)

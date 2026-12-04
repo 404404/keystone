@@ -14,6 +14,23 @@ from keystone.cli import reset_adoption_state
 from keystone.tls import ensure_device_certificate
 
 
+def test_standalone_trust_pins_api_without_contacting_search(tmp_path, monkeypatch):
+    monkeypatch.setenv("KEYSTONE_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("KEYSTONE_CONTROLLER_HOST", "192.0.2.10")
+    monkeypatch.setenv("KEYSTONE_DEVICE_ENABLED", "false")
+    monkeypatch.setenv("KEYSTONE_AIPORT_ENABLED", "true")
+    monkeypatch.setenv("KEYSTONE_CONTROLLER_API_KEY", "example-key")
+
+    def fetch_certificate(host, port):
+        assert host == "192.0.2.10" and port in (7442, 443)
+        return b"test certificate"
+
+    monkeypatch.setattr("keystone.cli.fetch_peer_certificate_der", fetch_certificate)
+    assert cli_main(["trust", "--pin"]) == 0
+    assert (tmp_path / "controller-control.sha256").is_file()
+    assert (tmp_path / "controller-api.sha256").is_file()
+
+
 def _seed_state(state_dir: Path) -> None:
     (state_dir / "aiport").mkdir(parents=True, exist_ok=True)
     (state_dir / "models" / "clip-vit-l-14").mkdir(parents=True, exist_ok=True)

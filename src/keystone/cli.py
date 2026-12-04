@@ -68,8 +68,10 @@ def _cmd_trust(args: argparse.Namespace) -> int:
     _setup_logging(cfg.log_level)
     channels = [
         ("control", cfg.controller.control_port, args.control_fingerprint or cfg.controller.control_fingerprint),
-        ("search", cfg.controller.search_port, args.search_fingerprint or cfg.controller.search_fingerprint),
     ]
+    if (cfg.device.enabled and cfg.embeddings.enabled) or args.search_fingerprint:
+        search_pin = args.search_fingerprint or cfg.controller.search_fingerprint
+        channels.append(("search", cfg.controller.search_port, search_pin))
     api_pin = args.api_fingerprint or cfg.controller.api_fingerprint
     if cfg.controller.api_key or api_pin:
         channels.append(("api", PROTECT_API_PORT, api_pin))
@@ -451,7 +453,7 @@ def _cmd_reset_adoption(args: argparse.Namespace) -> int:
     _warn_static_macs()
     if cfg is not None and clear_tls_pins and not cfg.controller.auto_pin_tls:
         missing_control = not cfg.controller.control_fingerprint
-        missing_search = cfg.embeddings.enabled and not cfg.controller.search_fingerprint
+        missing_search = cfg.device.enabled and cfg.embeddings.enabled and not cfg.controller.search_fingerprint
         missing_api = cfg.aiport.enabled and cfg.controller.api_key and not cfg.controller.api_fingerprint
         if missing_control or missing_search or missing_api:
             trust_parts: list[str] = []

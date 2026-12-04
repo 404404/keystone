@@ -207,7 +207,7 @@ async def test_aiport_reads_protect_names_by_mac(tmp_path, monkeypatch):
         try:
             assert await asyncio.wait_for(requests.get(), 3) == "example-key"
             cameras = [
-                {"mac": "02:11:22:33:44:aa", "name": "North Door"},
+                {"id": "camera-1", "mac": "02:11:22:33:44:aa", "name": "North Door"},
                 {"mac": "02:11:22:33:44:bb", "name": "Other AI Port"},
             ]
             assert await serve(web.json_response(cameras)) == [(camera.device_id, "North Door")]
@@ -218,6 +218,12 @@ async def test_aiport_reads_protect_names_by_mac(tmp_path, monkeypatch):
             assert not redirected
             cameras[0]["name"] = "Driveway"
             assert await serve(web.json_response(cameras)) == [(camera.device_id, "Driveway")]
+            cfg.cameras["camera-1"] = CameraContextConfig(name="Protect ID alias")
+            for name in ("Driveway", "", None):
+                cameras[0]["name"] = name
+                assert await serve(web.json_response(cameras)) == [(camera.device_id, "Protect ID alias")]
+            del cameras[0]["name"]
+            assert await serve(web.json_response(cameras)) == [(camera.device_id, "Protect ID alias")]
             cfg.cameras["02-11-22-33-44-aa"] = CameraContextConfig(name="My alias")
             assert svc.status()["pairedCameras"][0]["name"] == "My alias"
             cfg.cameras.clear()
