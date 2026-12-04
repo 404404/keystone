@@ -1313,27 +1313,34 @@ class SmartDetectTracker:
                     matched_tids.add(best_tid)
                     continue
 
+                iou_anchor = _iou_norm(tr.anchor_box_norm, det.box_norm)
+                shift_anchor = _box_center_shift(tr.anchor_box_norm, det.box_norm)
+                moved = iou_anchor < self.stationary_iou or shift_anchor >= self.stationary_shift
                 if not tr.confirmed:
                     if (
                         det.object_type == "package"
                         or box_motion_fn is None
                         or box_motion_fn(det.box_norm)
                     ):
+                        required_hits = self.confirm_hits
+                        if det.object_type == "person" and not moved:
+                            # Two brief classifications of a fixed patch can coincide with IR noise.
+                            required_hits = max(3, required_hits)
                         if (
                             det.object_type == "package"
-                            or tr.hits >= self.confirm_hits
+                            or tr.hits >= required_hits
                             or det.confidence >= self.instant_confirm_conf
                         ):
                             tr.confirmed = True
+                    elif det.object_type == "person":
+                        del self._tracks[best_tid]
+                        continue
                     else:
                         # Static background artifact (e.g. IR shed wall / tree trunk): do not confirm
                         tr.hits = max(1, tr.hits - 1)
 
                 self._observe_geometry(tr, wall_ms)
 
-                iou_anchor = _iou_norm(tr.anchor_box_norm, det.box_norm)
-                shift_anchor = _box_center_shift(tr.anchor_box_norm, det.box_norm)
-                moved = iou_anchor < self.stationary_iou or shift_anchor >= self.stationary_shift
                 if moved:
                     tr.anchor_box_norm = det.box_norm
                     tr.last_moved_ms = wall_ms
@@ -1416,7 +1423,10 @@ class SmartDetectTracker:
                     and (wall_ms - tr.last_seen_ms) > self.stationary_expire_ms
                 ):
                     expired.append(tid)
-            elif (wall_ms - tr.last_seen_ms) > self.leave_grace_ms:
+            elif (
+                (tr.object_type == "person" and not tr.confirmed)
+                or wall_ms - tr.last_seen_ms > self.leave_grace_ms
+            ):
                 expired.append(tid)
         for tid in expired:
             del self._tracks[tid]

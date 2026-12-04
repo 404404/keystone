@@ -137,8 +137,9 @@ def build_focus_line(focus_objects: list[str] | None) -> str:
         return ""
     if "person" in kinds:
         return (
-            "Detected subject: person. Focus your description on the person(s) and their action "
-            "(even if small or partially visible in the background) rather than stationary vehicles or clutter."
+            "Check the frames for a possible person, including in the background. "
+            "If a person is visible, describe them and any visible action. "
+            "If nobody is visible, describe the scene and omit person tags."
         )
     if "animal" in kinds:
         return (
