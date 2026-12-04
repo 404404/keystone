@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import errno
+import importlib.util
+import json
 import os
+import signal
+import site
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -184,27 +190,73 @@ def test_auto_vaapi_selects_an_alternate_only_for_missing_default(linux_devices,
 def test_openvino_probe_names_and_optional_runtime(linux_devices, monkeypatch):
     calls = []
 
-    class Core:
-        available_devices = ["CPU", "GPU.0", "NPU"]
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        home = Path(kwargs["env"]["HOME"])
+        assert (home / "intel" / "openvino_telemetry").read_text(encoding="ascii").strip() == "0"
+        assert kwargs["env"]["DO_NOT_TRACK"] == "1"
+        assert kwargs["env"]["PYTHONUSERBASE"] == (os.environ.get("PYTHONUSERBASE") or site.getuserbase())
+        assert argv[0] == sys.executable and argv[1] == "-c"
+        payload = json.dumps([["CPU", "Intel CPU"], ["GPU.0", "Intel UHD Graphics 770"], ["NPU", "NPU"]])
+        return subprocess.CompletedProcess(argv, 0, stdout=f"driver notice\n{payload}\n", stderr="")
 
-        def __init__(self):
-            calls.append("core")
-
-        def get_property(self, device, prop):
-            assert prop == "FULL_DEVICE_NAME"
-            if device == "NPU":
-                raise RuntimeError("device query failed")
-            return {"CPU": "Intel CPU", "GPU.0": "Intel UHD Graphics 770"}[device]
-
-    monkeypatch.setitem(sys.modules, "openvino", SimpleNamespace(Core=Core))
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "openvino" else None)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     for _ in range(2):
         assert ort_runtime.probe_openvino_devices() == (
             ("CPU", "Intel CPU"), ("GPU.0", "Intel UHD Graphics 770"), ("NPU", "NPU"),
         )
-    assert calls == ["core"]
+    assert len(calls) == 1
+
     ort_runtime.probe_openvino_devices.cache_clear()
-    monkeypatch.setitem(sys.modules, "openvino", None)
-    assert ort_runtime.probe_openvino_devices() is None
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("Should skip subprocess when openvino is absent"))
+    assert ort_runtime.probe_openvino_status() == ort_runtime.OpenVinoProbeResult(None)
+
+
+def test_openvino_probe_isolates_native_crash_and_timeout(linux_devices, monkeypatch):
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "openvino" else None)
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **_kw: subprocess.CompletedProcess(
+            argv, -signal.SIGABRT, stdout="", stderr="free(): invalid next size (fast)\n"
+        ),
+    )
+    crashed = ort_runtime.probe_openvino_status()
+    assert crashed.devices is None and crashed.crashed is True
+    assert crashed.error and "SIGABRT" in crashed.error and "invalid next size" in crashed.error
+
+    ort_runtime.probe_openvino_status.cache_clear()
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, 10)),
+    )
+    timed_out = ort_runtime.probe_openvino_status()
+    assert timed_out.devices is None and timed_out.crashed is True
+    assert timed_out.error and "timed out" in timed_out.error
+
+    ort_runtime.probe_openvino_status.cache_clear()
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **_kw: subprocess.CompletedProcess(
+            argv, 1, stdout="", stderr="ModuleNotFoundError: No module named 'openvino'\n"
+        ),
+    )
+    assert ort_runtime.probe_openvino_status() == ort_runtime.OpenVinoProbeResult(None)
+
+    ort_runtime.probe_openvino_status.cache_clear()
+    monkeypatch.setattr(
+        tempfile,
+        "TemporaryDirectory",
+        lambda **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device")),
+    )
+    io_err = ort_runtime.probe_openvino_status()
+    assert io_err.devices is None and io_err.crashed is False
+    assert io_err.error and "No space left on device" in io_err.error
 
 
 def test_linux_diagnostics_identify_permissions_and_drivers(linux_devices, monkeypatch):
@@ -215,7 +267,10 @@ def test_linux_diagnostics_identify_permissions_and_drivers(linux_devices, monke
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("FFmpeg driver probe must be mocked"))
     monkeypatch.setattr(hw_probe, "probe_vaapi_ffmpeg", lambda _ffmpeg, _node: False)
     monkeypatch.setattr("keystone.acceleration.available_providers", lambda: (OPENVINO, CPU))
-    monkeypatch.setattr("keystone.acceleration.probe_openvino_devices", lambda: (("CPU", "Intel CPU"),))
+    monkeypatch.setattr(
+        "keystone.acceleration.probe_openvino_status",
+        lambda: ort_runtime.OpenVinoProbeResult((("CPU", "Intel CPU"),)),
+    )
     config = AccelerationConfig(provider="openvino", ffmpeg_device=str(accessible))
     report = acceleration_diagnostics(config, "ffmpeg")
     assert report["hardware"]["videoDecode"] == {"ready": False, "backend": "software", "device": None}
@@ -225,6 +280,40 @@ def test_linux_diagnostics_identify_permissions_and_drivers(linux_devices, monke
     assert str(blocked) in hints[0] and f"GID {blocked.stat().st_gid}" in hints[0]
     assert "intel-opencl-icd" in hints[1] and "libze-intel-gpu1" in hints[1]
     assert "intel-media-va-driver" in hints[2] and "mesa-va-drivers" in hints[2]
+
+
+@pytest.mark.parametrize(
+    ("config", "providers"),
+    [
+        (AccelerationConfig(enabled=False, provider="openvino"), (OPENVINO, CPU)),
+        (AccelerationConfig(enabled=True, provider="cpu"), (OPENVINO, CPU)),
+        (AccelerationConfig(enabled=True, provider="auto"), (CPU,)),
+        (AccelerationConfig(enabled=True, provider="cuda"), (OPENVINO, CPU)),
+    ],
+)
+def test_diagnostics_skips_openvino_probe_when_unused(linux_devices, monkeypatch, config, providers):
+    monkeypatch.setattr("keystone.acceleration.available_providers", lambda: providers)
+    monkeypatch.setattr(hw_probe, "probe_video_decode", lambda *_: (None, None))
+    monkeypatch.setattr(
+        "keystone.acceleration.probe_openvino_status",
+        lambda: pytest.fail("probe_openvino_status must not run when OpenVINO is unused"),
+    )
+    report = acceleration_diagnostics(config, "ffmpeg")
+    assert report["openvinoDevices"] == []
+
+
+def test_diagnostics_reports_openvino_probe_crash(linux_devices, monkeypatch):
+    monkeypatch.setattr("keystone.acceleration.available_providers", lambda: (OPENVINO, CPU))
+    monkeypatch.setattr(hw_probe, "probe_video_decode", lambda *_: (None, None))
+    monkeypatch.setattr(
+        "keystone.acceleration.probe_openvino_status",
+        lambda: ort_runtime.OpenVinoProbeResult(
+            None, error="OpenVINO device probe crashed (SIGABRT)", crashed=True
+        ),
+    )
+    report = acceleration_diagnostics(AccelerationConfig(provider="auto"), "ffmpeg")
+    assert report["openvinoDevices"] == []
+    assert any("SIGABRT" in hint and "KEYSTONE_ACCEL=cpu" in hint for hint in report["diagnostics"])
 
 
 @pytest.mark.parametrize(
@@ -244,7 +333,10 @@ def test_migraphx_diagnostics(linux_devices, monkeypatch, kfd_access, render_acc
     monkeypatch.setattr(
         "keystone.acceleration.available_providers", lambda: (MIGRAPHX, CPU) if has_provider else (CPU,),
     )
-    monkeypatch.setattr("keystone.acceleration.probe_openvino_devices", lambda: None)
+    monkeypatch.setattr(
+        "keystone.acceleration.probe_openvino_status",
+        lambda: pytest.fail("probe_openvino_status must not run for migraphx"),
+    )
 
     config = AccelerationConfig(provider="migraphx", ffmpeg_hwaccel="none")
     report = acceleration_diagnostics(config, "ffmpeg")
@@ -270,7 +362,10 @@ def test_migraphx_diagnostics_filter_render_nodes_by_vendor(linux_devices, monke
     intel = _render_node(dev, sysfs, "renderD128", "0x8086")
     monkeypatch.setattr(os, "access", lambda path, _: Path(path) != intel)
     monkeypatch.setattr("keystone.acceleration.available_providers", lambda: (MIGRAPHX, CPU))
-    monkeypatch.setattr("keystone.acceleration.probe_openvino_devices", lambda: None)
+    monkeypatch.setattr(
+        "keystone.acceleration.probe_openvino_status",
+        lambda: pytest.fail("probe_openvino_status must not run for migraphx"),
+    )
 
     config = AccelerationConfig(provider="migraphx", ffmpeg_hwaccel="none")
     report = acceleration_diagnostics(config, "ffmpeg")
@@ -314,7 +409,10 @@ def test_doctor_hardware_is_read_only_and_informational(
     )
     config.write_text(before)
     monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(get_available_providers=lambda: [CPU]))
-    monkeypatch.setitem(sys.modules, "openvino", None)
+    monkeypatch.setattr(
+        "keystone.acceleration.probe_openvino_status",
+        lambda: pytest.fail("doctor must not probe OpenVINO when provider=cpu"),
+    )
     monkeypatch.setattr(doctor, "_probe_process", lambda *_args: "ok")
     monkeypatch.setattr(doctor, "_tcp_open", lambda *_args: True)
     monkeypatch.setattr(doctor, "_listener", lambda *_args: None)
@@ -324,7 +422,7 @@ def test_doctor_hardware_is_read_only_and_informational(
     assert "INFO  Hardware acceleration" in output
     assert "INFO  Video decode: software" in output
     assert f"INFO  ONNX Runtime providers: {CPU}" in output
-    assert "INFO  OpenVINO devices: none detected" in output
+    assert "INFO  OpenVINO devices: skipped (provider=cpu)" in output
     assert f"INFO  AMD ROCm device detected at {kfd} (read/write unavailable, GID {kfd.stat().st_gid})" in output
     assert f"INFO  NVIDIA device detected at {nvidia} (read/write, GID {nvidia.stat().st_gid})" in output
     assert ("WARN  No /dev/dri render nodes found" in output) is explicit_vaapi

@@ -12,7 +12,7 @@ from .ort_runtime import (
     OPENVINO_EP,
     available_providers,
     openvino_targets_gpu,
-    probe_openvino_devices,
+    probe_openvino_status,
 )
 
 if TYPE_CHECKING:
@@ -22,9 +22,9 @@ if TYPE_CHECKING:
 def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dict[str, Any]:
     nodes = hw_probe.probe_render_nodes()
     gpu_nodes = hw_probe.probe_gpu_device_files()
-    devices = probe_openvino_devices()
     providers = available_providers()
     hints = []
+    devices: tuple[tuple[str, str], ...] | None = None
     if not accel.enabled:
         backend, device = None, None
     else:
@@ -37,8 +37,19 @@ def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dic
         wants_openvino_gpu = wants_openvino and (spec == "AUTO" or openvino_targets_gpu(spec))
         if accel.provider == "openvino" and OPENVINO_EP not in providers:
             hints.append("Install Keystone's OpenVINO extra in the runtime environment to enable the ONNX Runtime provider.")
-        elif wants_openvino and devices is None:
-            hints.append("Keystone could not enumerate OpenVINO devices. Check that the OpenVINO Python package can load in the runtime environment.")
+        elif wants_openvino:
+            probe = probe_openvino_status()
+            devices = probe.devices
+            if probe.crashed:
+                hints.append(
+                    f"{probe.error}. Falling back to CPU. On older Intel GPUs (Gen 9/9.5 such as UHD 630) "
+                    "or incompatible runtimes, use CPU mode (KEYSTONE_ACCEL=cpu or acceleration.enabled: false)."
+                )
+            elif devices is None:
+                hints.append(
+                    "Keystone could not enumerate OpenVINO devices. Check that the OpenVINO Python package "
+                    "can load in the runtime environment."
+                )
         if wants_migraphx and MIGRAPHX_EP not in providers:
             hints.append(
                 f"MIGraphX requires an ONNX Runtime build with {MIGRAPHX_EP}. "
