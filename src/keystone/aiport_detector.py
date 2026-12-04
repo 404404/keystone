@@ -1278,9 +1278,9 @@ class SmartDetectTracker:
                 if det.plate is not None:
                     self.set_plate(best_tid, det.plate.text, det.plate.confidence, det.plate.candidates)
 
+                iou_anchor = _iou_norm(tr.anchor_box_norm, det.box_norm)
+                shift_anchor = _box_center_shift(tr.anchor_box_norm, det.box_norm)
                 if tr.stationary:
-                    iou_anchor = _iou_norm(tr.anchor_box_norm, det.box_norm)
-                    shift_anchor = _box_center_shift(tr.anchor_box_norm, det.box_norm)
                     if iou_anchor < self.wake_iou or shift_anchor >= self.wake_shift:
                         tr.wake_hits += 1
                         big_move = iou_anchor < 0.45 or shift_anchor >= 0.12
@@ -1313,8 +1313,7 @@ class SmartDetectTracker:
                     matched_tids.add(best_tid)
                     continue
 
-                iou_anchor = _iou_norm(tr.anchor_box_norm, det.box_norm)
-                shift_anchor = _box_center_shift(tr.anchor_box_norm, det.box_norm)
+                self._observe_geometry(tr, wall_ms)
                 moved = iou_anchor < self.stationary_iou or shift_anchor >= self.stationary_shift
                 if not tr.confirmed:
                     if (
@@ -1323,7 +1322,7 @@ class SmartDetectTracker:
                         or box_motion_fn(det.box_norm)
                     ):
                         required_hits = self.confirm_hits
-                        if det.object_type == "person" and not moved:
+                        if det.object_type == "person" and not moved and not tr.pending_crossings:
                             # Two brief classifications of a fixed patch can coincide with IR noise.
                             required_hits = max(3, required_hits)
                         if (
@@ -1338,8 +1337,6 @@ class SmartDetectTracker:
                     else:
                         # Static background artifact (e.g. IR shed wall / tree trunk): do not confirm
                         tr.hits = max(1, tr.hits - 1)
-
-                self._observe_geometry(tr, wall_ms)
 
                 if moved:
                     tr.anchor_box_norm = det.box_norm
