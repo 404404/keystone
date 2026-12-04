@@ -759,6 +759,7 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
     cfg.controller.host = "127.0.0.1"
     cfg.device.advertise_ip = "127.0.0.1"
     cfg.stt.enabled = True
+    cfg.faces.enabled = True
     cfg.vision.provider = "ollama"
     cfg.vision.model = "qwen3.5:9b"
     cfg.resolve_defaults()
@@ -808,10 +809,15 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
     stt_warnings = [r for r in caplog.records if r.levelname == "WARNING" and "enableSTT=false" in r.message]
     assert len(stt_warnings) == 1
     assert "Basic Understanding" in stt_warnings[0].message
+    assert "Protect reports Face Recognition off" in caplog.text
+    assert ctrl.protect_face_recognition_updated_at_ms is not None
 
     # Repeated enableSTT=false pushes do not spam the warning log.
     assert await ctrl._dispatch_command("changeAiInferAgentSettings", push) == push
     assert len([r for r in caplog.records if r.levelname == "WARNING" and "enableSTT=false" in r.message]) == 1
+
+    assert caplog.text.count("Protect reports Face Recognition off") == 1
+    face_updated_at = ctrl.protect_face_recognition_updated_at_ms
 
     # Syncing modelMode="basic" is acknowledged and must not clobber enable* settings.
     assert await ctrl._dispatch_command("changeAiInferAgentSettings", {"modelMode": "basic"}) == {
@@ -819,6 +825,8 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
     }
     assert ctrl.protect_ai_settings["stt"] is False
     assert ctrl.protect_ai_settings["ram"] is True
+    assert ctrl.protect_ai_settings["faceRecognition"] is False
+    assert ctrl.protect_face_recognition_updated_at_ms == face_updated_at
 
     # Deep mode is rejected cleanly because Keystone stays in Basic Understanding.
     with pytest.raises(CommandError) as exc_info:
@@ -845,6 +853,7 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
     runtime.store = store
     runtime.control = ctrl
     status = runtime.get_status()
+    assert status["control"]["protectFaceRecognitionUpdatedAtMs"] == face_updated_at
     assert status["control"]["protectAiSettings"]["stt"] is False
     assert status["control"]["protectAiSettings"]["aiSummary"] is False
     assert status["stt"]["protectEnabled"] is False
@@ -852,12 +861,14 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
 
     # Turning both on in Protect clears the disabled flags.
     caplog.clear()
-    await ctrl._dispatch_command("changeAiInferAgentSettings", {**push, "enableSTT": True})
+    await ctrl._dispatch_command("changeAiInferAgentSettings", {**push, "enableSTT": True, "enableFaceRecognize": True})
     await ctrl._dispatch_command(
         "recognizeKeyFrames",
         {"camera": "cam1", "event": "ev2", "ramType": "video", "postVLM": True},
     )
     assert ctrl.protect_ai_settings["stt"] is True
+    assert ctrl.protect_ai_settings["faceRecognition"] is True
+    assert "Protect reports Face Recognition on" in caplog.text
     assert ctrl.protect_ai_settings["aiSummary"] is True
     assert any("enableSTT=true" in r.message for r in caplog.records)
     assert any("postVLM=true" in r.message for r in caplog.records)
@@ -910,15 +921,30 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
         },
     )
 
+    old_generation = ctrl._adoption_generation
+    old_epoch = ctrl._state_epoch
     resp = await ctrl._http_adopt(readopt_req)
     assert resp.status == 200
     assert ctrl.protect_ai_settings == {}
+    assert ctrl.protect_face_recognition_updated_at_ms is None
 
     ctrl._time_sync_id = "ts-readopt"
     ctrl._pending_token = "new-tok"
     await ctrl._handle_response({"id": "ts-readopt", "errorCode": 0}, {})
     assert store.adopted is True
     assert ctrl.protect_ai_settings == {}
+    assert ctrl._state_epoch == old_epoch  # Re-adoption invalidates the generation, not the epoch.
+    with pytest.raises(CommandError) as exc:
+        await ctrl._dispatch_command(
+            "changeAiInferAgentSettings",
+            {"enableFaceRecognize": True},
+            old_epoch,
+            old_generation,
+        )
+    assert exc.value.code == 409
+    assert ctrl.protect_ai_settings == {}
+    assert ctrl.protect_face_recognition_updated_at_ms is None
+    assert "protectFaceRecognitionUpdatedAtMs" not in DeviceStateStore(cfg.state_dir).state
     await ctrl._dispatch_command("changeAiInferAgentSettings", {"modelMode": "basic"})
     assert ctrl.protect_ai_settings == {}
 

@@ -22,6 +22,7 @@ export interface ControlStatus {
   consoleName?: string
   protectVersion?: string
   protectAiSettings?: ProtectAiSettings
+  protectFaceRecognitionUpdatedAtMs?: number | null
   commands?: Record<string, number>
 }
 

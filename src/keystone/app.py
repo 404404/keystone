@@ -136,6 +136,9 @@ class KeystoneRuntime:
                 "consoleName": console_info.get("consoleName"),
                 "protectVersion": console_info.get("protectVersion"),
                 "protectAiSettings": protect_ai,
+                "protectFaceRecognitionUpdatedAtMs": (
+                    self.control.protect_face_recognition_updated_at_ms if self.control else None
+                ),
                 "commands": dict(self.control.command_counts) if self.control else {},
             },
             "search": {

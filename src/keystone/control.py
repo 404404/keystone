@@ -145,6 +145,7 @@ class DeviceStateStore:
         new_state["adopted"] = False
         new_state.pop("management", None)
         new_state.pop("credential", None)
+        new_state.pop("protectFaceRecognitionUpdatedAtMs", None)
         # Persist before publishing: a failed write must not leave RAM unadopted while disk
         # still holds the adopted identity.
         self._save_state(new_state)
@@ -270,6 +271,13 @@ class ControlService:
         if post_vlm is not None:
             out["aiSummary"] = post_vlm
         return out
+
+    @property
+    def protect_face_recognition_updated_at_ms(self) -> int | None:
+        value = self.store.state.get("protectFaceRecognitionUpdatedAtMs")
+        if type(value) is int and "faceRecognition" in self.protect_ai_settings:
+            return value
+        return None
 
     def get_info(self) -> dict[str, Any]:
         vision_on = self.config.vision.captions_enabled
@@ -470,6 +478,7 @@ class ControlService:
             if is_readopt:
                 self.store.state["adopted"] = False
             self.store.state.pop("changeAiInferAgentSettings", None)
+            self.store.state.pop("protectFaceRecognitionUpdatedAtMs", None)
             self._last_protect_stt_enabled = None
             self._post_vlm_by_camera.clear()
             self.store.state["management"] = {
@@ -919,13 +928,21 @@ class ControlService:
         if action == "changeAiInferAgentSettings":
             if "modelMode" in body and body.get("modelMode") != "basic":
                 raise CommandError(95, f"Unsupported AI mode: {body.get('modelMode')!r}")
+            enable_face = body.get("enableFaceRecognize")
             async with self._lock:
                 self._ensure_current(epoch)
+                if generation != self._adoption_generation:
+                    raise CommandError(409, "Connection superseded; settings update ignored")
                 existing = self.store.state.get(action)
                 merged = dict(existing) if isinstance(existing, dict) else {}
+                previous_face = merged.get("enableFaceRecognize")
                 merged.update(body)
                 self.store.state[action] = merged
+                if isinstance(enable_face, bool):
+                    self.store.state["protectFaceRecognitionUpdatedAtMs"] = int(time.time() * 1000)
                 self.store.save()
+            if isinstance(enable_face, bool) and enable_face is not previous_face:
+                LOG.info("Protect reports Face Recognition %s", "on" if enable_face else "off")
             enable_stt = body.get("enableSTT")
             if isinstance(enable_stt, bool):
                 if self.config.stt.enabled and not enable_stt and self._last_protect_stt_enabled is not False:
