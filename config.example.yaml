@@ -12,6 +12,8 @@ controller:
   media_port: 7444
   control_profile: device-service   # "device-service" for Protect 7.3+, "ucp4" for strict subprotocol
   auto_pin_tls: true                # Pins Protect's TLS SHA-256 certs on first connect
+  # api_key: ""                     # Optional Protect integration key for paired camera names
+  # api_fingerprint: ""             # Optional SHA-256 pin for the console's HTTPS certificate on TCP 443
 
 device:
   # enabled: true                   # Set false for a standalone AI-Port-only instance (no AI Key or PostgreSQL)

@@ -409,6 +409,22 @@ describe("services", () => {
 })
 
 describe("cameras", () => {
+  it("shows the paired camera name alongside its MAC and falls back to the MAC alone", () => {
+    const cameras = deriveCameras({
+      aiport: {
+        enabled: true,
+        pairedCameras: [
+          { deviceId: "021122334401", name: "Front Porch" },
+          { deviceId: "021122334402" },
+        ],
+      },
+    })
+    expect(cameras).toMatchObject([
+      { id: "021122334401", name: "Front Porch", showId: true },
+      { id: "021122334402", name: "021122334402", showId: false },
+    ])
+  })
+
   it("labels VideoToolbox and VA-API with support for older status payloads", () => {
     const cameras = deriveCameras({
       aiport: {

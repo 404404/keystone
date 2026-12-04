@@ -14,6 +14,23 @@ from keystone.cli import reset_adoption_state
 from keystone.tls import ensure_device_certificate
 
 
+def test_standalone_trust_pins_api_without_contacting_search(tmp_path, monkeypatch):
+    monkeypatch.setenv("KEYSTONE_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("KEYSTONE_CONTROLLER_HOST", "192.0.2.10")
+    monkeypatch.setenv("KEYSTONE_DEVICE_ENABLED", "false")
+    monkeypatch.setenv("KEYSTONE_AIPORT_ENABLED", "true")
+    monkeypatch.setenv("KEYSTONE_CONTROLLER_API_KEY", "example-key")
+
+    def fetch_certificate(host, port):
+        assert host == "192.0.2.10" and port in (7442, 443)
+        return b"test certificate"
+
+    monkeypatch.setattr("keystone.cli.fetch_peer_certificate_der", fetch_certificate)
+    assert cli_main(["trust", "--pin"]) == 0
+    assert (tmp_path / "controller-control.sha256").is_file()
+    assert (tmp_path / "controller-api.sha256").is_file()
+
+
 def _seed_state(state_dir: Path) -> None:
     (state_dir / "aiport").mkdir(parents=True, exist_ok=True)
     (state_dir / "models" / "clip-vit-l-14").mkdir(parents=True, exist_ok=True)
@@ -29,6 +46,8 @@ def _seed_state(state_dir: Path) -> None:
         "controller-control.pem",
         "controller-search.sha256",
         "controller-search.pem",
+        "controller-api.sha256",
+        "controller-api.pem",
     ):
         (state_dir / name).write_text("pin", encoding="utf-8")
 
@@ -51,15 +70,16 @@ def test_reset_adoption_all_clears_identity_and_preserves_models_and_history(tmp
     _seed_state(state_dir)
 
     preview = reset_adoption_state(state_dir, dry_run=True)
-    assert len(preview) == 12
+    assert len(preview) == 14
     assert (state_dir / "device-state.json").is_file()
 
     removed = reset_adoption_state(state_dir, dry_run=False)
-    assert len(removed) == 12
+    assert len(removed) == 14
     assert not (state_dir / "device-state.json").exists()
     assert not (state_dir / "device.crt").exists()
     assert not (state_dir / "device.key").exists()
     assert not (state_dir / "controller-control.sha256").exists()
+    assert not (state_dir / "controller-api.sha256").exists()
     assert not (state_dir / "aiport").exists()
     _assert_preserved(state_dir)
 

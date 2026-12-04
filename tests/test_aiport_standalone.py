@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import errno
 import ipaddress
 import logging
@@ -15,14 +16,16 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 from aiohttp import web
+from aiohttp.test_utils import TestServer
 from cryptography import x509
 
 from keystone import aiport as aiport_mod
 from keystone import app as app_mod
 from keystone import doctor, macos_cli
-from keystone.aiport import AiPortService
+from keystone.aiport import AiPortService, PairedCameraState
 from keystone.app import KeystoneRuntime
-from keystone.config import Config, load_config
+from keystone.config import CameraContextConfig, Config, load_config
+from keystone.tls import build_server_ssl_context, ensure_device_certificate
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -134,6 +137,7 @@ async def test_standalone_aiport_runtime_skips_aikey_and_uses_aiport_ip(
         assert runtime.worker is None
         assert runtime.search is None
         assert runtime.aiport is not None
+        assert runtime.aiport._camera_names_task is None
         assert not (cfg.state_dir / "device-state.json").exists()
         assert (cfg.state_dir / "aiport" / "device-state.json").is_file()
 
@@ -159,6 +163,73 @@ async def test_standalone_aiport_runtime_skips_aikey_and_uses_aiport_ip(
         assert status["mac"] == runtime.aiport.mac
     finally:
         await runtime.stop()
+
+
+async def test_aiport_reads_protect_names_by_mac(tmp_path, monkeypatch):
+    responses = asyncio.Queue()
+    requests = asyncio.Queue()
+    redirected = []
+
+    async def list_cameras(request):
+        requests.put_nowait(request.headers.get("X-API-KEY"))
+        return await responses.get()
+
+    async def redirect_target(request):
+        redirected.append(True)
+        return web.json_response([])
+
+    app = web.Application()
+    app.router.add_get("/proxy/protect/integration/v1/cameras", list_cameras)
+    app.router.add_get("/redirect", redirect_target)
+    cert, key = ensure_device_certificate(tmp_path / "console", "020000000001", "127.0.0.1")
+    server = TestServer(app)
+    await server.start_server(ssl=build_server_ssl_context(cert, key))
+    async with server:
+        monkeypatch.setattr(aiport_mod, "PROTECT_API_PORT", server.port)
+        monkeypatch.setattr(aiport_mod, "CAMERA_NAME_REFRESH_SECONDS", 0)
+        monkeypatch.setenv("KEYSTONE_CONTROLLER_API_KEY", "example-key")
+        monkeypatch.setenv("KEYSTONE_CONTROLLER_HOST", server.host)
+        monkeypatch.setenv("KEYSTONE_STATE_DIR", str(tmp_path / "state"))
+        cfg = load_config()
+        cfg.aiport.mgmt_port = 0
+        cfg.aiport.bind_host = "127.0.0.1"
+        svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())
+        camera = PairedCameraState(device_id="0211223344AA", stream_url="")
+        svc._cameras[camera.device_id] = camera
+
+        async def serve(response):
+            responses.put_nowait(response)
+            # Once the next poll starts, the previous response has been processed.
+            assert await asyncio.wait_for(requests.get(), 3) == "example-key"
+            return [(cam["deviceId"], cam["name"]) for cam in svc.status()["pairedCameras"]]
+
+        await svc.start()
+        try:
+            assert await asyncio.wait_for(requests.get(), 3) == "example-key"
+            cameras = [
+                {"id": "camera-1", "mac": "02:11:22:33:44:aa", "name": "North Door"},
+                {"mac": "02:11:22:33:44:bb", "name": "Other AI Port"},
+            ]
+            assert await serve(web.json_response(cameras)) == [(camera.device_id, "North Door")]
+            assert await serve(web.Response(status=503)) == [(camera.device_id, "North Door")]
+            assert await serve(web.Response(status=302, headers={"Location": "/redirect"})) == [
+                (camera.device_id, "North Door")
+            ]
+            assert not redirected
+            cameras[0]["name"] = "Driveway"
+            assert await serve(web.json_response(cameras)) == [(camera.device_id, "Driveway")]
+            cfg.cameras["camera-1"] = CameraContextConfig(name="Protect ID alias")
+            for name in ("Driveway", "", None):
+                cameras[0]["name"] = name
+                assert await serve(web.json_response(cameras)) == [(camera.device_id, "Protect ID alias")]
+            del cameras[0]["name"]
+            assert await serve(web.json_response(cameras)) == [(camera.device_id, "Protect ID alias")]
+            cfg.cameras["02-11-22-33-44-aa"] = CameraContextConfig(name="My alias")
+            assert svc.status()["pairedCameras"][0]["name"] == "My alias"
+            cfg.cameras.clear()
+            assert await serve(web.json_response([])) == [(camera.device_id, "")]
+        finally:
+            await svc.stop()
 
 
 async def test_aiport_port_443_conflict_gives_actionable_error_and_non_443_warns(
@@ -314,6 +385,7 @@ def test_macos_install_daemons_rejects_standalone_aiport_config(tmp_path: Path):
 
 def test_compose_aiport_template_is_valid_standalone_macvlan_config():
     compose = yaml.safe_load((REPO_ROOT / "docker-compose.aiport.yml").read_text(encoding="utf-8"))
+    assert compose["name"] == "keystone-aiport-2"
     svc = compose["services"]["keystone-aiport-2"]
     assert svc["image"].startswith("ghcr.io/seearms/keystone:")
     assert svc["cap_add"] == ["NET_BIND_SERVICE"]

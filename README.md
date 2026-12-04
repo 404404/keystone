@@ -304,6 +304,20 @@ UniFi Protect caps how many cameras can pair with one AI Port based on resolutio
 - **Docker `macvlan` (recommended):** Use [docker-compose.aiport.yml](docker-compose.aiport.yml) to give each extra AI Port its own LAN IP on a physical NIC (`KEYSTONE_AIPORT_PARENT_IFACE`, `KEYSTONE_AIPORT_SUBNET`, `KEYSTONE_AIPORT_GATEWAY`, `KEYSTONE_AIPORT_IP`). Each container gets its own `:443` and automatic UDP `10001` LAN discovery. *(Linux `macvlan` containers cannot talk directly to the Docker host IP without a macvlan shim, which is fine for AI-Port-only containers because they only connect to Protect and your cameras.)*
 - **Dedicated IP on an existing host (IP alias / spare NIC):** On a host with a secondary LAN IP (for example `192.0.2.51`), set `aiport.bind_host: 192.0.2.51` and `aiport.advertise_ip: 192.0.2.51` (or `KEYSTONE_AIPORT_BIND_HOST` / `KEYSTONE_AIPORT_ADVERTISE_IP`) to bind `:443` only on that address. Any other service or primary AI Port using port `443` on the same host must also bind its own specific IP rather than `0.0.0.0:443`. When running multiple Keystone processes in the same host network namespace, give each extra instance its own `state_dir` (`KEYSTONE_STATE_DIR`) and `aiport.hostname`, disable its dashboard (`web.enabled: false`) or assign a distinct `web.port`, and set `device.discovery_enabled: false` (adopting the extra AI Port by IP in Protect so only one process owns UDP `10001`).
 
+The standalone Compose file uses the project name `keystone-aiport-2` so you can keep it beside the primary stack. If you set `COMPOSE_PROJECT_NAME` in a shared `.env`, pass `-p keystone-aiport-2` on standalone Compose commands to keep the projects separate.
+
+**Upgrading an existing standalone container.** To move it from the old shared project, run the commands below from the existing Compose directory. Substitute your container name in the first command if you customized it. The first Compose command removes the old AI Port container and its macvlan network. Keep `./state-aiport-2` mounted at `/state` to preserve its adoption identity, and omit `--remove-orphans` so the primary stack keeps running.
+
+```sh
+old_project=$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' keystone-aiport-2)
+COMPOSE_REMOVE_ORPHANS=false docker compose -p "$old_project" -f docker-compose.aiport.yml down
+docker compose -p keystone-aiport-2 -f docker-compose.aiport.yml up -d
+```
+
+Each AI Port dashboard lists only cameras paired to that instance. To view a standalone port's cameras, set `KEYSTONE_AIPORT_WEB_ENABLED=true` and open `http://<AI-Port-IP>:8088/#cameras` from your trusted LAN.
+
+To show Protect names alongside MAC addresses, open **Integrations** in your console's Protect app and create an API key with read access to the paired cameras. For the standalone Compose template, set `KEYSTONE_CONTROLLER_API_KEY` in its `.env` and recreate the container. Deployments that load a `config.yaml` can also set `controller.api_key` there. Keystone refreshes the local Protect camera list every five minutes over HTTPS on TCP `443`. It pins the console's certificate on first use by default. To verify the certificate on the first connection too, set `KEYSTONE_CONTROLLER_API_FINGERPRINT` to its independently verified SHA-256 fingerprint. If your deployment loads a `config.yaml`, an explicit name in its `cameras:` section takes precedence. Cameras without a known name display their MAC address.
+
 </details>
 
 ### Speech-to-Text (event transcripts)
@@ -585,6 +599,7 @@ By default Keystone starts with the caption budget. If reasoning exhausts it bef
 
 | Direction | Port | Purpose |
 | --- | --- | --- |
+| Keystone → Protect | `TCP 443` | Optional Protect API lookup for paired camera names |
 | Keystone → Protect | `TCP 7442` | UCP4 control WebSocket (`ds`) & AI Port avclient WSS |
 | Keystone → Protect | `TCP 7443` | Find Anything NL Search WebSocket |
 | Keystone → Protect | `TCP 7444` | Media export downloads & RAM callbacks |

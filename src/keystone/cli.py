@@ -19,7 +19,7 @@ import yaml
 from . import doctor, macos_cli
 from .app import KeystoneRuntime
 from .brand import APP_NAME, APP_SLUG, APP_VERSION, env_var
-from .config import AiPortConfig, Config, DeviceConfig, load_config
+from .config import PROTECT_API_PORT, AiPortConfig, Config, DeviceConfig, load_config
 from .discovery import DiscoveryTarget, send_discovery_announce
 from .macos_power import prevent_idle_sleep
 from .ort_runtime import GPU_WATCHDOG, exit_for_restart
@@ -66,10 +66,16 @@ async def _run_daemon(config: Config) -> None:
 def _cmd_trust(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     _setup_logging(cfg.log_level)
-    for channel, port, explicit in (
+    channels = [
         ("control", cfg.controller.control_port, args.control_fingerprint or cfg.controller.control_fingerprint),
-        ("search", cfg.controller.search_port, args.search_fingerprint or cfg.controller.search_fingerprint),
-    ):
+    ]
+    if (cfg.device.enabled and cfg.embeddings.enabled) or args.search_fingerprint:
+        search_pin = args.search_fingerprint or cfg.controller.search_fingerprint
+        channels.append(("search", cfg.controller.search_port, search_pin))
+    api_pin = args.api_fingerprint or cfg.controller.api_fingerprint
+    if cfg.controller.api_key or api_pin:
+        channels.append(("api", PROTECT_API_PORT, api_pin))
+    for channel, port, explicit in channels:
         der = fetch_peer_certificate_der(cfg.controller.host, port)
         fp = cert_fingerprint_sha256(der)
         print(f"{channel} ({cfg.controller.host}:{port}) SHA-256: {fp}")
@@ -285,6 +291,8 @@ _CONTROLLER_PIN_FILES = (
     "controller-control.pem",
     "controller-search.sha256",
     "controller-search.pem",
+    "controller-api.sha256",
+    "controller-api.pem",
 )
 _RESET_TARGETS = ("all", "aikey", "aiport")
 
@@ -445,8 +453,9 @@ def _cmd_reset_adoption(args: argparse.Namespace) -> int:
     _warn_static_macs()
     if cfg is not None and clear_tls_pins and not cfg.controller.auto_pin_tls:
         missing_control = not cfg.controller.control_fingerprint
-        missing_search = cfg.embeddings.enabled and not cfg.controller.search_fingerprint
-        if missing_control or missing_search:
+        missing_search = cfg.device.enabled and cfg.embeddings.enabled and not cfg.controller.search_fingerprint
+        missing_api = cfg.aiport.enabled and cfg.controller.api_key and not cfg.controller.api_fingerprint
+        if missing_control or missing_search or missing_api:
             trust_parts: list[str] = []
             if args.state_dir:
                 trust_parts.append(f"KEYSTONE_STATE_DIR={shlex.quote(str(state_dir))}")
@@ -610,6 +619,7 @@ def main(argv: list[str] | None = None) -> int:
     p_trust.add_argument("--pin", action="store_true", help="Save fetched fingerprints to state_dir")
     p_trust.add_argument("--control-fingerprint", default="", help="Expected control/media SHA-256")
     p_trust.add_argument("--search-fingerprint", default="", help="Expected search port SHA-256")
+    p_trust.add_argument("--api-fingerprint", default="", help="Expected Protect integration API SHA-256")
 
     p_announce = sub.add_parser(
         "announce",
