@@ -37,9 +37,11 @@ from .aiport_audio import (
     FRAME_MS,
     SAMPLE_RATE,
     SPEAK_TYPE,
+    WINDOW_SAMPLES,
     AudioEventTracker,
     SileroVadDetector,
     SileroVadStreamState,
+    TrailingAudioBuffer,
     YamnetAudioClassifier,
     YamnetStreamState,
     parse_audio_events_settings,
@@ -2220,7 +2222,7 @@ class AiPortService:
 
     async def _flush_audio_leave(self, cam: PairedCameraState) -> None:
         tracker = cam.audio_tracker
-        if tracker is None or not tracker.active:
+        if tracker is None:
             return
         payload = tracker.flush_leave(*self._audio_clocks(cam))
         if payload is not None:
@@ -2238,13 +2240,29 @@ class AiPortService:
             cam.audio_tracker = self._new_audio_tracker(cam)
         tracker = cam.audio_tracker
 
+        async def _ensure_yamnet(purpose: str) -> bool:
+            nonlocal yamnet_prepared, yamnet_retry_mono
+            if yamnet_prepared:
+                return True
+            if time.monotonic() < yamnet_retry_mono:
+                return False
+            try:
+                await self.audio_classifier.prepare()
+                yamnet_prepared = True
+                return True
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                yamnet_retry_mono = time.monotonic() + 60.0
+                LOG.warning("YAMNet classifier unavailable (%s); %s retries in 60s", exc, purpose)
+                return False
+
         async def _ensure_models(effective: set[str]) -> tuple[bool, bool]:
-            nonlocal vad_prepared, yamnet_prepared, vad_retry_mono, yamnet_retry_mono
+            nonlocal vad_prepared, vad_retry_mono
             want_speak = SPEAK_TYPE in effective
             want_yamnet = bool(effective - {SPEAK_TYPE})
-            now_mono = time.monotonic()
 
-            if want_speak and not vad_prepared and now_mono >= vad_retry_mono:
+            if want_speak and not vad_prepared and time.monotonic() >= vad_retry_mono:
                 try:
                     await self.audio_vad.prepare()
                     vad_prepared = True
@@ -2254,17 +2272,58 @@ class AiPortService:
                     vad_retry_mono = time.monotonic() + 60.0
                     LOG.warning("Silero VAD unavailable (%s); speech detection retries in 60s", exc)
 
-            if want_yamnet and not yamnet_prepared and now_mono >= yamnet_retry_mono:
+            yamnet_ready = await _ensure_yamnet("audio alarms") if want_yamnet else False
+            return (want_speak and vad_prepared), yamnet_ready
+
+        async def _verify_speech_candidate(
+            window: Any, *, frame_wall: int, frame_stream: int, frame_mono: int
+        ) -> bool:
+            """Verify a deferred Silero speech candidate via YAMNet; returns False if camera retired."""
+            nonlocal yamnet_prepared, yamnet_retry_mono
+            threshold = self.config.aiport.audio_vad_yamnet_threshold
+            verify_ok = True
+            verify_score: float | None = None
+            verify_diag = ""
+            if await _ensure_yamnet("speech verification"):
+                if not self._camera_active(cam):
+                    return False
                 try:
-                    await self.audio_classifier.prepare()
-                    yamnet_prepared = True
+                    verify_ok, verify_score, verify_diag = (
+                        await self.audio_classifier.verify_speech(window, threshold=threshold)
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    yamnet_prepared = False
                     yamnet_retry_mono = time.monotonic() + 60.0
-                    LOG.warning("YAMNet classifier unavailable (%s); audio alarms retry in 60s", exc)
-
-            return (want_speak and vad_prepared), (want_yamnet and yamnet_prepared)
+                    LOG.warning(
+                        "YAMNet speech verification failed (%s); failing open and retrying in 60s",
+                        exc,
+                    )
+            if not self._camera_active(cam):
+                return False
+            if SPEAK_TYPE not in self._effective_audio_types(cam):
+                tracker.reject_speech_enter()
+                return True
+            if verify_ok:
+                payload = tracker.confirm_speech_enter(
+                    wall_ms=frame_wall, stream_ms=frame_stream, mono_ms=frame_mono
+                )
+                if payload is not None:
+                    scores_arg = {SPEAK_TYPE: verify_score} if verify_score is not None else None
+                    await self._emit_audio_event(
+                        cam, payload, detail=verify_diag, alarm_scores=scores_arg
+                    )
+            else:
+                tracker.reject_speech_enter()
+                LOG.debug(
+                    "AI Port rejected alrmSpeak candidate cam=%s (yamnet=%.2f < %.2f %s)",
+                    cam.device_id,
+                    verify_score or 0.0,
+                    threshold,
+                    verify_diag,
+                )
+            return True
 
         while self._audio_vad_wanted(cam):
             run_speak, run_yamnet = await _ensure_models(self._effective_audio_types(cam))
@@ -2303,6 +2362,7 @@ class AiPortService:
                 )
                 assert proc.stdout is not None
                 vad_stream = SileroVadStreamState()
+                speech_ring = TrailingAudioBuffer()
                 hop_samples = int(round(SAMPLE_RATE * self.config.aiport.audio_alarms_hop_ms / 1000.0))
                 yamnet_stream = YamnetStreamState(hop_samples=hop_samples)
 
@@ -2335,24 +2395,60 @@ class AiPortService:
                         wall_ms, stream_ms, mono_ms = self._audio_clocks(cam)
 
                         if run_speak:
+                            ap_cfg = self.config.aiport
+                            verify_enabled = bool(
+                                ap_cfg.audio_vad_yamnet_verify and ap_cfg.audio_alarms_enabled
+                            )
+                            if verify_enabled:
+                                speech_ring.append(samples)
+                            else:
+                                speech_ring.reset()
                             probs, rms = await self.audio_vad.process(vad_stream, samples)
                             if not self._camera_active(cam):
                                 return
                             n = len(probs)
+                            pending_samples = len(vad_stream.pending)
+                            batch_now = time.monotonic()
                             for i in range(n):
                                 if not self._camera_active(cam):
                                     return
+                                if SPEAK_TYPE not in self._effective_audio_types(cam):
+                                    vad_stream.reset()
+                                    speech_ring.reset()
+                                    break
                                 back = (n - 1 - i) * FRAME_MS
+                                frame_wall = wall_ms - back
+                                frame_stream = stream_ms - back
+                                frame_mono = mono_ms - back
+                                defer_enter = verify_enabled and (
+                                    yamnet_prepared or batch_now >= yamnet_retry_mono
+                                )
                                 for payload in tracker.update_speech(
                                     float(probs[i]),
                                     float(rms[i]),
-                                    wall_ms=wall_ms - back,
-                                    stream_ms=stream_ms - back,
-                                    mono_ms=mono_ms - back,
+                                    wall_ms=frame_wall,
+                                    stream_ms=frame_stream,
+                                    mono_ms=frame_mono,
+                                    defer_enter=defer_enter,
                                 ):
                                     await self._emit_audio_event(cam, payload)
+                                if tracker.speech_candidate_ready:
+                                    trailing_samples = (
+                                        (n - 1 - i) * WINDOW_SAMPLES + pending_samples
+                                    )
+                                    window = speech_ring.window_ending_before(trailing_samples)
+                                    if not await _verify_speech_candidate(
+                                        window,
+                                        frame_wall=frame_wall,
+                                        frame_stream=frame_stream,
+                                        frame_mono=frame_mono,
+                                    ):
+                                        return
+                            if verify_enabled:
+                                speech_ring.trim()
                         else:
                             vad_stream.reset()
+                            speech_ring.reset()
 
                         yamnet_types = effective - {SPEAK_TYPE}
                         if run_yamnet and yamnet_types:

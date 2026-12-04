@@ -51,9 +51,11 @@ aiport:
   audio_vad_hangover_ms: 2000       # Silence that ends a speech event
   audio_vad_max_event_seconds: 90   # Split very long conversations into separate events
   audio_vad_min_dbfs: -45.0         # Noise-floor gate (dBFS; -90 disables) skipping quiet mic hiss
+  audio_vad_yamnet_verify: true     # Confirm Silero VAD candidates with YAMNet (rejects birds/animals/wind)
+  audio_vad_yamnet_threshold: 0.20  # Minimum YAMNet human-speech score required to confirm alrmSpeak
   # Smart Audio alarms (bark, baby cry, smoke, CO, siren, burglar/car alarm, car horn, glass break)
   # via the ~16 MB Apache-2.0 Google YAMNet ONNX model. Shares the same 16 kHz PCM stream as Silero
-  # VAD and is lazily loaded only when Protect enables at least one non-speech audio alarm.
+  # VAD and loads lazily when Protect enables an audio alarm or when confirming a Silero speech candidate.
   audio_alarms_enabled: true
   audio_alarms_model_dir: ""        # Defaults to <state_dir>/models/yamnet
   audio_alarms_auto_download: true  # Fetch the pinned, SHA-256-verified model on first use

@@ -298,6 +298,7 @@ MIN_ANALYZE_WIDTH = 320
 
 
 DEFAULT_AUDIO_VAD_MIN_DBFS = -45.0
+DEFAULT_AUDIO_VAD_YAMNET_THRESHOLD = 0.20
 DEFAULT_AUDIO_ALARMS_MIN_DBFS = -42.0
 
 
@@ -337,6 +338,8 @@ class AiPortConfig:
     audio_vad_hangover_ms: int = 2000
     audio_vad_max_event_seconds: float = 90.0
     audio_vad_min_dbfs: float = DEFAULT_AUDIO_VAD_MIN_DBFS
+    audio_vad_yamnet_verify: bool = True  # Confirm Silero VAD candidates with YAMNet (rejects birds/animals)
+    audio_vad_yamnet_threshold: float = DEFAULT_AUDIO_VAD_YAMNET_THRESHOLD
     # Smart Audio alarm classification (the other 8 Protect alrm* types) via Apache-2.0 YAMNet ONNX.
     # Lazy-loaded only when Protect enables at least one non-speech audio alarm on an audio camera.
     audio_alarms_enabled: bool = True
@@ -571,6 +574,7 @@ class Config:
         for key in (
             "audio_vad_enabled",
             "audio_vad_auto_download",
+            "audio_vad_yamnet_verify",
             "audio_alarms_enabled",
             "audio_alarms_auto_download",
         ):
@@ -594,6 +598,9 @@ class Config:
         ap.audio_vad_min_dbfs = float(ap.audio_vad_min_dbfs)
         if not -90.0 <= ap.audio_vad_min_dbfs <= 0.0:
             raise ValueError("aiport.audio_vad_min_dbfs must be between -90 and 0")
+        ap.audio_vad_yamnet_threshold = float(ap.audio_vad_yamnet_threshold)
+        if not 0.05 <= ap.audio_vad_yamnet_threshold <= 0.95:
+            raise ValueError("aiport.audio_vad_yamnet_threshold must be between 0.05 and 0.95")
         ap.audio_alarms_threads = int(ap.audio_alarms_threads)
         if not 1 <= ap.audio_alarms_threads <= 16:
             raise ValueError("aiport.audio_alarms_threads must be between 1 and 16")
@@ -867,6 +874,8 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("AIPORT_AUDIO_VAD_HANGOVER_MS", cfg.aiport, "audio_vad_hangover_ms", int),
         ("AIPORT_AUDIO_VAD_MAX_EVENT_SECONDS", cfg.aiport, "audio_vad_max_event_seconds", float),
         ("AIPORT_AUDIO_VAD_MIN_DBFS", cfg.aiport, "audio_vad_min_dbfs", float),
+        ("AIPORT_AUDIO_VAD_YAMNET_VERIFY", cfg.aiport, "audio_vad_yamnet_verify", _as_bool),
+        ("AIPORT_AUDIO_VAD_YAMNET_THRESHOLD", cfg.aiport, "audio_vad_yamnet_threshold", float),
         ("AIPORT_AUDIO_ALARMS_ENABLED", cfg.aiport, "audio_alarms_enabled", _as_bool),
         ("AIPORT_AUDIO_ALARMS_MODEL_DIR", cfg.aiport, "audio_alarms_model_dir", str),
         ("AIPORT_AUDIO_ALARMS_AUTO_DOWNLOAD", cfg.aiport, "audio_alarms_auto_download", _as_bool),
