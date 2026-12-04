@@ -112,6 +112,7 @@ class KeystoneRuntime:
     def get_status(self) -> dict[str, Any]:
         ai_key = self.config.device.enabled
         console_info = (self.store.state.get("console_info") or {}) if self.store else {}
+        vision_auth_error = getattr(self.vision, "auth_error", None) if ai_key else None
         emb_enabled = ai_key and self.config.embeddings.enabled and self.embedder is not None
         return {
             "app": APP_NAME,
@@ -145,23 +146,15 @@ class KeystoneRuntime:
             },
             "aiport": self.aiport.status() if self.aiport else {"enabled": False},
             "worker": self.worker.status() if self.worker else {},
-            "vision": (
-                {
-                    "provider": self.config.vision.provider,
-                    "model": self.config.vision.model,
-                    "baseUrl": self.config.vision.base_url,
-                    "frameLayout": self.config.vision.frame_layout,
-                    "maxFrames": self.config.vision.max_frames,
-                }
-                if ai_key
-                else {
-                    "provider": "disabled",
-                    "model": "",
-                    "baseUrl": "",
-                    "frameLayout": self.config.vision.frame_layout,
-                    "maxFrames": self.config.vision.max_frames,
-                }
-            ),
+            "vision": {
+                "provider": self.config.vision.provider if ai_key else "disabled",
+                "model": self.config.vision.model if ai_key else "",
+                "baseUrl": self.config.vision.base_url if ai_key else "",
+                "frameLayout": self.config.vision.frame_layout,
+                "maxFrames": self.config.vision.max_frames,
+                "ready": ai_key and getattr(self.vision, "enabled", False) and not vision_auth_error,
+                "lastError": vision_auth_error,
+            },
             "cameras": {
                 cid: cam.name for cid, cam in self.config.cameras.items() if cam.name
             },
