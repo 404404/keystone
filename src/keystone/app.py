@@ -508,6 +508,8 @@ class KeystoneRuntime:
             self.discovery = DiscoveryService(
                 port=self.config.device.discovery_port,
                 targets=targets,
+                unicast_controller_host=self.config.controller.host,
+                unicast_controller_port=self.config.device.discovery_controller_port,
             )
             await self.discovery.start()
 
