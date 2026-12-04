@@ -2295,9 +2295,9 @@ class AiPortService:
         )
 
     async def _analyzer_hwaccel(self, cam: PairedCameraState) -> tuple[str | None, str | None]:
-        if cam.hwaccel_disabled:
-            return None, None
         accel = self.config.acceleration
+        if not accel.enabled or cam.hwaccel_disabled:
+            return None, None
         return await asyncio.to_thread(
             probe_video_decode, self.config.ffmpeg_path, accel.ffmpeg_hwaccel, accel.ffmpeg_device
         )

@@ -704,7 +704,7 @@ def create_onnx_session(
     provider_mode = normalize_accel_provider(
         getattr(acceleration, "provider", "auto") if acceleration is not None else "auto"
     )
-    if tag in getattr(acceleration, "cpu_models", ()):
+    if not getattr(acceleration, "enabled", True) or tag in getattr(acceleration, "cpu_models", ()):
         provider_mode = "cpu"
     device = (getattr(acceleration, "openvino_device", "") or "").strip() or "AUTO:GPU,CPU"
     cache_dir = (

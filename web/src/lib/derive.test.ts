@@ -123,6 +123,26 @@ describe("acceleration", () => {
         activeProviders: { embeddingsVision: "CPUExecutionProvider" },
       },
     })).toMatchObject({ label: "CPU", hardware: false })
+    expect(detectAcceleration({
+      acceleration: {
+        enabled: false,
+        provider: "openvino",
+        openvinoDevice: "GPU",
+        precision: "FP16",
+        ffmpegHwaccel: "auto",
+        activeProviders: { embeddingsVision: "CPUExecutionProvider" },
+        hardware: {
+          renderNodes: [],
+          gpuDeviceFiles: [],
+          videoDecode: { ready: false, backend: "software", device: null },
+        },
+      },
+    })).toMatchObject({
+      label: "CPU",
+      detail: "Hardware acceleration disabled",
+      videoDecode: "Software · hardware decode disabled",
+      hardware: false,
+    })
   })
 
   it("reports OpenVINO CPU fallback, device names, and diagnostics", () => {

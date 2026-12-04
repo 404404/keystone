@@ -126,6 +126,10 @@ Enter your Protect controller's IP and an optional vision server URL (leave it b
 
 </details>
 
+On x86-64 Linux, both installers offer OpenVINO inference and VA-API decoding when they detect an Intel GPU during interactive setup. Set `KEYSTONE_ACCEL=auto` before running either installer to use detection in an unattended install, or `KEYSTONE_ACCEL=intel` (`openvino` is an alias) to request the Intel runtime explicitly. New unattended installs use CPU packages when the variable is unset. Upgrades preserve an installed OpenVINO runtime unless you select `KEYSTONE_ACCEL=cpu`.
+
+The Proxmox installer maps the Intel render node and its card node when available into the unprivileged container. If the host does not support `pct set --dev0`, use a Proxmox VE release with LXC Device Passthrough or configure an unprivileged device mapping manually. The render node needs read/write access for the guest's `render` group, and the card node for `video`. For an existing install, set `acceleration.ffmpeg_hwaccel: auto` in `/etc/keystone/config.yaml` and point `acceleration.ffmpeg_device` to the mapped render node if it differs from `/dev/dri/renderD128`.
+
 ### Unraid
 
 Add the template from the Unraid terminal (until it's in Community Applications):
@@ -449,7 +453,7 @@ Off by default so existing installs don't kick off a multi-hour backfill unexpec
 
 ### Optional Intel GPU / NPU acceleration (OpenVINO & VA-API)
 
-On compatible Intel GPUs, Keystone can offload supported ONNX models to OpenVINO and AI Port video decode to VA-API. The amd64 `:latest-intel` images (or `:edge-intel` from `main` before the next versioned release is tagged) include both runtimes. [Unraid setup](#unraid) uses the all-in-one image.
+On compatible Intel GPUs (such as Core Ultra, Arc, or N100), Keystone can offload supported ONNX models to OpenVINO and AI Port video decode to VA-API. The amd64 `:latest-intel` images (or `:edge-intel` from `main` before the next versioned release is tagged) include both runtimes, [Unraid setup](#unraid) uses the all-in-one image, and the [Linux and Proxmox installers](#proxmox-lxc-debian-or-ubuntu) can install the Intel runtime natively.
 
 For **Docker Compose**, run these commands in your Keystone Compose directory on a Linux amd64 host with a `/dev/dri/renderD*` device. Use the current setup script so it can record the render device's owning group as `KEYSTONE_RENDER_GID` in `.env`.
 
@@ -475,10 +479,13 @@ Configure inference and video decode under `acceleration` in `config.yaml`.
 
 ```yaml
 acceleration:
+  enabled: true                  # Set false for CPU inference and software video decode
   provider: auto                  # auto | cpu | openvino | coreml | cuda | migraphx
   openvino_device: "AUTO:GPU,CPU" # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU
   ffmpeg_hwaccel: auto            # none | auto | vaapi | videotoolbox (AI Port decode only)
 ```
+
+Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone's service environment to force CPU inference and software decoding regardless of the backend settings. The default is `true`, which allows the configured providers to be used when available. When using `scripts/install.sh` or `scripts/proxmox-lxc.sh` before the next versioned release is tagged, set `KEYSTONE_REF=main` so the installed Keystone package includes `acceleration.enabled`.
 
 If OpenVINO or VA-API fails to initialize, Keystone logs a warning and falls back to CPU automatically. Active providers show up on the status dashboard and in `/api/status`.
 

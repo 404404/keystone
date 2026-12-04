@@ -85,6 +85,7 @@ export interface AccelerationFallback {
 }
 
 export interface AccelerationStatus {
+  enabled?: boolean
   label?: string
   active?: string
   backend?: string

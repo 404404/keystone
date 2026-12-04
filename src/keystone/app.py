@@ -223,6 +223,7 @@ class KeystoneRuntime:
             if dec_prov is not None:
                 active["sttDecoder"] = str(dec_prov)
         return {
+            "enabled": accel.enabled,
             "provider": accel.provider,
             "openvinoAvailable": openvino_available(),
             "openvinoDevice": accel.openvino_device,

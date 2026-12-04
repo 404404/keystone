@@ -343,7 +343,9 @@ class ClipOnnxEmbedder:
     def _load_vision_session(self) -> GuardedSession:
         if not self.config.coreai_vision_model or (
             self.acceleration is not None and (
-                self.acceleration.provider != "auto" or "clip:vision" in self.acceleration.cpu_models
+                not self.acceleration.enabled
+                or self.acceleration.provider != "auto"
+                or "clip:vision" in self.acceleration.cpu_models
             )
         ):
             return self._load_clip_session(self._vision_path, encoder="vision")[0]

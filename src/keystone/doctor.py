@@ -261,7 +261,11 @@ def _report_discovery(cfg: Config) -> None:
 def _report_acceleration(cfg: Config) -> None:
     report = acceleration_diagnostics(cfg.acceleration, cfg.ffmpeg_path)
     hardware = report["hardware"]
-    print("INFO  Hardware acceleration")
+    print(
+        "INFO  Hardware acceleration"
+        if cfg.acceleration.enabled
+        else "INFO  Hardware acceleration: disabled (acceleration.enabled=false)"
+    )
     if sys.platform == "linux" and not hardware["renderNodes"]:
         print("INFO  No /dev/dri render nodes detected")
     for node in hardware["renderNodes"]:

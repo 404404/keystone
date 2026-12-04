@@ -766,6 +766,33 @@ def test_openvino_int8_encoder_failure_keeps_cpu_fallback(tmp_path, monkeypatch,
     assert "set stt.quantization to fp16 or fp32" in caplog.text
 
 
+def test_openvino_int8_encoder_skips_gpu_warning_when_acceleration_disabled(
+    tmp_path, monkeypatch, caplog
+):
+    import onnxruntime as ort
+    from tokenizers import Tokenizer
+
+    from keystone.config import AccelerationConfig
+
+    t = WhisperOnnxTranscriber(
+        SttConfig(model_dir=str(tmp_path), quantization="int8"),
+        acceleration=AccelerationConfig(enabled=False, provider="auto"),
+    )
+    (tmp_path / "generation_config.json").write_text("{}")
+    monkeypatch.setattr(t, "_ensure_files_sync", lambda: None)
+    monkeypatch.setattr(Tokenizer, "from_file", lambda _: None)
+    monkeypatch.setattr(t, "_init_vocab", lambda _: None)
+    monkeypatch.setattr(ort, "get_available_providers", lambda: [stt_mod.OPENVINO_EP, stt_mod.CPU_EP])
+    cpu = Mock()
+    cpu.get_providers.return_value = [stt_mod.CPU_EP]
+    create = Mock(side_effect=[cpu, cpu])
+    monkeypatch.setattr(ort, "InferenceSession", create)
+    with caplog.at_level("WARNING"):
+        t._load_sync()
+    assert t.status()["encoderProvider"] == t.status()["decoderProvider"] == stt_mod.CPU_EP
+    assert "set stt.quantization to fp16 or fp32" not in caplog.text
+
+
 def test_rejected_fp16_decoder_retries_only_decoder(tmp_path, monkeypatch):
     from tokenizers import Tokenizer
 

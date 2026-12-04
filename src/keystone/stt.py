@@ -650,8 +650,9 @@ class WhisperOnnxTranscriber:
         if self.quantization == "int8" and self.encoder_provider == CPU_EP:
             import onnxruntime as ort
 
+            enabled = getattr(self.acceleration, "enabled", True) if self.acceleration else True
             mode = self.acceleration.provider if self.acceleration else "auto"
-            if mode != "cpu" and OPENVINO_EP in ort.get_available_providers():
+            if enabled and mode != "cpu" and OPENVINO_EP in ort.get_available_providers():
                 LOG.warning(
                     "Whisper %s int8 encoder is running on CPU. OpenVINO GPU can reject "
                     "dynamic integer graphs during session initialization. For GPU inference "

@@ -153,6 +153,7 @@ class AccelerationConfig:
     restart_on_gpu_loss: bool = True
     gpu_loss_max_restarts: int = 3
     gpu_loss_window_minutes: int = 30
+    enabled: bool = True
 
 
 @dataclass
@@ -664,6 +665,7 @@ class Config:
         )
 
         acc = self.acceleration
+        acc.enabled = _as_bool(acc.enabled) if isinstance(acc.enabled, str) else bool(acc.enabled)
         acc.provider = normalize_accel_provider(acc.provider)
         if not isinstance(acc.cpu_models, list) or any(
             not isinstance(label, str) or not label.strip() for label in acc.cpu_models
@@ -897,6 +899,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
             float,
         ),
         ("VISION_CROSS_CAMERA_MAX_SIGHTINGS", cfg.vision, "cross_camera_max_sightings", int),
+        ("ACCEL_ENABLED", cfg.acceleration, "enabled", _as_bool),
         ("ACCEL_PROVIDER", cfg.acceleration, "provider", str),
         ("ACCEL_CPU_MODELS", cfg.acceleration, "cpu_models", lambda value: value.split(",")),
         ("ACCEL_OPENVINO_DEVICE", cfg.acceleration, "openvino_device", str),

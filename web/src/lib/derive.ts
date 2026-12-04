@@ -211,7 +211,7 @@ function accelerationHardware(status: KeystoneStatus, accel: AccelerationStatus)
     const active = status.aiport?.pairedCameras?.filter((cam) => cam.hwaccelBackend === video.backend).length ?? 0
     videoDecode = active > 0 ? `${backend} · active on ${active} ${active === 1 ? "camera" : "cameras"}` : `${backend} · available`
   } else if (video) {
-    videoDecode = accel.ffmpegHwaccel === "none" ? "Software · hardware decode disabled" : "Software"
+    videoDecode = accel.enabled === false || accel.ffmpegHwaccel === "none" ? "Software · hardware decode disabled" : "Software"
   }
   return {
     devices: [...devices],
@@ -276,6 +276,9 @@ function detectAccelerationBase(status: KeystoneStatus): Omit<AccelView, "device
       loaded: str(provider).toLowerCase() !== "unloaded",
     }
   })
+  if (accel.enabled === false) {
+    return { models, label: "CPU", detail: "Hardware acceleration disabled", hardware: false }
+  }
   for (const gpu of GPU_PROVIDERS) {
     const gpuCount = models.filter((m) => m.provider === gpu).length
     if (gpuCount) {
