@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import shlex
 import socket
@@ -10,6 +11,8 @@ import ssl
 import struct
 import subprocess
 import sys
+from contextlib import closing
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
@@ -216,6 +219,41 @@ def _listener(label: str, host: str, port: int, kind: socket.SocketKind) -> None
     print(f"INFO  {label} on port {port}: {status}")
 
 
+def _report_discovery(cfg: Config) -> None:
+    if not cfg.web.enabled:
+        print("INFO  Discovery counters unavailable (dashboard disabled)")
+        return
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1", "": "127.0.0.1"}.get(
+        cfg.web.bind_host, cfg.web.bind_host
+    )
+    try:
+        with closing(HTTPConnection(host, cfg.web.port, timeout=2)) as conn:
+            conn.request("GET", "/api/status")
+            response = conn.getresponse()
+            if response.status != 200:
+                raise ValueError
+            stats = json.load(response)["discovery"]
+            received = stats["datagramsReceived"]
+            replies = stats["replyAttempts"]
+            errors = stats["socketErrors"]
+            if not all(type(n) is int and n >= 0 for n in (received, replies, errors)):
+                raise ValueError
+    except (OSError, HTTPException, KeyError, TypeError, ValueError):
+        print("INFO  Discovery counters unavailable from the running daemon")
+        return
+
+    level = "WARN" if replies == 0 or errors else "INFO"
+    print(
+        f"{level}  UDP discovery since startup: {received} datagrams received, "
+        f"{replies} reply attempts, {errors} socket errors"
+    )
+    if replies == 0:
+        print(f"      Open UniFi Devices in Protect and check for probes on UDP {cfg.device.discovery_port}.")
+        if sys.platform == "darwin" and cfg.device.enabled:
+            print("      With brew services, check Local Network access for Python or switch to "
+                  "system services with sudo keystone macos install-daemons.")
+
+
 def command(path: str | None) -> int:
     try:
         cfg = load_config(default_config_path(path))
@@ -266,6 +304,7 @@ def command(path: str | None) -> int:
             )
     if cfg.device.discovery_enabled:
         _listener("Discovery UDP", "0.0.0.0", cfg.device.discovery_port, socket.SOCK_DGRAM)
+        _report_discovery(cfg)
     if cfg.web.enabled:
         _listener("Dashboard TCP", cfg.web.bind_host, cfg.web.port, socket.SOCK_STREAM)
     if sys.platform == "darwin":

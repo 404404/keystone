@@ -84,6 +84,9 @@ class DiscoveryTarget:
 class DiscoveryProtocol(asyncio.DatagramProtocol):
     def __init__(self, targets: list[DiscoveryTarget]) -> None:
         self._targets = targets
+        self.datagrams_received = 0
+        self.reply_attempts = 0
+        self.socket_errors = 0
         self._transport: asyncio.DatagramTransport | None = None
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
@@ -92,6 +95,7 @@ class DiscoveryProtocol(asyncio.DatagramProtocol):
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         if self._transport is None:
             return
+        self.datagrams_received += 1
         for target in self._targets:
             cmd = parse_discovery_query(data, target.mac)
             if cmd is None:
@@ -104,9 +108,10 @@ class DiscoveryProtocol(asyncio.DatagramProtocol):
                     adopted=target.adopted_provider(),
                     command=cmd,
                 )
+                self.reply_attempts += 1
                 self._transport.sendto(reply, addr)
                 LOG.debug(
-                    "Answered v1 discovery cmd=%d for %s (%s) from %s:%d",
+                    "Attempted v1 discovery reply cmd=%d for %s (%s) from %s:%d",
                     cmd,
                     target.hostname,
                     target.mac,
@@ -115,6 +120,11 @@ class DiscoveryProtocol(asyncio.DatagramProtocol):
                 )
             except Exception as exc:
                 LOG.debug("Failed to answer discovery query for %s: %s", target.mac, exc)
+
+    def error_received(self, exc: Exception) -> None:
+        self.socket_errors += 1
+        if self.socket_errors == 1:
+            LOG.warning("UDP discovery socket error: %s", exc)
 
 
 class DiscoveryService:
@@ -146,6 +156,16 @@ class DiscoveryService:
                 )
             ]
         self._transport: asyncio.DatagramTransport | None = None
+        self._protocol: DiscoveryProtocol | None = None
+
+    def status(self) -> dict[str, int] | None:
+        if self._protocol is None:
+            return None
+        return {
+            "datagramsReceived": self._protocol.datagrams_received,
+            "replyAttempts": self._protocol.reply_attempts,
+            "socketErrors": self._protocol.socket_errors,
+        }
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
@@ -159,7 +179,7 @@ class DiscoveryService:
         sock.bind(("0.0.0.0", self._port))
         self._join_multicast(sock)
         sock.setblocking(False)
-        self._transport, _ = await loop.create_datagram_endpoint(
+        self._transport, self._protocol = await loop.create_datagram_endpoint(
             lambda: DiscoveryProtocol(self._targets),
             sock=sock,
         )
@@ -201,3 +221,4 @@ class DiscoveryService:
         if self._transport is not None:
             self._transport.close()
             self._transport = None
+            self._protocol = None

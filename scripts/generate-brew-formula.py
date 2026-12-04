@@ -151,8 +151,8 @@ class Keystone < Formula
   def caveats
     <<~EOS
       Run keystone macos setup to configure UniFi Protect and PostgreSQL.
-      Start desktop services with brew services start postgresql@18 and brew services start keystone.
-      For headless boot or the virtual AI Port on TCP 443, run sudo keystone macos install-daemons.
+      Start Keystone and PostgreSQL with sudo keystone macos install-daemons.
+      System LaunchDaemons have Local Network access for UDP discovery.
       Ollama is optional. Install it with brew install ollama, or configure your vision endpoint.
     EOS
   end

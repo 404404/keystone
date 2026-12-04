@@ -114,6 +114,7 @@ class KeystoneRuntime:
             "advertiseIp": (
                 self.config.device.advertise_ip if ai_key else self.config.effective_aiport_advertise_ip
             ),
+            "discovery": self.discovery.status() if self.discovery else None,
             "controllerHost": self.config.controller.host,
             "control": {
                 "enabled": ai_key,
