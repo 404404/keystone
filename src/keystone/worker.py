@@ -69,6 +69,15 @@ if TYPE_CHECKING:
 LOG = logging.getLogger(__name__)
 
 _SNAPSHOT_TYPES = frozenset({"person", "vehicle", "animal", "package"})
+_INDEX_META_SOURCES = ("thumbnailMeta", "roiMeta", "personMeta", "vehicleMeta")
+_DEFAULT_META_KINDS = {"personMeta": "person", "vehicleMeta": "vehicle"}
+_THUMBNAIL_EVENT_TOLERANCE_MS = 1000
+_INDEX_EXPORT_TS_SPAN_MS = 2000
+_INDEX_EXPORT_MARGIN_MS = 500
+_INDEX_EXPORT_FETCH_TIMEOUT_S = 5.0
+_INDEX_EXPORT_TOTAL_TIMEOUT_S = 10.0
+_INDEX_EXPORT_HEADROOM_S = 20.0
+_INDEX_FRAME_MAX_LATE_S = 0.1
 _CLASS_ATTR_KEYS: dict[str, frozenset[str]] = {
     "vehicle": frozenset({"vehicle_color", "vehicle_make", "vehicle_type", "carrier"}),
     "person": frozenset({"clothing", "accessories", "carrier"}),
@@ -690,31 +699,59 @@ def _pad_xywh_1000(coord: list[float], margin: float = 0.1) -> tuple[float, floa
     )
 
 
-def extract_meta_regions(meta: Any) -> list[tuple[int, int, list[float], str | None, float]]:
+def _clip_meta_coord(coord: Any) -> list[float] | None:
+    if (
+        not isinstance(coord, list)
+        or len(coord) != 4
+        or any(type(v) not in (int, float) for v in coord)
+    ):
+        return None
+    x, y, w, h = coord
+    # Allow one normalized unit of rounding at the image boundary.
+    if not (-1 <= x < 1000 and -1 <= y < 1000 and 0 < w <= 1001 and 0 < h <= 1001):
+        return None
+    left, top = max(0.0, x), max(0.0, y)
+    width = min(1000.0 - left, w + min(0.0, x))
+    height = min(1000.0 - top, h + min(0.0, y))
+    if width <= 0 or height <= 0:
+        return None
+    return [float(left), float(top), float(width), float(height)]
+
+
+def extract_meta_regions(
+    meta: Any, *, malformed: Counter[str] | None = None
+) -> list[tuple[int, int, list[float], str | None, float]]:
     """Flatten Protect thumbnailMeta/roiMeta/personMeta/vehicleMeta into (tracker, ts, xywh, kind, conf)."""
     if not isinstance(meta, list):
+        if meta is not None and malformed is not None:
+            malformed["source"] += 1
         return []
     regions: list[tuple[int, int, list[float], str | None, float]] = []
     for item in meta[:256]:
         if not isinstance(item, dict):
+            if malformed is not None:
+                malformed["entry"] += 1
             continue
         ts = item.get("ts")
-        if type(ts) is not int:
-            continue
         rois = item.get("roi")
         roi_list = rois if isinstance(rois, list) else [rois]
+        if type(ts) is not int:
+            if malformed is not None:
+                malformed["timestamp"] += min(len(roi_list), 64)
+            continue
         for roi in roi_list[:64]:
             if not isinstance(roi, dict):
+                if malformed is not None:
+                    malformed["roi"] += 1
                 continue
-            coord = roi.get("coord")
-            tracker = roi.get("trackerId", roi.get("trackerID"))
-            if (
-                type(tracker) is not int
-                or not isinstance(coord, list)
-                or len(coord) != 4
-                or any(type(v) not in (int, float) or not math.isfinite(v) for v in coord)
-                or not (0 <= coord[0] < 1000 and 0 <= coord[1] < 1000 and 0 < coord[2] <= 1000 and 0 < coord[3] <= 1000)
-            ):
+            raw_tracker = roi.get("trackerId", roi.get("trackerID"))
+            tracker = _as_tracker_id(raw_tracker)
+            if isinstance(raw_tracker, str) and re.fullmatch(r"[0-9]{1,20}", raw_tracker):
+                tracker = int(raw_tracker)
+            coord = _clip_meta_coord(roi.get("coord"))
+            if tracker is None or coord is None:
+                if malformed is not None:
+                    malformed["tracker_or_coord"] += 1
                 continue
             attrs = roi.get("attributes") if isinstance(roi.get("attributes"), dict) else {}
             kind = next(
@@ -727,8 +764,49 @@ def extract_meta_regions(meta: Any) -> list[tuple[int, int, list[float], str | N
             )
             conf = roi.get("confidence", 0.0)
             conf_f = float(conf) if type(conf) in (int, float) and math.isfinite(conf) else 0.0
-            regions.append((tracker, ts, [float(v) for v in coord], kind, conf_f))
+            regions.append((tracker, ts, coord, kind, conf_f))
     return regions
+
+
+def _meta_object_kind(source: str, kind: str | None) -> str:
+    return (kind or "").strip().lower() or _DEFAULT_META_KINDS.get(source, "")
+
+
+def _log_index_metadata(
+    job: _QueuedJob, start_ms: int, end_ms: int, window: tuple[int, int] | None = None
+) -> None:
+    body = job.payload
+    counts: dict[str, int] = {}
+    skipped: dict[str, dict[str, int]] = {}
+    thumbnails = []
+    for source in _INDEX_META_SOURCES:
+        malformed: Counter[str] = Counter()
+        regions = extract_meta_regions(body.get(source), malformed=malformed)
+        counts[source] = len(regions)
+        if malformed:
+            skipped[source] = dict(malformed)
+        if source == "thumbnailMeta":
+            thumbnails = [(tracker, ts, kind) for tracker, ts, _, kind, _ in regions[:32]]
+    moments = body.get("keyMoments")
+    if not isinstance(moments, list):
+        moments = [body["keyMoment"]] if "keyMoment" in body else []
+    LOG.debug(
+        "%s metadata event=%s cam=%s ramType=%s start=%d end=%d duration_ms=%d "
+        "keyMoments=%s thumbnailMeta=%s region_counts=%s skipped_malformed=%s window=%s",
+        job.operation, body.get("event"), body.get("camera"), body.get("ramType"),
+        start_ms, end_ms, end_ms - start_ms, moments[:32], thumbnails, counts, skipped, window,
+    )
+
+
+def _log_index_callback(job: _QueuedJob, payload: dict[str, Any], delivered: bool) -> None:
+    LOG.debug(
+        "%s callback event=%s cam=%s delivered=%s thumbnailTags=%s searchSnapshots=%s",
+        job.operation, payload["eventId"], payload["cameraId"], delivered,
+        [(tag["trackerID"], tag["keyMomentMs"], len(tag["tags"]))
+         for tag in payload.get("thumbnailTags", ())],
+        [(snap["trackerID"], tag["keyMomentMs"], len(tag["tags"]))
+         for tag in payload["keyMomentsTags"] for snap in tag.get("searchSnapshots", ())],
+    )
 
 
 _PERSON_META_SOURCES = ("thumbnailMeta", "roiMeta", "personMeta", "faceMeta")
@@ -743,9 +821,7 @@ def collect_person_boxes(
     seen: set[tuple[int, int, str]] = set()
     for source in _PERSON_META_SOURCES:
         for tracker, ts, coord, kind, _conf in extract_meta_regions(body.get(source)):
-            k = (kind or "").lower()
-            if source == "faceMeta":
-                k = "face"
+            k = "face" if source == "faceMeta" else _meta_object_kind(source, kind)
             if k not in ("person", "face") or not (start_ms <= ts <= end_ms):
                 continue
             key = (tracker, ts, k)
@@ -765,16 +841,11 @@ def count_person_trackers(body: dict[str, Any], start_ms: int, end_ms: int) -> i
 def count_class_trackers(body: dict[str, Any], start_ms: int, end_ms: int) -> dict[str, int]:
     """Distinct tracker IDs per canonical object class within ``start_ms..end_ms``."""
     by_class: dict[str, set[int]] = {}
-    for source in ("thumbnailMeta", "roiMeta", "personMeta", "vehicleMeta"):
+    for source in _INDEX_META_SOURCES:
         for tracker, ts, _coord, kind, _conf in extract_meta_regions(body.get(source)):
             if not (start_ms <= ts <= end_ms):
                 continue
-            k = (kind or "").strip().lower()
-            if not k:
-                if source == "personMeta":
-                    k = "person"
-                elif source == "vehicleMeta":
-                    k = "vehicle"
+            k = _meta_object_kind(source, kind)
             if k in _SNAPSHOT_TYPES:
                 by_class.setdefault(k, set()).add(tracker)
     return {cls: len(ids) for cls, ids in by_class.items()}
@@ -801,12 +872,7 @@ def _collect_extra_context_regions(
         for _tracker, ts, coord, kind, conf in extract_meta_regions(body.get(source)):
             if not (clip_start <= ts <= clip_end):
                 continue
-            k = (kind or "").strip().lower()
-            if not k:
-                if source == "vehicleMeta":
-                    k = "vehicle"
-                elif source == "personMeta":
-                    k = "person"
+            k = _meta_object_kind(source, kind)
             if k not in _SNAPSHOT_TYPES:
                 continue
             if existing_by_class[k] >= max_per_class:
@@ -3008,33 +3074,104 @@ class WorkerService:
                     raise RuntimeError(f"ffmpeg frame extract failed: {stderr.decode('utf-8', 'ignore')[:200]}")
         raise RuntimeError("ffmpeg produced no frame")
 
-    def _select_index_targets(
+    def _rank_index_candidates(
         self, body: dict[str, Any], start_ms: int, end_ms: int
-    ) -> list[tuple[int, int, tuple[float, float, float, float], str | None, str, float]]:
-        """Choose up to max_objects_per_event regions to embed for Find Anything."""
-        limit = self.config.embeddings.max_objects_per_event
+    ) -> tuple[
+        list[tuple[int, int, tuple[float, float, float, float], str | None]],
+        list[tuple[int, int, tuple[float, float, float, float], str]],
+    ]:
+        """Rank existing thumbnailMeta targets and fallback snapshot candidates by confidence."""
         existing: dict[tuple[int, int], tuple[float, tuple[float, float, float, float], str | None]] = {}
+        # Protect matches an existing object by its exact tracker and timestamp. Allow
+        # a small margin at event boundaries while keeping the original metadata clock.
+        earliest = start_ms - _THUMBNAIL_EVENT_TOLERANCE_MS
+        latest = end_ms + _THUMBNAIL_EVENT_TOLERANCE_MS
         for tracker, ts, coord, kind, conf in extract_meta_regions(body.get("thumbnailMeta")):
-            if start_ms <= ts <= end_ms and ((tracker, ts) not in existing or conf > existing[(tracker, ts)][0]):
-                existing[(tracker, ts)] = (conf, _pad_xywh_1000(coord, 0.1), kind)
-        if existing:
-            ranked = sorted(existing.items(), key=lambda item: (-item[1][0], item[0]))
-            return [
-                (tracker, ts, region, kind, "existing", conf)
-                for (tracker, ts), (conf, region, kind) in ranked[:limit]
-            ]
+            if earliest <= ts <= latest and ((tracker, ts) not in existing or conf > existing[(tracker, ts)][0]):
+                existing[(tracker, ts)] = (
+                    conf, _pad_xywh_1000(coord), _meta_object_kind("thumbnailMeta", kind) or None
+                )
+        existing_ranked = [
+            (tracker, ts, region, kind)
+            for (tracker, ts), (_conf, region, kind) in sorted(
+                existing.items(), key=lambda item: (-item[1][0], item[0])
+            )
+        ]
 
         snapshots: dict[int, tuple[float, int, tuple[float, float, float, float], str]] = {}
-        for source in ("roiMeta", "personMeta", "vehicleMeta"):
+        for source in _INDEX_META_SOURCES[1:]:
             for tracker, ts, coord, kind, conf in extract_meta_regions(body.get(source)):
-                if start_ms <= ts <= end_ms and kind in _SNAPSHOT_TYPES:
+                k = _meta_object_kind(source, kind)
+                if start_ms <= ts <= end_ms and k in _SNAPSHOT_TYPES:
                     if tracker not in snapshots or conf > snapshots[tracker][0]:
-                        snapshots[tracker] = (conf, ts, _pad_xywh_1000(coord, 0.1), kind)
-        ranked_s = sorted(snapshots.items(), key=lambda item: (-item[1][0], item[0]))
-        return [
-            (tracker, ts, region, kind, "snapshot", conf)
-            for tracker, (conf, ts, region, kind) in ranked_s[:limit]
+                        snapshots[tracker] = (conf, ts, _pad_xywh_1000(coord), k)
+        snapshot_ranked = [
+            (tracker, ts, region, kind)
+            for tracker, (_conf, ts, region, kind) in sorted(
+                snapshots.items(), key=lambda item: (-item[1][0], item[0])
+            )
         ]
+        return existing_ranked, snapshot_ranked
+
+    async def _fetch_extra_index_frames(
+        self, base_media_url: str, timestamps: list[int], event_id: str, *, deadline: float
+    ) -> dict[int, bytes]:
+        """Decode out-of-window targets from short exports within ``deadline``."""
+        if not timestamps:
+            return {}
+        if urlsplit(base_media_url).path != _VIDEO_EXPORT_PATH:
+            LOG.warning("Skipping extra index frames event=%s: media URL cannot be sliced", event_id)
+            return {}
+
+        groups: list[list[int]] = []
+        for ts in sorted(timestamps):
+            if not groups or ts - groups[-1][0] > _INDEX_EXPORT_TS_SPAN_MS:
+                groups.append([])
+            groups[-1].append(ts)
+
+        frames: dict[int, bytes] = {}
+        for idx, group in enumerate(groups):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                LOG.warning(
+                    "Skipping remaining %d index slice(s) event=%s: extra-export budget exhausted",
+                    len(groups) - idx, event_id,
+                )
+                break
+            slice_start = max(0, group[0] - _INDEX_EXPORT_MARGIN_MS)
+            slice_end = group[-1] + _INDEX_EXPORT_MARGIN_MS
+            try:
+                url = rewrite_export_to_mp4(base_media_url, window=(slice_start, slice_end))
+                async with asyncio.timeout(min(_INDEX_EXPORT_FETCH_TIMEOUT_S, remaining)):
+                    clip = await self._fetch_bytes(url)
+            except Exception as exc:
+                LOG.warning(
+                    "Skipping index slice event=%s window=%d..%d timestamps=%s: %s",
+                    event_id, slice_start, slice_end, group, _format_exc(exc),
+                )
+                continue
+            lead_s = getattr(clip, "lead_s", 0.0)
+            for ts in group:
+                offset_s = (ts - slice_start) / 1000.0
+                if offset_s + lead_s < -_INDEX_FRAME_MAX_LATE_S:
+                    LOG.warning(
+                        "Skipping late index frame event=%s ts=%d (export starts %.3fs after target)",
+                        event_id, ts, -(offset_s + lead_s),
+                    )
+                    continue
+                frame_remaining = deadline - time.monotonic()
+                if frame_remaining <= 0:
+                    LOG.warning(
+                        "Skipping index frame event=%s ts=%d: extra-export budget exhausted",
+                        event_id, ts,
+                    )
+                    break
+                try:
+                    async with asyncio.timeout(frame_remaining):
+                        frames[ts] = await self._extract_frame(clip, offset_s)
+                except Exception as exc:
+                    LOG.warning("Skipping index frame event=%s ts=%d: %s", event_id, ts, _format_exc(exc))
+        return frames
 
     async def _post_ram_callback(
         self,
@@ -3436,10 +3573,11 @@ class WorkerService:
             self.config.caption_window_ms,
         )
         clip_start, clip_end = window if window is not None else (start_ms, end_ms)
+        if LOG.isEnabledFor(logging.DEBUG):
+            _log_index_metadata(job, start_ms, end_ms, window)
 
-        media_url = rewrite_export_to_mp4(
-            self._resolve_controller_url(str(body["reqUrl"])), window=window
-        )
+        base_media_url = self._resolve_controller_url(str(body["reqUrl"]))
+        media_url = rewrite_export_to_mp4(base_media_url, window=window)
         mp4_bytes = await self._fetch_bytes(media_url)
 
         # Decode chronological keyframes for VLM description (bracket single keyMoment for motion)
@@ -3458,34 +3596,102 @@ class WorkerService:
 
         # Precompute CLIP crop embeddings before VLM so they can both corroborate
         # cross-camera context and be reused verbatim for Find Anything indexing.
-        targets: list[tuple[int, int, tuple[float, float, float, float], str | None, str, float]] = []
-        by_ts: dict[int, list[tuple[int, tuple[float, float, float, float], str | None, str, float]]] = {}
+        targets: list[tuple[int, int, tuple[float, float, float, float], str | None]] = []
+        by_ts: dict[int, list[tuple[int, tuple[float, float, float, float], str | None]]] = {}
         clip_vectors_by_ts: dict[int, list[list[float]]] = {}
         query_embeddings: list[tuple[str | None, list[float]]] = []
         wildlife_by_crop: dict[tuple[int, int], WildlifeResult] = {}
+        extra_wildlife_by_crop: dict[tuple[int, int], WildlifeResult] = {}
         scene_wildlife = None
         clip_embed_ms = 0
+        clip_backend = self.config.embeddings.backend.lower() == "clip"
+        snapshot_mode = False
+        extra_frames: dict[int, bytes] = {}
+
+        async def index_frame(ts: int) -> bytes | None:
+            # Keep the caption/recognition cache scoped to its original media window.
+            if not clip_start <= ts <= clip_end:
+                return extra_frames.get(ts)
+            if ts not in frame_cache:
+                frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000.0)
+            return frame_cache[ts]
 
         if self.config.embeddings.enabled:
-            targets = self._select_index_targets(body, clip_start, clip_end)
-            for tracker, ts, region, kind, mode, conf in targets:
-                by_ts.setdefault(ts, []).append((tracker, region, kind, mode, conf))
+            index_limit = max(0, self.config.embeddings.max_objects_per_event)
+            existing_candidates, snapshot_candidates = self._rank_index_candidates(body, start_ms, end_ms)
+            # Keep optional out-of-window exports bounded so the main caption callback keeps headroom.
+            extra_budget = min(
+                _INDEX_EXPORT_TOTAL_TIMEOUT_S,
+                max(0.0, job.deadline - time.monotonic() - _INDEX_EXPORT_HEADROOM_S),
+            )
+            extra_deadline = time.monotonic() + extra_budget
 
-            if self.config.embeddings.backend.lower() == "clip":
+            async def resolve_candidates(
+                candidates: Sequence[tuple[int, int, tuple[float, float, float, float], str | None]],
+                mode: str,
+            ) -> tuple[list[tuple[int, int, tuple[float, float, float, float], str | None]], dict[int, bytes]]:
+                if not candidates or index_limit == 0:
+                    return [], {}
+                primary = list(candidates[:index_limit])
+                reserve = list(candidates[index_limit:])
+                if not (clip_backend or mode == "snapshot"):
+                    return primary, {}
+                out_ts = sorted({ts for _, ts, _, _ in primary if not clip_start <= ts <= clip_end})
+                fetched = await self._fetch_extra_index_frames(
+                    base_media_url, out_ts, event_id, deadline=extra_deadline
+                )
+                kept = [t for t in primary if clip_start <= t[1] <= clip_end or t[1] in fetched]
+                if len(kept) < index_limit and reserve:
+                    for cand in reserve:
+                        if clip_start <= cand[1] <= clip_end or cand[1] in fetched:
+                            kept.append(cand)
+                            if len(kept) >= index_limit:
+                                break
+                return kept, fetched
+
+            active_candidates: Sequence[tuple[int, int, tuple[float, float, float, float], str | None]] = (
+                existing_candidates
+            )
+            targets, extra_frames = await resolve_candidates(existing_candidates, "existing")
+            if not targets and index_limit > 0 and snapshot_candidates:
+                snapshot_mode = True
+                active_candidates = snapshot_candidates
+                targets, extra_frames = await resolve_candidates(snapshot_candidates, "snapshot")
+            for tracker, ts, region, kind in targets:
+                by_ts.setdefault(ts, []).append((tracker, region, kind))
+            extra_frames = {ts: frame for ts, frame in extra_frames.items() if ts in by_ts}
+            if LOG.isEnabledFor(logging.DEBUG):
+                if len(active_candidates) > index_limit:
+                    LOG.debug(
+                        "recognizeKeyFrames indexing event=%s cam=%s capped=%d max_objects_per_event=%d",
+                        event_id, camera_id, len(active_candidates) - index_limit, index_limit,
+                    )
+                mode_label = "snapshot" if snapshot_mode else "existing"
+                LOG.debug(
+                    "recognizeKeyFrames indexing event=%s cam=%s selected=%s outside_window=%d",
+                    event_id, camera_id, [(tr, ts, kind, mode_label) for tr, ts, _, kind in targets],
+                    sum(not clip_start <= ts <= clip_end for _, ts, _, _ in targets),
+                )
+
+            if clip_backend:
                 t_clip_start = time.monotonic()
                 timestamped_queries: list[tuple[int, str | None, list[float]]] = []
                 existing_by_class: Counter[str] = Counter()
                 existing_ts_by_class: dict[str, set[int]] = {}
                 for ts, objs in sorted(by_ts.items()):
-                    if ts not in frame_cache:
-                        frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000.0)
-                    vectors = await self.embedder.embed_image_crops(frame_cache[ts], [o[1] for o in objs])
+                    frame = await index_frame(ts)
+                    if frame is None:
+                        continue
+                    vectors = await self.embedder.embed_image_crops(frame, [o[1] for o in objs])
                     clip_vectors_by_ts[ts] = vectors
-                    for (tracker, region, kind, _mode, _conf), vec in zip(objs, vectors, strict=True):
+                    for (tracker, region, kind), vec in zip(objs, vectors, strict=True):
                         usable_region = _is_usable_context_region(region)
                         if (kind or "").lower() == "animal" and len(vec) == CLIP_DIM and usable_region:
                             if match := await self._classify_animal(vec):
-                                wildlife_by_crop[tracker, ts] = match
+                                if clip_start <= ts <= clip_end:
+                                    wildlife_by_crop[tracker, ts] = match
+                                else:
+                                    extra_wildlife_by_crop[tracker, ts] = match
                         if usable_region:
                             timestamped_queries.append((ts, kind, vec))
                             if kind:
@@ -3512,7 +3718,7 @@ class WorkerService:
                 # Indexing may select only person/vehicle thumbnails in a mixed event.
                 # Use the best remaining animal ROI, or the scene if Protect sent only a trigger.
                 fallback_animal = False
-                if not any((t[3] or "").lower() == "animal" for t in targets):
+                if not any(t[3] == "animal" and t[1] in clip_vectors_by_ts for t in targets):
                     animal_roi = max(
                         (r for source in ("thumbnailMeta", "roiMeta")
                          for r in extract_meta_regions(body.get(source))
@@ -3530,7 +3736,7 @@ class WorkerService:
                     else:
                         fallback_animal = "animal" in (body.get("smartDetectTypes") or [])
                 needs_context = (
-                    not targets
+                    not clip_vectors_by_ts
                     and not query_embeddings
                     and self.config.vision.cross_camera_context_seconds > 0
                 )
@@ -3545,7 +3751,7 @@ class WorkerService:
 
         # Local face recognition on full-resolution frames: Protect's best person thumbnails
         # first (usually the clearest face), then the VLM motion frames.
-        person_target_ts = [ts for _tr, ts, _r, kind, _m, _c in targets if (kind or "").lower() == "person"]
+        person_target_ts = [ts for _tr, ts, _r, kind in targets if kind == "person"]
         face_result = await self._scan_faces(
             body,
             frame_cache,
@@ -3579,8 +3785,15 @@ class WorkerService:
             face_result.identities if face_result else [],
             self._plate_identities(plate_result),
         )
-        class_trackers = count_class_trackers(body, clip_start, clip_end)
-        person_trackers = count_person_trackers(body, clip_start, clip_end)
+        # Context can now include crops beyond the main clip (including boundary thumbnails),
+        # so count every tracker across that span before propagating an identity.
+        if extra_frames:
+            tracker_start = min(start_ms, *extra_frames)
+            tracker_end = max(end_ms, *extra_frames)
+        else:
+            tracker_start, tracker_end = clip_start, clip_end
+        class_trackers = count_class_trackers(body, tracker_start, tracker_end)
+        person_trackers = count_person_trackers(body, tracker_start, tracker_end)
         has_unknown_face = bool(face_result and face_result.unknown_quality_faces)
         # Only unambiguous single-person events may seed cross-camera person identity propagation.
         person_identities = [i for i in direct_identities if i.kind == "person"]
@@ -3599,6 +3812,7 @@ class WorkerService:
         vlm_result = VisionResult(description="", tags=[], attributes={})
         t_vlm_start = time.monotonic()
         wildlife_by_crop, clip_wildlife = consolidate_wildlife_crops(wildlife_by_crop, scene_wildlife)
+        extra_wildlife_by_crop, extra_wildlife_species = consolidate_wildlife_crops(extra_wildlife_by_crop)
         trigger_objects = extract_trigger_objects(body)
         if clip_wildlife:
             if "animal" not in trigger_objects:
@@ -3865,8 +4079,12 @@ class WorkerService:
                 list(reconciled_wildlife.overridden_clip),
                 list(reconciled_wildlife.vlm_species) or ["(none)"],
             )
-        wildlife_species = reconciled_wildlife.species
-        wildlife_by_crop = reconciled_wildlife.by_crop
+        wildlife_species = dict(reconciled_wildlife.species)
+        for species, match in extra_wildlife_species.items():
+            prev = wildlife_species.get(species)
+            if prev is None or match.confidence > prev.confidence:
+                wildlife_species[species] = match
+        wildlife_by_crop = {**reconciled_wildlife.by_crop, **extra_wildlife_by_crop}
 
         # Map VLM output onto Protect's 5,375-tag ramTags vocabulary
         # An explicitly empty scene can still mention "person" in a negation or carry a person ROI.
@@ -3892,41 +4110,52 @@ class WorkerService:
             key_moment_tags.append({"keyMomentMs": primary_key_moment_ms, "tags": scene_ram_tags})
 
         if self.config.embeddings.enabled and targets:
-            distinct_kinds = {t[3].lower() for t in targets if t[3]}
+            distinct_kinds = {t[3] for t in targets if t[3]}
             if wildlife_species:
                 distinct_kinds.add("animal")
             single_class_scene = len(distinct_kinds) <= 1
 
+            text_vec: list[float] | None = None
             for ts, objs in sorted(by_ts.items()):
-                if ts not in frame_cache:
-                    frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000.0)
-                frame = frame_cache[ts]
+                snapshot_frame = None
+                if snapshot_mode:
+                    snapshot_frame = await index_frame(ts)
+                    if snapshot_frame is None:
+                        continue
 
-                if self.config.embeddings.backend.lower() == "clip":
+                if clip_backend:
+                    if ts not in clip_vectors_by_ts:
+                        continue
                     vectors = clip_vectors_by_ts[ts]
                 else:
-                    text_vec = await self.embedder.embed_text(
-                        vlm_result.description or " ".join(vlm_result.tags) or "motion"
-                    )
+                    if text_vec is None:
+                        text_vec = await self.embedder.embed_text(
+                            vlm_result.description or " ".join(vlm_result.tags) or "motion"
+                        )
                     vectors = [text_vec for _ in objs]
 
+                in_caption_window = clip_start <= ts <= clip_end
                 pil_frame: Image.Image | None = None
-                for (tracker, region, kind, mode, _conf), vec in zip(objs, vectors, strict=True):
+                for (tracker, region, kind), vec in zip(objs, vectors, strict=True):
                     emb = [round(v, 6) for v in vec]
-                    obj_attrs = _filter_attributes_for_object(vlm_result.attributes, kind)
+                    obj_attrs = (
+                        _filter_attributes_for_object(vlm_result.attributes, kind)
+                        if in_caption_window
+                        else {}
+                    )
                     obj_tags = self.vocab.map_event_tags(
                         exclude_tags=exclude_tags,
-                        candidate_tags=vlm_result.tags if single_class_scene else None,
+                        candidate_tags=vlm_result.tags if (in_caption_window and single_class_scene) else None,
                         attributes=obj_attrs,
-                        description=vlm_result.description if single_class_scene else "",
+                        description=vlm_result.description if (in_caption_window and single_class_scene) else "",
                         object_class=kind,
                         mine_description=description_is_english,
                     )
                     if match := wildlife_by_crop.get((tracker, ts)):
                         _add_wildlife_tags(obj_tags, match)
-                    elif (kind or "").lower() == "animal" and len(wildlife_species) == 1:
+                    elif in_caption_window and (kind or "").lower() == "animal" and len(wildlife_species) == 1:
                         _add_wildlife_tags(obj_tags, next(iter(wildlife_species.values())))
-                    if mode == "existing":
+                    if not snapshot_mode:
                         thumbnail_tags.append(
                             {
                                 "keyMomentMs": ts,
@@ -3938,7 +4167,8 @@ class WorkerService:
                         )
                     else:
                         if pil_frame is None:
-                            pil_frame = Image.open(BytesIO(frame)).convert("RGB")
+                            assert snapshot_frame is not None
+                            pil_frame = Image.open(BytesIO(snapshot_frame)).convert("RGB")
                         w, h = pil_frame.size
                         crop = pil_frame.crop(
                             (
@@ -4040,6 +4270,8 @@ class WorkerService:
         else:
             callback = self._post_ram_callback(job.res_url, ram_payload, images=snapshot_images)
         delivered = await self._deliver_event_caption(job, callback)
+        if LOG.isEnabledFor(logging.DEBUG):
+            _log_index_callback(job, ram_payload, delivered)
         if not delivered:
             indexed_objects = 0
         elif "lpr" in extra_parts:
@@ -4100,8 +4332,12 @@ class WorkerService:
         started = time.monotonic()
         body = job.payload
         camera_id = str(body["camera"])
+        event_id = str(body["event"])
         start_ms = int(body.get("start") or body.get("keyMoment") or 0)
         end_ms = int(body.get("end") or start_ms)
+        if LOG.isEnabledFor(logging.DEBUG):
+            _log_index_metadata(job, start_ms, end_ms)
+            LOG.debug("describeImage indexing event=%s cam=%s selected=[] (caption only)", event_id, camera_id)
         img_bytes = await self._fetch_bytes(self._resolve_controller_url(str(body["reqUrl"])))
         query_embeddings: list[tuple[str | None, list[float]]] = []
         if (
@@ -4111,7 +4347,6 @@ class WorkerService:
         ):
             [full_vec] = await self.embedder.embed_image_crops(img_bytes, [(0.0, 0.0, 1.0, 1.0)])
             query_embeddings.append((None, full_vec))
-        event_id = str(body["event"])
         face_result = (
             await self._scan_faces_images([img_bytes]) if event_may_contain_people(body) else None
         )
@@ -4260,6 +4495,8 @@ class WorkerService:
         delivered = await self._deliver_event_caption(
             job, self._post_ram_callback(job.res_url, payload)
         )
+        if LOG.isEnabledFor(logging.DEBUG):
+            _log_index_callback(job, payload, delivered)
         self.caption_count += 1
         self.caption_total_ms += elapsed_ms
         self.last_caption_ms = elapsed_ms
