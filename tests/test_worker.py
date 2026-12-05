@@ -12,6 +12,7 @@ import pytest
 from PIL import Image
 
 from keystone.config import Config
+from keystone.face import Identity
 from keystone.history import HistoryStore
 from keystone.history_query import HistoryQuery, query_history
 from keystone.ram_tags import RamTagVocabulary
@@ -29,10 +30,11 @@ VECTOR = [1.0] + [0.0] * 767
 
 
 @pytest.fixture
-def worker(tmp_path):
+def worker(tmp_path, request):
     config = Config(state_dir=tmp_path)
     config.controller.host = "controller.local"
     config.vision.max_frames = 1
+    config.vision.max_concurrency = getattr(request, "param", config.vision.max_concurrency)
     service = WorkerService(
         config,
         SimpleNamespace(mac="abc"),
@@ -1115,6 +1117,18 @@ def caption_request(event, ram_type="video"):
     }
 
 
+def on_demand_request(event="manual"):
+    return {
+        "command": "RequestAI",
+        "payload": {
+            "targetUri": ":7968/on_demand_inference",
+            "timeoutMs": 15_000,
+            "resUrl": "/result",
+            "payload": {"cameraId": "cam", "eventId": event, "videoUrl": "/export"},
+        },
+    }
+
+
 @pytest.fixture
 async def worker_clock(monkeypatch):
     # Advance admission and asyncio's timeout clock together, keeping real I/O responsive.
@@ -1124,6 +1138,68 @@ async def worker_clock(monkeypatch):
     monkeypatch.setattr(loop, "time", lambda: real_time() + clock.elapsed)
     monkeypatch.setattr("keystone.worker.time", SimpleNamespace(monotonic=loop.time, time=time.time))
     return clock
+
+
+async def test_on_demand_admission_logs_timeout(worker, caplog):
+    with caplog.at_level(logging.INFO, logger="keystone.worker"):
+        await worker.submit(on_demand_request())
+
+    assert "Admitted on_demand (camera=cam event=manual queue=1) timeout=15.0s" in caplog.text
+
+
+async def test_on_demand_success_logs_phase_timings(worker, worker_clock, caplog):
+    async def fetch_media(_url):
+        worker_clock.elapsed += 0.3
+        return b"media"
+
+    async def describe(*args, **kwargs):
+        worker_clock.elapsed += 8.1
+        return VisionResult(description="Motion in the yard.")
+
+    async def callback(*args, **kwargs):
+        worker_clock.elapsed += 0.1
+
+    worker._fetch_bytes.side_effect = fetch_media
+    worker.vision.describe.side_effect = describe
+    worker._post_json_callback.side_effect = callback
+
+    with caplog.at_level(logging.INFO, logger="keystone.worker"):
+        await worker.submit(on_demand_request())
+        worker_clock.elapsed = 1
+        async with running(worker):
+            await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert (worker.completed, worker.failed) == (1, 0)
+    assert (
+        "On-demand AI Summary event=manual cam=cam in 8.5s: 'Motion in the yard.' "
+        "(timeout=15.0s queued=1.0s media=0.3s vlm_wait=0.0s inference=8.1s callback=0.1s)"
+    ) in caplog.text
+
+
+async def test_on_demand_timeout_logs_in_progress_vlm_wait(worker, worker_clock, caplog):
+    frame_ready = asyncio.Event()
+
+    async def extract_frame(*args):
+        worker_clock.elapsed = 3.6
+        frame_ready.set()
+        return b"frame"
+
+    worker._extract_frame.side_effect = extract_frame
+    async with worker._vlm_gate.caption("cam-busy", "busy"), running(worker):
+        await worker.submit(on_demand_request())
+        await asyncio.wait_for(frame_ready.wait(), 1)
+        worker_clock.elapsed = 15.01
+        await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert (worker.completed, worker.failed) == (0, 1)
+    assert worker.caption_last_error == "on_demand (camera=cam): TimeoutError"
+    worker.vision.describe.assert_not_awaited()
+    worker._post_json_callback.assert_not_awaited()
+    assert (
+        "Job on_demand failed (camera=cam event=manual): TimeoutError after 15.0s "
+        "(timeout=15.0s queued=0.0s media=3.6s vlm_wait=11.4s+ (in progress) "
+        "inference=skipped callback=skipped)"
+    ) in caplog.text
 
 
 @pytest.mark.parametrize("retain", [True, False])
@@ -1203,6 +1279,19 @@ async def test_expired_on_demand_summary_keeps_its_deadline(worker):
     worker.vision.describe.assert_not_awaited()
 
 
+async def test_expired_on_demand_summary_logs_queue_time(worker, worker_clock, caplog):
+    await worker.submit(on_demand_request())
+    worker_clock.elapsed = 16
+    with caplog.at_level(logging.WARNING, logger="keystone.worker"):
+        async with running(worker):
+            await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert (
+        "Dropping expired on_demand job (camera=cam event=manual) "
+        "(timeout=15.0s queued=16.0s media=skipped"
+    ) in caplog.text
+
+
 @pytest.mark.parametrize("ram_type", ["image", "videoWithRecognition"])
 async def test_expired_caption_without_vision_keeps_original_deadline(worker, ram_type):
     worker.vision.enabled = False
@@ -1217,7 +1306,7 @@ async def test_expired_caption_without_vision_keeps_original_deadline(worker, ra
     worker._post_ram_callback.assert_not_awaited()
 
 
-async def test_on_demand_summary_gets_next_vision_slot_during_caption_burst(worker, worker_clock):
+async def test_on_demand_preempts_caption_during_caption_burst(worker, worker_clock):
     started = asyncio.Queue()
     finish = asyncio.Queue()
 
@@ -1236,19 +1325,11 @@ async def test_on_demand_summary_gets_next_vision_slot_during_caption_burst(work
         finish.put_nowait(None)
         assert await asyncio.wait_for(started.get(), 1) == "caption"
         worker_clock.elapsed = 135
-        await worker.submit({
-            "command": "RequestAI",
-            "payload": {
-                "targetUri": ":7968/on_demand_inference",
-                "resUrl": "/result",
-                "timeoutMs": 10_000,
-                "payload": {"event": "manual", "reqUrl": "/export"},
-            },
-        })
-        await asyncio.sleep(0)
+        await worker.submit(on_demand_request())
+        assert await asyncio.wait_for(started.get(), 1) == "summary"
         worker_clock.elapsed = 140
         finish.put_nowait(None)
-        assert await asyncio.wait_for(started.get(), 1) == "summary"
+        assert await asyncio.wait_for(started.get(), 1) == "caption"
         worker_clock.elapsed = 143
         finish.put_nowait(None)
         assert await asyncio.wait_for(started.get(), 1) == "caption"
@@ -1258,8 +1339,237 @@ async def test_on_demand_summary_gets_next_vision_slot_during_caption_burst(work
 
     assert (worker.completed, worker.failed) == (4, 0)
     assert [item["eventId"] for item in reversed(worker.recent_activity)] == [
-        "first", "second", "manual", "third",
+        "first", "manual", "second", "third",
     ]
+
+
+@pytest.mark.parametrize("ram_type", ["video", "image"])
+async def test_on_demand_preempts_and_retries_caption(worker, caplog, ram_type):
+    caption_started = asyncio.Event()
+    caption_stopped = asyncio.Event()
+    active = 0
+
+    async def describe(*args, summary_only=False, **kwargs):
+        nonlocal active
+        active += 1
+        try:
+            assert active == 1
+            if summary_only:
+                assert caption_stopped.is_set()
+                return VisionResult(description="Requested summary.")
+            if not caption_started.is_set():
+                caption_started.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    caption_stopped.set()
+            return VisionResult(description="Retried caption.")
+        finally:
+            active -= 1
+
+    worker.vision.describe.side_effect = describe
+    with caplog.at_level(logging.INFO, logger="keystone.worker"):
+        async with running(worker):
+            await worker.submit(caption_request("automatic", ram_type))
+            await asyncio.wait_for(caption_started.wait(), 1)
+            await worker.submit(on_demand_request())
+            await asyncio.wait_for(worker._queue.join(), 1)
+
+    first, summary, retry = worker.vision.describe.await_args_list
+    assert first == retry and summary.kwargs["summary_only"]
+    worker._post_json_callback.assert_awaited_once_with(
+        "https://controller.local:7444/result", {"description": "Requested summary."}
+    )
+    worker._post_ram_callback.assert_awaited_once()
+    assert worker._post_ram_callback.await_args.args[1]["description"] == "Retried caption."
+    assert [item["eventId"] for item in reversed(worker.recent_activity)] == ["manual", "automatic"]
+    assert caplog.text.count(
+        "Paused caption event=automatic cam=cam-automatic for on-demand summary event=manual"
+    ) == 1
+
+
+async def test_on_demand_jobs_keep_fifo_order_without_preempting_each_other(worker):
+    inference_started = asyncio.Event()
+    finish_inference = asyncio.Event()
+
+    async def describe(*args, **kwargs):
+        assert kwargs["summary_only"]
+        if not inference_started.is_set():
+            inference_started.set()
+            await finish_inference.wait()
+        return VisionResult(description="Requested summary.")
+
+    worker.vision.describe.side_effect = describe
+    async with running(worker):
+        await worker.submit(on_demand_request("first"))
+        await asyncio.wait_for(inference_started.wait(), 1)
+        await worker.submit(on_demand_request("second"))
+        await worker.submit(on_demand_request("third"))
+        await asyncio.sleep(0)
+        assert worker.vision.describe.await_count == 1
+        finish_inference.set()
+        await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert [item["eventId"] for item in reversed(worker.recent_activity)] == [
+        "first", "second", "third",
+    ]
+    assert worker._post_json_callback.await_count == worker.vision.describe.await_count == 3
+
+
+async def test_on_demand_waits_until_caption_reaches_describe(worker):
+    scanning = asyncio.Event()
+    finish_scan = asyncio.Event()
+    summary_frame_ready = asyncio.Event()
+
+    async def scan_caption(*args, **kwargs):
+        scanning.set()
+        await finish_scan.wait()
+
+    async def scan_summary(*args):
+        summary_frame_ready.set()
+
+    async def describe(*args, summary_only=False, **kwargs):
+        if not summary_only and worker.vision.describe.await_count == 1:
+            await asyncio.Future()
+        return VisionResult(description="Motion in the yard.")
+
+    worker.faces = SimpleNamespace(
+        ready=True,
+        gallery=SimpleNamespace(names=[], mentioned_names=lambda _: set(), redact_names=lambda text: text),
+    )
+    worker._scan_faces = AsyncMock(return_value=None)
+    worker._scan_faces_for_vehicle_propagation = scan_caption
+    worker._scan_faces_images = scan_summary
+    worker._find_identity_propagation_with_origin = lambda **kwargs: (Identity("Alex", "propagated"), 0, 0.0)
+    worker.vision.describe.side_effect = describe
+    async with running(worker):
+        await worker.submit(caption_request("automatic"))
+        await asyncio.wait_for(scanning.wait(), 1)
+        await worker.submit(on_demand_request())
+        await asyncio.wait_for(summary_frame_ready.wait(), 1)
+        worker.vision.describe.assert_not_awaited()
+        finish_scan.set()
+        await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert (worker.completed, worker.failed) == (2, 0)
+    assert worker.vision.describe.await_count == 3
+
+
+async def test_on_demand_timeout_on_lent_slot_resumes_caption(worker, worker_clock):
+    caption_started = asyncio.Event()
+    summary_started = asyncio.Event()
+
+    async def describe(*args, summary_only=False, **kwargs):
+        if summary_only:
+            summary_started.set()
+            await asyncio.Future()
+        if not caption_started.is_set():
+            caption_started.set()
+            await asyncio.Future()
+        return VisionResult(description="Retried caption.")
+
+    worker.vision.describe.side_effect = describe
+    async with running(worker):
+        await worker.submit(caption_request("automatic"))
+        await asyncio.wait_for(caption_started.wait(), 1)
+        await worker.submit(on_demand_request())
+        await asyncio.wait_for(summary_started.wait(), 1)
+        worker_clock.elapsed = 16
+        await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert (worker.completed, worker.failed) == (1, 1)
+    assert worker.vision.describe.await_count == 3
+    worker._post_json_callback.assert_not_awaited()
+    worker._post_ram_callback.assert_awaited_once()
+
+
+async def test_caption_cancelled_while_parked_keeps_slot_reserved_until_summary_finishes(worker):
+    caption_started = asyncio.Event()
+    summary_started = asyncio.Event()
+    finish_summary = asyncio.Event()
+    active_summary_task = None
+    caption_task = None
+
+    async def fetch_media(_url):
+        nonlocal caption_task
+        if caption_task is None:
+            caption_task = asyncio.current_task()
+        return b"media"
+
+    async def describe(*args, summary_only=False, **kwargs):
+        nonlocal active_summary_task
+        if not summary_only:
+            caption_started.set()
+            await asyncio.Future()
+        assert active_summary_task is None
+        active_summary_task = asyncio.current_task()
+        try:
+            summary_started.set()
+            await finish_summary.wait()
+            return VisionResult(description="Requested summary.")
+        finally:
+            active_summary_task = None
+
+    worker._fetch_bytes.side_effect = fetch_media
+    worker.vision.describe.side_effect = describe
+    async with running(worker):
+        await worker.submit(caption_request("automatic"))
+        await asyncio.wait_for(caption_started.wait(), 1)
+        await worker.submit(on_demand_request("first"))
+        await asyncio.wait_for(summary_started.wait(), 1)
+        assert caption_task is not None
+        caption_task.cancel()
+        await asyncio.gather(caption_task, return_exceptions=True)
+        # Replace the cancelled worker so another job can contend for the loaned slot.
+        worker._tasks.append(asyncio.create_task(worker._worker_loop()))
+        await worker.submit(on_demand_request("second"))
+        await asyncio.sleep(0)
+        assert worker.vision.describe.await_count == 2
+        finish_summary.set()
+        await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert [item["eventId"] for item in reversed(worker.recent_activity)] == ["first", "second"]
+    worker._post_ram_callback.assert_not_awaited()
+    assert worker._post_json_callback.await_count == 2
+
+
+@pytest.mark.parametrize("worker", [2], indirect=True)
+async def test_on_demand_uses_free_slot_then_preempts_newest_caption(worker, caplog):
+    started = asyncio.Queue()
+    finish_captions = asyncio.Event()
+    active = 0
+
+    async def describe(*args, summary_only=False, **kwargs):
+        nonlocal active
+        active += 1
+        try:
+            assert active <= 2
+            started.put_nowait(summary_only)
+            if not summary_only:
+                await finish_captions.wait()
+            return VisionResult(description="Motion in the yard.")
+        finally:
+            active -= 1
+
+    worker.vision.describe.side_effect = describe
+    with caplog.at_level(logging.INFO, logger="keystone.worker"):
+        async with running(worker):
+            await worker.submit(caption_request("older"))
+            assert await asyncio.wait_for(started.get(), 1) is False
+            await worker.submit(on_demand_request("free-slot"))
+            assert await asyncio.wait_for(started.get(), 1) is True
+            await worker.submit(caption_request("newer"))
+            assert await asyncio.wait_for(started.get(), 1) is False
+            await worker.submit(on_demand_request("contention"))
+            assert await asyncio.wait_for(started.get(), 1) is True
+            assert await asyncio.wait_for(started.get(), 1) is False
+            finish_captions.set()
+            await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert (worker.completed, worker.failed) == (4, 0)
+    [pause] = [line for line in caplog.messages if line.startswith("Paused caption")]
+    assert "event=newer cam=cam-newer for on-demand summary event=contention" in pause
+    assert worker._post_json_callback.await_count == worker._post_ram_callback.await_count == 2
 
 
 async def test_waiting_caption_leaves_worker_available_for_speech(worker):

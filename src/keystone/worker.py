@@ -19,8 +19,10 @@ import tempfile
 import time
 import unicodedata
 from collections import Counter, OrderedDict, deque
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -452,6 +454,27 @@ class _QueuedJob:
     res_url: str = field(compare=False)
     admitted_at: float = field(compare=False)
     deadline: float = field(compare=False)
+    timings: dict[str, float] = field(default_factory=dict, compare=False)
+    active_phase: tuple[str, float] | None = field(default=None, compare=False)
+
+    def set_phase(self, phase: str | None) -> float:
+        now = time.monotonic()
+        if self.active_phase is not None:
+            previous, started = self.active_phase
+            self.timings[previous] = now - started
+        self.active_phase = (phase, now) if phase is not None else None
+        return now
+
+    def timing_summary(self, now: float) -> str:
+        parts = [f"timeout={self.deadline - self.admitted_at:.1f}s"]
+        for phase in ("queued", "media", "vlm_wait", "inference", "callback"):
+            if phase in self.timings:
+                parts.append(f"{phase}={self.timings[phase]:.1f}s")
+            elif self.active_phase is not None and phase == self.active_phase[0]:
+                parts.append(f"{phase}={now - self.active_phase[1]:.1f}s+ (in progress)")
+            else:
+                parts.append(f"{phase}=skipped")
+        return " ".join(parts)
 
 
 class _LiveJobQueue(asyncio.PriorityQueue[_QueuedJob]):
@@ -469,6 +492,101 @@ class _LiveJobQueue(asyncio.PriorityQueue[_QueuedJob]):
             self._queue.remove(job)
             heapq.heapify(self._queue)
         return job
+
+
+@dataclass(eq=False)
+class _CaptionVlmSlot:
+    camera: str
+    event: str
+    active: bool = True
+    resume: asyncio.Event | None = None
+
+
+class _VlmGate:
+    """Lend a held caption permit to a summary until its VLM work finishes."""
+
+    def __init__(self, slots: int) -> None:
+        self._sem = asyncio.Semaphore(max(1, slots))
+        self._changed = asyncio.Event()
+        self._summary_turn = asyncio.Lock()
+        self._describing: dict[_CaptionVlmSlot, asyncio.Task[VisionResult]] = {}
+
+    def _release(self) -> None:
+        self._sem.release()
+        self._changed.set()
+
+    @asynccontextmanager
+    async def caption(self, camera: str, event: str) -> AsyncIterator[_CaptionVlmSlot]:
+        await self._sem.acquire()
+        slot = _CaptionVlmSlot(camera, event)
+        try:
+            yield slot
+        finally:
+            slot.active = False
+            # If the summary still owns the permit, its exit will release it.
+            if slot.resume is None or slot.resume.is_set():
+                self._release()
+
+    async def describe_caption(
+        self, slot: _CaptionVlmSlot, describe: Callable[[], Coroutine[Any, Any, VisionResult]]
+    ) -> VisionResult:
+        while True:
+            task = asyncio.create_task(describe())
+            self._describing[slot] = task
+            self._changed.set()
+            try:
+                result = await task
+            except asyncio.CancelledError:
+                # A worker timeout or shutdown still cancels the whole caption.
+                owner = asyncio.current_task()
+                if slot.resume is None or (owner is not None and owner.cancelling()):
+                    raise
+            else:
+                if slot.resume is None:
+                    return result
+            finally:
+                del self._describing[slot]
+            await slot.resume.wait()
+            slot.resume = None
+
+    @asynccontextmanager
+    async def summary(self, event: str) -> AsyncIterator[None]:
+        borrowed = None
+        acquired = False
+        try:
+            # Only acquisition is serialized. Summaries can use separate permits.
+            async with self._summary_turn:
+                while self._sem.locked():
+                    candidate = next((
+                        (slot, task) for slot, task in reversed(self._describing.items())
+                        if slot.resume is None and not task.done() and not task.cancelling()
+                    ), None)
+                    if candidate is not None:
+                        borrowed, task = candidate
+                        borrowed.resume = asyncio.Event()
+                        task.cancel()
+                        LOG.info(
+                            "Paused caption event=%s cam=%s for on-demand summary event=%s; retrying after it",
+                            borrowed.event, borrowed.camera, event,
+                        )
+                        # Wait for request cleanup without forwarding summary cancellation.
+                        await asyncio.wait((task,))
+                        break
+                    # Registrations and permit releases both wake a waiting summary.
+                    self._changed.clear()
+                    await self._changed.wait()
+                else:
+                    await self._sem.acquire()
+                    acquired = True
+            yield
+        finally:
+            if borrowed is not None:
+                assert borrowed.resume is not None
+                borrowed.resume.set()
+                if not borrowed.active:
+                    self._release()
+            elif acquired:
+                self._release()
 
 
 @dataclass(slots=True)
@@ -1381,7 +1499,7 @@ class WorkerService:
         self._seq = itertools.count()
         self._tasks: list[asyncio.Task[None]] = []
         self._session: aiohttp.ClientSession | None = None
-        self._vlm_sem = asyncio.Semaphore(max(1, config.vision.max_concurrency))
+        self._vlm_gate = _VlmGate(config.vision.max_concurrency)
         self._verify_vectors: dict[str, list[float]] | None = None
         self._export_retry_delays: tuple[float, ...] = (0.0, 3.0, 6.0)
 
@@ -2893,11 +3011,12 @@ class WorkerService:
             self._op_counts[job.operation] += 1
             self._queued_by_category[_job_category(job.operation)] += 1
             LOG.info(
-                "Admitted %s (camera=%s event=%s queue=%d)",
+                "Admitted %s (camera=%s event=%s queue=%d) timeout=%.1fs",
                 job.operation,
                 cam_id,
                 evt_id,
                 self._queue.qsize(),
+                job.deadline - job.admitted_at,
             )
         self._work_ready.set()
         return {"status": "queued", "operation": job.operation}
@@ -2986,6 +3105,8 @@ class WorkerService:
     async def _worker_loop(self) -> None:
         while True:
             job, is_retro = await self._next_job()
+            if job.operation == "on_demand":
+                job.timings["queued"] = time.monotonic() - job.admitted_at
             is_caption = job.operation in _CAPTION_OPERATIONS
             if is_caption:
                 self._active_captions += 1
@@ -3014,10 +3135,11 @@ class WorkerService:
                 if remaining <= 1.0:
                     cam_id, evt_id = _job_camera_event(job.payload)
                     LOG.warning(
-                        "Dropping expired %s job (camera=%s event=%s)",
+                        "Dropping expired %s job (camera=%s event=%s)%s",
                         job.operation,
                         cam_id,
                         evt_id,
+                        f" ({job.timing_summary(time.monotonic())})" if job.timings else "",
                     )
                     self.failed += 1
                     if category == "stt":
@@ -3036,13 +3158,17 @@ class WorkerService:
                 if category == "stt":
                     self.stt_failed += 1
                 cam_id, evt_id = _job_camera_event(job.payload)
-                self._record_job_failure(job.operation, cam_id, _format_exc(exc))
+                error = _format_exc(exc)
+                self._record_job_failure(job.operation, cam_id, error)
+                if job.timings:
+                    now = time.monotonic()
+                    error += f" after {now - job.admitted_at:.1f}s ({job.timing_summary(now)})"
                 LOG.warning(
                     "Job %s failed (camera=%s event=%s): %s",
                     job.operation,
                     cam_id,
                     evt_id,
-                    _format_exc(exc),
+                    error,
                 )
             finally:
                 if is_caption:
@@ -3914,7 +4040,7 @@ class WorkerService:
         identities: list[Identity] = list(direct_identities)
 
         # Run VLM for rich description + tags + attributes.
-        # Build context hint and record sightings inside _vlm_sem so back-to-back queued
+        # Build context hint and record sightings inside the VLM gate so back-to-back queued
         # events across cameras immediately see each other's completed descriptions.
         description_is_english = not self.config.vision.localized_description_language
         vlm_result = VisionResult(description="", tags=[], attributes={})
@@ -3942,7 +4068,7 @@ class WorkerService:
             or any((t[3] or "").lower() == "animal" for t in targets)
         )
         if self.vision.enabled:
-            async with self._vlm_sem:
+            async with self._vlm_gate.caption(camera_id, event_id) as slot:
                 hint, matched_episodes = self._build_context_hint_with_episodes(
                     camera_id=camera_id,
                     start_ms=start_ms,
@@ -4027,12 +4153,16 @@ class WorkerService:
                         propagated_vehicle, v_origin_ms, v_origin_rec = found_v
                         prop_vehicle_origin = (v_origin_ms, v_origin_rec)
                         identities = [*identities, propagated_vehicle]
-                vlm_result = await self.vision.describe(
-                    vlm_frames,
-                    frame_offsets_s=vlm_offsets,
-                    hint=hint,
-                    people=[i.prompt_label() for i in identities],
-                    focus_objects=trigger_objects,
+                vlm_result = await self._vlm_gate.describe_caption(
+                    slot,
+                    partial(
+                        self.vision.describe,
+                        vlm_frames,
+                        frame_offsets_s=vlm_offsets,
+                        hint=hint,
+                        people=[i.prompt_label() for i in identities],
+                        focus_objects=trigger_objects,
+                    ),
                 )
                 vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
                 # Drop tentative (low-CLIP cross-view) propagated identities unless the VLM
@@ -4478,7 +4608,7 @@ class WorkerService:
                 if len(person_identities) == 1 and not has_unknown_face
                 else ()
             )
-            async with self._vlm_sem:
+            async with self._vlm_gate.caption(camera_id, event_id) as slot:
                 hint, matched_episodes = self._build_context_hint_with_episodes(
                     camera_id=camera_id,
                     start_ms=start_ms,
@@ -4486,11 +4616,15 @@ class WorkerService:
                     queries=query_embeddings,
                     trigger_objects=trigger_objects,
                 )
-                vlm_result = await self.vision.describe(
-                    [img_bytes],
-                    hint=hint,
-                    people=[i.prompt_label() for i in identities],
-                    focus_objects=trigger_objects,
+                vlm_result = await self._vlm_gate.describe_caption(
+                    slot,
+                    partial(
+                        self.vision.describe,
+                        [img_bytes],
+                        hint=hint,
+                        people=[i.prompt_label() for i in identities],
+                        focus_objects=trigger_objects,
+                    ),
                 )
                 vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
                 cam_label = self._camera_label(camera_id)
@@ -4837,7 +4971,7 @@ class WorkerService:
         )
 
     async def _run_on_demand(self, job: _QueuedJob) -> None:
-        started = time.monotonic()
+        started = job.set_phase("media")
         body = job.payload
         raw_urls: list[str] = []
         if isinstance(body.get("videoUrl"), str) and body["videoUrl"]:
@@ -4909,7 +5043,9 @@ class WorkerService:
             list(self._event_identities.get(evt_id, [])),
             face_result.identities if face_result else [],
         )
-        async with self._vlm_sem:
+        job.set_phase("vlm_wait")
+        async with self._vlm_gate.summary(evt_id):
+            job.set_phase("inference")
             hint = self._build_context_hint(
                 camera_id=cam_id,
                 start_ms=ev_start_ms,
@@ -4923,8 +5059,10 @@ class WorkerService:
                 people=[i.prompt_label() for i in identities],
             )
             vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
+        job.set_phase("callback")
         await self._post_json_callback(job.res_url, {"description": vlm_result.description})
-        elapsed_ms = round((time.monotonic() - started) * 1000)
+        finished = job.set_phase(None)
+        elapsed_ms = round((finished - started) * 1000)
         self.caption_count += 1
         self.caption_total_ms += elapsed_ms
         self.last_caption_ms = elapsed_ms
@@ -4943,12 +5081,13 @@ class WorkerService:
             thumb_jpeg=self._pick_activity_thumb(face_result, None),
         )
         LOG.info(
-            "On-demand AI Summary event=%s cam=%s in %.1fs: %r%s",
+            "On-demand AI Summary event=%s cam=%s in %.1fs: %r%s (%s)",
             evt_id,
             cam_id or "?",
             elapsed_ms / 1000.0,
             vlm_result.description,
             f" identities={[i.name for i in identities]}" if identities else "",
+            job.timing_summary(finished),
         )
 
     async def _run_reverify(self, job: _QueuedJob) -> None:
