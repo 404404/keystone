@@ -31,8 +31,16 @@ _WHITE_Y = ((81 + 16) / 116) ** 3
 _SRGB = np.arange(256, dtype=np.float32) / 255
 _LINEAR = np.where(_SRGB <= 0.04045, _SRGB / 12.92, ((_SRGB + 0.055) / 1.055) ** 2.4)
 
+_VEHICLE_BODY = (0.15, 0.30, 0.85, 0.78)  # excludes windshield and wheels
+_PERSON_TORSO = (0.22, 0.22, 0.78, 0.58)  # excludes head, arms and legs
+_PERSON_LEGS = (0.28, 0.62, 0.72, 0.92)
+_OBJECT_CORE = (0.20, 0.20, 0.80, 0.80)
 
-def _classify(image: Image.Image | np.ndarray, bbox: _Box, band: _Box) -> tuple[str, int] | None:
+
+def _color_labels(
+    image: Image.Image | np.ndarray, bbox: _Box, band: _Box
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Per-pixel color-name indices, HSV value and neutral mask for one band, or None when too small."""
     if isinstance(image, Image.Image):
         w, h = image.size
     elif (
@@ -78,6 +86,14 @@ def _classify(image: Image.Image | np.ndarray, bbox: _Box, band: _Box) -> tuple[
             luminance < _BLACK_Y, _BLACK, np.where(luminance >= _WHITE_Y, _WHITE, _GRAY)
         )
     labels[val <= 40] = _BLACK
+    return labels, val, neutral
+
+
+def _classify(image: Image.Image | np.ndarray, bbox: _Box, band: _Box) -> tuple[str, int] | None:
+    sampled = _color_labels(image, bbox, band)
+    if sampled is None:
+        return None
+    labels, val, neutral = sampled
     # Broad variations in an almost monochrome crop (common under IR illumination)
     # give little evidence of a single surface tone. Uniform neutrals remain eligible.
     if neutral.mean() > 0.95 and np.std(val) > 43:
@@ -92,11 +108,65 @@ def classify_vehicle_color(
     image_rgb_or_pil: Image.Image | np.ndarray, bbox: _Box
 ) -> tuple[str, int] | None:
     """Estimate paint color from the central body band, excluding windshield and wheels."""
-    return _classify(image_rgb_or_pil, bbox, (0.15, 0.30, 0.85, 0.78))
+    return _classify(image_rgb_or_pil, bbox, _VEHICLE_BODY)
 
 
 def classify_person_color(
     image_rgb_or_pil: Image.Image | np.ndarray, bbox: _Box
 ) -> tuple[str, int] | None:
     """Estimate upper clothing color from the torso, excluding head, arms and legs."""
-    return _classify(image_rgb_or_pil, bbox, (0.22, 0.22, 0.78, 0.58))
+    return _classify(image_rgb_or_pil, bbox, _PERSON_TORSO)
+
+
+def _is_monochrome(image: Image.Image | np.ndarray) -> bool:
+    """True when the whole frame lacks color (grayscale or IR), so color cues are unavailable."""
+    if isinstance(image, Image.Image):
+        thumb = np.asarray(image.resize((64, 36), Image.Resampling.NEAREST).convert("RGB"), dtype=np.int16)
+    elif (
+        isinstance(image, np.ndarray)
+        and image.ndim == 3
+        and image.shape[2] == 3
+        and image.dtype == np.uint8
+    ):
+        h, w = image.shape[:2]
+        if h == 0 or w == 0:
+            return True
+        xs = np.linspace(0, w - 1, min(64, w), dtype=int)
+        ys = np.linspace(0, h - 1, min(36, h), dtype=int)
+        thumb = image[ys[:, None], xs].astype(np.int16)
+    else:
+        return True
+    chroma = thumb.max(axis=2) - thumb.min(axis=2)
+    return bool(np.percentile(chroma, 99) <= 12)
+
+
+def appearance_signature(
+    image_rgb_or_pil: Image.Image | np.ndarray, bbox: _Box, object_type: str
+) -> np.ndarray | None:
+    """Color-name shares for the bands that best tell objects of one type apart.
+
+    People get separate torso and leg histograms; other types use their body band. Returns None
+    when the frame is monochrome (infrared) or the box is too small to sample.
+    """
+    if _is_monochrome(image_rgb_or_pil):
+        return None
+    if object_type == "person":
+        bands = (_PERSON_TORSO, _PERSON_LEGS)
+    elif object_type == "vehicle":
+        bands = (_VEHICLE_BODY,)
+    else:
+        bands = (_OBJECT_CORE,)
+    parts = []
+    for band in bands:
+        sampled = _color_labels(image_rgb_or_pil, bbox, band)
+        if sampled is None:
+            return None
+        labels = sampled[0]
+        parts.append(np.bincount(labels, minlength=len(_NAMES)) / labels.size)
+    return np.concatenate(parts)
+
+
+def appearance_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    """Histogram intersection averaged over bands: 1.0 for identical color shares, 0.0 for disjoint."""
+    bands = len(a) // len(_NAMES)
+    return float(np.minimum(a, b).sum() / bands)

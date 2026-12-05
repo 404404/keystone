@@ -329,6 +329,17 @@ def test_loiter_leave_on_disappearance():
     assert leave["loiterZonesStatus"] == {"1": {"status": "leave", "level": 90}}
 
 
+def test_reentry_wait_does_not_extend_a_loiter_alarm():
+    tr = _tracker(loiter_zones=parse_protect_loiter_zones(LOITER_RAW), reentry_ms=25_000)
+    person = _det("person", 0.055, 0.6)  # within the loiter zone, at the left edge
+    events, next_ms = _run(tr, [[person]] * 12, step=500)
+    assert _loiter_events(events)[0]["loiterZonesStatus"]["1"]["status"] == "enter"
+    events, _ = _run(tr, [[]] * 10, t0=next_ms, step=500)
+    (leave,) = [e for e in events if e["edgeType"] == "leave"]
+    assert leave["loiterZonesStatus"] == {"1": {"status": "leave", "level": 90}}
+    assert leave["clockWall"] == next_ms + tr.leave_grace_ms
+
+
 def test_exit_before_trigger_does_not_fire():
     tr = _tracker(loiter_zones=parse_protect_loiter_zones(LOITER_RAW))
     inside = [[_det("person", 0.3 + 0.01 * (i % 2), 0.6)] for i in range(6)]  # 2.5s inside

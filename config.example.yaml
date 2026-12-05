@@ -38,7 +38,12 @@ aiport:
   analyze_max_width: 960            # Analyzer frame width cap (never upscales, min 320); 640 saves CPU on small hosts
   snapshot_max_width: 1920          # Width snapshots are cropped from (never upscales); at or below analyze_max_width (or 0), analyzer frames are used
   confidence_threshold: 0.55        # Minimum YOLOX score (0.55 reduces IR-night foliage/shadow false positives)
-  stationary_timeout_seconds: 12.0  # Suppress parked/stationary objects after this many motionless seconds
+  stationary_timeout_seconds: 12.0  # People and animals that have moved can pause for twice this long
+  # Optional: keep an event open after everything leaves view, for a return in the same colors at the
+  # spot or frame edge it left by. Seconds from last sighting (0 disables, max 60). Try 25 for a path
+  # that passes below the camera. Similar clothes at the same entrance can be grouped together; under
+  # infrared a return starts a new event. This delays finalization of every event that ends this way.
+  reentry_seconds: 0
   # Speech detection (Protect alrmSpeak / EventSmartAudio) with the ~2 MB MIT Silero VAD model.
   # Unlocks Protect's speech detection + native Speech-to-Text for audio-capable paired cameras.
   # Nothing runs (no audio ffmpeg, no model download) until Protect enables speech or audio alarm

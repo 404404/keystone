@@ -337,6 +337,7 @@ class AiPortConfig:
     motion_threshold: float = 1.8
     confidence_threshold: float = 0.55
     leave_grace_seconds: float = 3.5
+    reentry_seconds: float = 0.0
     stationary_timeout_seconds: float = 12.0
     # Speech detection (Protect alrmSpeak / EventSmartAudio) via Silero VAD. Costs nothing until
     # Protect enables speech detection for an audio-capable camera (enableAlrmSpeak=1).
@@ -581,6 +582,10 @@ class Config:
                 f"aiport.snapshot_max_width must be 0 or >= {MIN_ANALYZE_WIDTH} (got {snapshot_width})"
             )
         self.aiport.snapshot_max_width = snapshot_width - (snapshot_width % 2)
+        reentry = float(self.aiport.reentry_seconds)
+        if not 0 <= reentry <= 60:
+            raise ValueError("aiport.reentry_seconds must be between 0 and 60")
+        self.aiport.reentry_seconds = reentry
         self.validate_aiport_audio()
         self.validate_aiport_package()
         self.validate_enhance()
@@ -882,6 +887,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("AIPORT_ADVERTISE_IP", cfg.aiport, "advertise_ip", str),
         ("AIPORT_MGMT_PORT", cfg.aiport, "mgmt_port", int),
         ("AIPORT_DETECTOR_VARIANT", cfg.aiport, "detector_variant", str),
+        ("AIPORT_REENTRY_SECONDS", cfg.aiport, "reentry_seconds", float),
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
         ("AIPORT_CAMERA_CLOCK", cfg.aiport, "camera_clock", str),
         ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),
