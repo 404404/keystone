@@ -104,7 +104,7 @@ def test_unraid_template_variables():
     assert aiport.text == "false"
 
     for target, default in {
-        "PROVIDER": "|auto|openvino|migraphx|cpu",
+        "PROVIDER": "|auto|openvino|cuda|migraphx|cpu",
         "OPENVINO_DEVICE": "",
         "FFMPEG_HWACCEL": "|auto|vaapi|none",
     }.items():

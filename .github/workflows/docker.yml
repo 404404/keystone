@@ -5,7 +5,7 @@ name: Docker
 # pushes :X.Y.Z, :X.Y and :latest. The Release workflow starts this workflow for the
 # tag it creates, because tags pushed with GITHUB_TOKEN don't trigger workflows.
 # Pull requests build the images without pushing.
-# Keystone and Keystone AIO also publish corresponding -intel tags for amd64.
+# Keystone and Keystone AIO also publish corresponding -intel and -cuda tags for amd64.
 #
 # Each platform builds on a native runner, because emulating arm64 with QEMU made the
 # pip install layer about ten times slower. On pushes, each build uploads its image by
@@ -194,3 +194,43 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ env.IMAGE }}-amd64-intel
           cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope={0}-amd64-intel', env.IMAGE) || '' }}
+
+  cuda:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - name: keystone
+            dockerfile: Dockerfile
+          - name: keystone-aio
+            dockerfile: docker/Dockerfile.aio
+    env: *image-env
+
+    steps:
+      - uses: actions/checkout@v4
+      - *check-version
+      - uses: docker/setup-buildx-action@v3
+      - *ghcr-login
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: suffix=-cuda,onlatest=true
+          tags: *tags
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.image.dockerfile }}
+          target: cuda
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ env.IMAGE }}-amd64-cuda
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope={0}-amd64-cuda', env.IMAGE) || '' }}

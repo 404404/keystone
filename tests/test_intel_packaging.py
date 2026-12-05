@@ -12,10 +12,12 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_intel_image_is_opt_in(dockerfile):
     contents = (ROOT / dockerfile).read_text()
     stages = re.findall(r"^FROM (\S+) AS (\S+)$", contents, re.MULTILINE)
-    expected = [("python:3.12-slim-trixie", "runtime")]
-    if dockerfile == "Dockerfile":
-        expected.append(("runtime", "cuda"))
-    assert stages == [*expected, ("runtime", "intel"), ("runtime", "cpu")]
+    assert stages == [
+        ("python:3.12-slim-trixie", "runtime"),
+        ("runtime", "cuda"),
+        ("runtime", "intel"),
+        ("runtime", "cpu"),
+    ]
 
     intel = contents.split("FROM runtime AS intel\n", 1)[1].partition("FROM runtime AS cpu")[0]
     assert "sh /tmp/install-intel.sh" in intel
@@ -35,7 +37,8 @@ def test_intel_install_script_syntax():
     subprocess.run(["sh", "-n", ROOT / "docker/install-intel.sh"], check=True)
 
 
-def test_intel_workflow_builds_only_amd64_and_pushes_only_outside_prs():
+@pytest.mark.parametrize("variant", ["intel", "cuda"])
+def test_gpu_workflow_builds_only_amd64_and_pushes_only_outside_prs(variant):
     workflow = yaml.load((ROOT / ".github/workflows/docker.yml").read_text(), Loader=yaml.BaseLoader)
     assert "pull_request" in workflow["on"]
     images = workflow["jobs"]["image"]["strategy"]["matrix"]
@@ -44,15 +47,15 @@ def test_intel_workflow_builds_only_amd64_and_pushes_only_outside_prs():
         "keystone", "keystone-postgres", "keystone-aio",
     }
 
-    intel = workflow["jobs"]["intel"]
-    assert intel["runs-on"] == "ubuntu-latest"
-    assert {image["name"]: image["dockerfile"] for image in intel["strategy"]["matrix"]["image"]} == {
+    job = workflow["jobs"][variant]
+    assert job["runs-on"] == "ubuntu-latest"
+    assert {image["name"]: image["dockerfile"] for image in job["strategy"]["matrix"]["image"]} == {
         "keystone": "Dockerfile",
         "keystone-aio": "docker/Dockerfile.aio",
     }
-    actions = {step.get("uses"): step["with"] for step in intel["steps"] if "with" in step}
+    actions = {step.get("uses"): step["with"] for step in job["steps"] if "with" in step}
     metadata = actions["docker/metadata-action@v5"]
-    assert metadata["flavor"] == "suffix=-intel,onlatest=true"
+    assert metadata["flavor"] == f"suffix=-{variant},onlatest=true"
     assert metadata["tags"].splitlines() == [
         "type=edge,branch=main",
         "type=semver,pattern={{version}}",
@@ -60,7 +63,21 @@ def test_intel_workflow_builds_only_amd64_and_pushes_only_outside_prs():
         "type=sha",
     ]
     build = actions["docker/build-push-action@v6"]
-    assert build["target"] == "intel"
+    assert build["target"] == variant
     assert build["platforms"] == "linux/amd64"
     assert build["tags"] == "${{ steps.meta.outputs.tags }}"
     assert build["push"] == "${{ github.event_name != 'pull_request' }}"
+    assert build["cache-from"] == f"type=gha,scope=${{{{ env.IMAGE }}}}-amd64-{variant}"
+    assert f"scope={{0}}-amd64-{variant}" in build["cache-to"]
+
+
+@pytest.mark.parametrize("dockerfile", ["Dockerfile", "docker/Dockerfile.aio"])
+def test_cuda_stage_installs_gpu_wheels_and_leaves_provider_choice_to_the_user(dockerfile):
+    contents = (ROOT / dockerfile).read_text()
+    cuda = contents.split("FROM runtime AS cuda\n", 1)[1].partition("\nFROM ")[0]
+    assert "pip uninstall -y onnxruntime" in cuda
+    assert "-r /tmp/cuda-requirements.txt" in cuda
+    assert "ldconfig" in cuda
+    assert "NVIDIA_VISIBLE_DEVICES=all" in cuda
+    # Unraid passes blank template fields, which would hide an image default.
+    assert "KEYSTONE_ACCEL_PROVIDER" not in contents

@@ -51,7 +51,7 @@ def test_prepare_writes_every_copy_of_the_version(tree):
     assert json.loads((tree / release["DEMO_FIXTURE"]).read_text())["status"]["version"] == "9.9.9"
     assert release["release_notes"]("9.9.9", tree) == "Adds a feature. (#1)"
     body = release["release_body"]("9.9.9", tree)
-    assert body.startswith("Adds a feature. (#1)\n\n") and "`:9.9`" in body and "`:9.9.9-intel`" in body
+    assert body.startswith("Adds a feature. (#1)\n\n") and "`:9.9`" in body and "`:9.9.9-intel`" in body and "`:9.9.9-cuda`" in body
     for changelog in (release["CHANGELOG"], release["HA_CHANGELOG"]):
         text = (tree / changelog).read_text()
         assert text.index("## 9.9.9") < text.index(f"## {APP_VERSION}"), changelog

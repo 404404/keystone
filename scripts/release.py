@@ -56,8 +56,9 @@ def release_body(version: str, root: Path = ROOT) -> str:
     return (
         f"{release_notes(version, root)}\n\n"
         "Images for amd64 and arm64: `ghcr.io/seearms/keystone`, `keystone-postgres`, and `keystone-aio`, "
-        f"tagged `:{version}`, `:{minor}`, and `:latest`. Intel GPU variants of `keystone` and `keystone-aio` "
-        f"use the `-intel` suffix, for example `:{version}-intel`."
+        f"tagged `:{version}`, `:{minor}`, and `:latest`. Intel GPU and NVIDIA CUDA variants of `keystone` and "
+        f"`keystone-aio` for amd64 use the `-intel` and `-cuda` suffixes, for example `:{version}-intel` and "
+        f"`:{version}-cuda`."
     )
 
 
