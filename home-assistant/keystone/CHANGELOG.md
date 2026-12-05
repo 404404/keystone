@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.8
+
+- Runs Keystone 0.1.8. The app's version now follows Keystone's releases, so Home Assistant offers an update whenever Keystone releases. Earlier app versions kept the Keystone build they were installed with. See the [Keystone releases](https://github.com/seeARMS/keystone/releases) for the changes since then.
+
 ## 0.1.3
 
 - Uses the host's GPU. Home Assistant blocked the app from `/dev/dri`, so Keystone ran its models on the CPU and decoded AI Port video in software. The dashboard showed that the render node needed read/write access through its owning group, but no Home Assistant setting could grant that.
