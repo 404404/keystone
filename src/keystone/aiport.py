@@ -270,12 +270,20 @@ def build_analyzer_ffmpeg_args(
     videotoolbox_format: str = "nv12",
     snapshot_max_width: int = 0,
     snapshot_fd: int | None = None,
+    stream_width: int = 1920,
+    stream_height: int = 1080,
 ) -> list[str]:
     """Build the AI Port analyzer ffmpeg command (with optional hardware decode).
 
     With ``snapshot_fd``, ffmpeg also writes ``snapshot_max_width`` JPEGs of the same frames to
     that pipe (see ``analyzer_video_filter``); detector JPEGs stay on stdout as the last output.
     """
+    # FFmpeg otherwise starts a thread per core for the decoder, the filter graph and each MJPEG
+    # encoder, which costs hundreds of MB per camera on many-core hosts. The decoder still sees
+    # every frame of the main stream, so software decode of streams above 1080p (1088 is the coded
+    # H.264 height) keeps more threads to stay real time. Hardware decode gains nothing from them.
+    hw_decode = hwaccel_backend == "videotoolbox" or bool(vaapi_device)
+    decode_threads = 2 if hw_decode or stream_width * stream_height <= 1920 * 1088 else 4
     args = [
         ffmpeg_path,
         "-nostdin",
@@ -284,6 +292,12 @@ def build_analyzer_ffmpeg_args(
         "error",
         "-rtsp_transport",
         "tcp",
+        "-threads",
+        str(decode_threads),
+        "-filter_threads",
+        "1",
+        "-filter_complex_threads",
+        "1",
     ]
     filter_hwaccel: str | None = None
     if hwaccel_backend == "videotoolbox":
@@ -315,7 +329,7 @@ def build_analyzer_ffmpeg_args(
         videotoolbox_format=videotoolbox_format,
         snapshot_max_width=snapshot_max_width if snapshot_fd is not None else 0,
     )
-    jpeg_pipe = ["-f", "image2pipe", "-vcodec", "mjpeg"]
+    jpeg_pipe = ["-threads", "1", "-f", "image2pipe", "-vcodec", "mjpeg"]
     args.extend(["-i", stream_url])
     if snapshot_fd is None:
         args.extend(["-an", "-vf", video_filter, "-q:v", "4", *jpeg_pipe, "pipe:1"])
@@ -3024,6 +3038,8 @@ class AiPortService:
                     videotoolbox_format=videotoolbox_format,
                     snapshot_max_width=snapshot_width,
                     snapshot_fd=snapshot_frames.write_fd if snapshot_frames else None,
+                    stream_width=cam.width,
+                    stream_height=cam.height,
                 )
                 if use_camera_clock:
                     camera_clock = CameraClock()

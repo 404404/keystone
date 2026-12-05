@@ -1186,6 +1186,70 @@ def test_build_analyzer_ffmpeg_args_with_and_without_vaapi():
     )
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"snapshot_max_width": 1920, "snapshot_fd": 7},
+        {"vaapi_device": "/dev/dri/renderD128"},
+        {"hwaccel_backend": "videotoolbox"},
+    ],
+)
+def test_analyzer_ffmpeg_caps_decoder_filter_and_encoder_threads(extra):
+    args = build_analyzer_ffmpeg_args(
+        ffmpeg_path="/usr/bin/ffmpeg",
+        stream_url="rtsp://127.0.0.1/stream",
+        detect_fps=1.0,
+        analyze_max_width=960,
+        **extra,
+    )
+    i_idx = args.index("-i")
+    before_input = args[:i_idx]
+    assert before_input[before_input.index("-threads") + 1] == "2"
+    assert before_input[before_input.index("-filter_threads") + 1] == "1"
+    assert before_input[before_input.index("-filter_complex_threads") + 1] == "1"
+    # Each MJPEG output gets its own encoder thread cap right before its format.
+    outputs = args[i_idx:]
+    starts = [i for i, a in enumerate(outputs) if a == "-f"]
+    assert len(starts) == (2 if "snapshot_fd" in extra else 1)
+    for start in starts:
+        assert outputs[start - 2 : start] == ["-threads", "1"]
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "threads"),
+    [(1280, 720, "2"), (1920, 1080, "2"), (1920, 1088, "2"), (2560, 1440, "4"), (3840, 2160, "4")],
+)
+def test_analyzer_ffmpeg_gives_streams_above_1080p_more_decoder_threads(width, height, threads):
+    args = build_analyzer_ffmpeg_args(
+        ffmpeg_path="/usr/bin/ffmpeg",
+        stream_url="rtsp://127.0.0.1/stream",
+        detect_fps=1.0,
+        analyze_max_width=960,
+        stream_width=width,
+        stream_height=height,
+    )
+    before_input = args[: args.index("-i")]
+    assert before_input[before_input.index("-threads") + 1] == threads
+
+
+@pytest.mark.parametrize(
+    "hwaccel", [{"vaapi_device": "/dev/dri/renderD128"}, {"hwaccel_backend": "videotoolbox"}]
+)
+def test_analyzer_ffmpeg_keeps_two_decoder_threads_with_hardware_decode(hwaccel):
+    args = build_analyzer_ffmpeg_args(
+        ffmpeg_path="/usr/bin/ffmpeg",
+        stream_url="rtsp://127.0.0.1/stream",
+        detect_fps=1.0,
+        analyze_max_width=960,
+        stream_width=3840,
+        stream_height=2160,
+        **hwaccel,
+    )
+    before_input = args[: args.index("-i")]
+    assert before_input[before_input.index("-threads") + 1] == "2"
+
+
 class _FakeDetector:
     active_provider = "CPUExecutionProvider"
 

@@ -3682,3 +3682,22 @@ async def test_stop_reports_success_after_retry(
     monkeypatch.setattr(svc, "_clear_camera_pipelines", flaky_cleanup)
     assert await svc.stop() is True
     assert calls == 2
+
+
+@pytest.mark.parametrize(("width", "height", "threads"), [(1920, 1080, "2"), (3840, 2160, "4")])
+async def test_analyzer_loop_passes_camera_size_to_decoder_threads(tmp_path, monkeypatch, width, height, threads):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.ffmpeg_hwaccel = "none"
+    cam.width, cam.height = width, height
+    launched = []
+
+    async def fake_exec(*args, **kwargs):
+        launched.append(args)
+        svc._cameras.clear()
+        raise OSError("test finished")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=10)
+    args = launched[0]
+    assert args[args.index("-threads") + 1] == threads

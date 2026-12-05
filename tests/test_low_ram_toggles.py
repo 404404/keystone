@@ -434,7 +434,7 @@ def test_snapshot_output_keeps_detector_output_last_for_camera_clock():
         snapshot_max_width=1920,
         snapshot_fd=7,
     )
-    jpeg = ["-f", "image2pipe", "-vcodec", "mjpeg"]
+    jpeg = ["-threads", "1", "-f", "image2pipe", "-vcodec", "mjpeg"]
     assert args[args.index("-i") :] == [
         "-i", "rtsp://192.0.2.10/s1",
         "-filter_complex", analyzer_video_filter(1.0, 960, snapshot_max_width=1920),
