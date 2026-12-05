@@ -30,6 +30,8 @@ from .auth import normalize_ip
 from .brand import APP_NAME
 from .history import HistoryStore
 from .history_query import HistoryQuery, query_history
+from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
+from .metrics import render_metrics
 from .peer_networks import parse_peer_network
 
 _SAFE_THUMB_RE = re.compile(r"^data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$")
@@ -336,6 +338,12 @@ def create_status_app(
     async def healthz(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
 
+    async def metrics(_request: web.Request) -> web.Response:
+        return web.Response(
+            text=render_metrics(status_provider()),
+            headers={"Content-Type": METRICS_CONTENT_TYPE, "Cache-Control": "no-store"},
+        )
+
     app.router.add_get("/", index)
     app.router.add_get("/api/status", api_status)
     app.router.add_get("/api/events", api_events)
@@ -343,4 +351,5 @@ def create_status_app(
     if history is not None:
         app.router.add_get("/api/history", api_history)
     app.router.add_get("/healthz", healthz)
+    app.router.add_get("/metrics", metrics)
     return app

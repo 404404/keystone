@@ -2644,6 +2644,8 @@ class WorkerService:
             if self.caption_count
             else 0,
             "lastLatencyMs": self.last_caption_ms,
+            "captionCount": self.caption_count,
+            "captionTotalMs": self.caption_total_ms,
         }
 
     async def start(self) -> None:

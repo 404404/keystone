@@ -217,6 +217,8 @@ For Find Anything search on Protect 7.3+ without Docker Compose, install Postgre
 
 **Status dashboard:** Keystone runs a local status page on `127.0.0.1:8088` (no login). On a headless host, tunnel it with `ssh -L 8088:127.0.0.1:8088 user@192.0.2.50` and open `http://127.0.0.1:8088` — or set `web.bind_host: 0.0.0.0` in `config.yaml` on a trusted LAN.
 
+**Prometheus metrics:** the same port serves `/metrics` in the Prometheus text format: adoption and connection state, queue depth, job and caption counts, caption timing, and local model inference runs and failures. It follows `web.allowed_clients` like the rest of the dashboard.
+
 ## After adopting in Protect
 
 Open **UniFi Protect → UniFi Devices** and adopt the discovered **AI Key**. Initial credentials are `ubnt` / `ubnt` and Protect rotates them automatically on adoption.
