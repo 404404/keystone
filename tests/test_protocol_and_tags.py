@@ -147,6 +147,21 @@ def test_parse_vision_output_variants():
     assert plain.description == "A brown dog walking across the lawn."
 
 
+def test_parse_vision_output_drops_schema_placeholder_tag():
+    # Regression for issue #155: a model that echoes the prompt's own schema example
+    # (`"tags":["lowercase"]`) instead of a real answer must not get "lowercase" saved as a
+    # tag, nor used as the caption through the empty-description fallback.
+    res = parse_vision_output('{"description":"","tags":["lowercase"]}')
+    assert res.tags == []
+    assert res.description == "Motion detected in camera view."
+
+    # A real tag that happens to also be named "lowercase" is just as rare as the placeholder
+    # itself ever being a genuine answer, so it is dropped the same way; other real tags are not.
+    mixed = parse_vision_output('{"description":"","tags":["lowercase","dog"]}')
+    assert mixed.tags == ["dog"]
+    assert mixed.description == "dog"
+
+
 def test_meta_regions_and_mp4_rewrite():
     regions = extract_meta_regions([
         {

@@ -276,7 +276,15 @@ def parse_vision_output(raw_text: str) -> VisionResult:
     desc = str(parsed.get("description") or "").strip()
     desc = " ".join(desc.split())[:300]
     raw_tags = parsed.get("tags") or []
-    tags = [str(t).strip().lower() for t in raw_tags if isinstance(t, str) and t.strip()]
+    # "lowercase" is the schema's own placeholder value (the prompt's example literally shows
+    # `"tags":["lowercase"]`), never a real descriptive tag. A model that echoes the schema back
+    # instead of filling it in must not have that placeholder saved as a tag, nor used below as
+    # the caption when description is also empty.
+    tags = [
+        str(t).strip().lower()
+        for t in raw_tags
+        if isinstance(t, str) and t.strip() and t.strip().lower() != "lowercase"
+    ]
     raw_attrs = parsed.get("attributes")
     attrs = (
         {
