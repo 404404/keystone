@@ -364,7 +364,7 @@ async def test_gate_to_front_yard_to_garage_flows_tesla_and_colin_across_front_t
     - Gate: Colin recognized through windshield (faceMeta + vehicle, no person box).
     - Front Yard: vehicle-only, front matches Gate strongly + turning crop via vehicleMeta.
     - Garage: occluded rear view (sim=0.48 against Front Yard, 0.30 against Gate) + 1 person.
-    Both the chronological white Tesla Model 3 context AND Colin's identity flow into Garage.
+    Both the chronological vehicle appearance and Colin's identity flow into Garage.
     """
     worker, recognizer, _lpr, vision, embedder, notifier, posted = _make_worker(tmp_path)
     assert recognizer is not None
@@ -426,7 +426,8 @@ async def test_gate_to_front_yard_to_garage_flows_tesla_and_colin_across_front_t
     )
     front_call = vision.calls[-1]
     assert 'Related sighting on Gate' in front_call["hint"]
-    assert "white Tesla Model 3" in front_call["hint"]
+    appearance = "vehicle (vehicle color=white, vehicle make=tesla, vehicle type=sedan)"
+    assert appearance in front_call["hint"]
     assert "Colin" not in front_call["hint"]
     assert len(front_call["people"]) == 1 and front_call["people"][0].startswith("Colin (identified on Gate")
     # Front Yard stored BOTH the early front view and the late turning view in the same episode.
@@ -465,7 +466,7 @@ async def test_gate_to_front_yard_to_garage_flows_tesla_and_colin_across_front_t
     # Both Gate AND Front Yard appear chronologically in Garage's prompt!
     assert "Related sightings (chronological):" in garage_call["hint"]
     assert garage_call["hint"].index("Gate (") < garage_call["hint"].index("Front Yard (Nest) (")
-    assert "white Tesla Model 3" in garage_call["hint"]
+    assert garage_call["hint"].count(appearance) == 2
     assert "Colin" not in garage_call["hint"]
     # Colin propagated via the matched vehicle episode, attributed back to Gate.
     assert len(garage_call["people"]) == 1
@@ -521,9 +522,164 @@ async def test_garage_vehicle_only_metadata_still_inherits_timeline_and_driver(t
             thumb_meta=[_roi(3, 1_058_000, [280, 320, 180, 160], "vehicle")],
         )
     )
-    assert "white Tesla Model 3" in vision.calls[-1]["hint"]
+    assert "Related sighting on Gate (55s earlier): vehicle —" in vision.calls[-1]["hint"]
     assert len(vision.calls[-1]["people"]) == 1 and "Colin" in vision.calls[-1]["people"][0]
     assert notifier.calls[-1]["identities"][0]["name"] == "Colin"
+
+
+def test_multiple_vehicle_trackers_omit_event_wide_appearance(tmp_path: Path):
+    worker, *_ = _make_worker(tmp_path, faces_enabled=False)
+    tesla, honda = _vec({0: 1.0}), _vec({1: 1.0})
+    worker._record_sightings(
+        camera_id="cam_gate",
+        start_ms=100_000,
+        end_ms=104_000,
+        description="A white Tesla passes a black Honda.",
+        queries=[("vehicle", tesla), ("vehicle", honda)],
+        attributes={"vehicle_color": "white", "vehicle_make": "tesla"},
+        class_trackers={"vehicle": 2},
+    )
+    hint = worker._build_context_hint(
+        camera_id="cam_garage", start_ms=110_000, end_ms=114_000, queries=[("vehicle", honda)]
+    )
+    assert "Related sighting on Gate" in hint
+    assert ": vehicle —" in hint
+    assert "tesla" not in hint.lower() and "white" not in hint.lower()
+
+
+@pytest.mark.parametrize(
+    ("subjects", "trackers", "query_class", "expected"),
+    [
+        (["vehicle"], {"vehicle": 1}, None, "vehicle (vehicle color=blue, vehicle make=volvo)"),
+        (["vehicle"], {"vehicle": 1}, "person", None),
+        (["animal"], {"animal": 1, "vehicle": 2}, "animal", "animal (species=deer)"),
+        (["animal"], {"animal": 2, "vehicle": 1}, None, "animal"),
+        (["vehicle", "person"], {}, "person", "unclassified subject"),
+    ],
+)
+def test_full_frame_appearance_uses_the_source_subject(tmp_path, subjects, trackers, query_class, expected):
+    worker, *_ = _make_worker(tmp_path, faces_enabled=False)
+    vector = _vec({0: 1.0})
+    worker._record_sightings(
+        camera_id="cam_gate", start_ms=100_000, end_ms=104_000,
+        description="Something passes the gate.", queries=[(None, vector)],
+        subjects=subjects, class_trackers=trackers, animals=["deer"],
+        attributes={"vehicle_color": "blue", "vehicle_make": "Volvo", "clothing": "black jacket"},
+    )
+    hint = worker._find_cross_camera_context(
+        camera_id="cam_garage", start_ms=110_000, end_ms=114_000, queries=[(query_class, vector)]
+    )
+    if expected is None:
+        assert hint == ""
+    else:
+        assert f": {expected} —" in hint
+
+
+@pytest.mark.parametrize(
+    ("subject", "key", "raw", "expected"),
+    [
+        ("vehicle", "vehicle_make", "Volvo", "volvo"),
+        ("vehicle", "vehicle_type", "Motorbike", "motorbike"),
+        ("vehicle", "vehicle_color", "Teal", "teal"),
+        ("person", "clothing", "teal cardigan", "teal cardigan"),
+        ("vehicle", "vehicle_make", "Škoda", "škoda"),
+        ("vehicle", "vehicle_make", "Mercedes-Benz", "mercedes-benz"),
+        ("vehicle", "vehicle_color", "navy blue", "navy blue"),
+        ("person", "clothing", "black gloves", "black gloves"),
+        ("person", "clothing", "bad value, black jacket, FedEx cap", "black jacket"),
+        ("person", "clothing", "Rose, black jacket", "black jacket"),
+        ("person", "clothing", "not an item " * 10 + ", black jacket", "black jacket"),
+        ("person", "accessories", "helmet", "helmet"),
+        ("vehicle", "vehicle_type", "walking", ""),
+        ("vehicle", "vehicle_type", "Ford", ""),
+        ("vehicle", "vehicle_make", "walking", ""),
+        ("person", "clothing", "black Volvo", ""),
+        ("person", "clothing", "rōse", ""),
+        ("person", "accessories", "parking lot", ""),
+        ("person", "accessories", "FedEx cap", ""),
+        ("person", "clothing", "Cardigan walks past camera", ""),
+        ("vehicle", "vehicle_make", "ORANGE", ""),
+        ("vehicle", "vehicle_make", "Rose", ""),
+        ("vehicle", "vehicle_color", "cardigan", ""),
+    ],
+)
+def test_hint_uses_shared_labels_and_excludes_carriers_and_names(tmp_path, subject, key, raw, expected):
+    worker, *_ = _make_worker(tmp_path, faces_enabled=False)
+    queries = [(subject, _vec({0: 1.0}))]
+    description = "A person carrying a helmet crosses the parking lot."
+    if subject == "vehicle":
+        description = f"A {raw} sedan passes." if key == "vehicle_make" else "A vehicle passes."
+    worker._record_sightings(
+        camera_id="cam_gate", start_ms=100_000, end_ms=104_000,
+        description=description, queries=queries,
+        attributes={key: raw, "carrier": "Orange"}, identities=("Rose",), subjects=[subject],
+    )
+    hint = worker._build_context_hint(
+        camera_id="cam_garage", start_ms=110_000, end_ms=114_000, queries=queries,
+    )
+    assert "Related sighting on Gate" in hint
+    label = key.replace("_", " ") + "="
+    if expected:
+        assert f"({label}{expected})" in hint
+    else:
+        assert label not in hint
+
+
+def test_mixed_sightings_share_only_bounded_appearance_in_caption_hint(tmp_path: Path):
+    worker, *_ = _make_worker(tmp_path, faces_enabled=False)
+    vehicle = _vec({0: 1.0})
+    person = _vec({1: 1.0})
+    conflicting_caption = "A blue FedEx van turns left and parks by the gate."
+    worker._record_sightings(
+        camera_id="cam_gate",
+        start_ms=100_000,
+        end_ms=104_000,
+        description=conflicting_caption,
+        queries=[("vehicle", vehicle)],
+        attributes={
+            "vehicle_make": "FedEx",
+            "vehicle_type": " DELIVERY   VAN ",
+            "vehicle_color": " Blue ",
+            "carrier": "FedEx",
+            "clothing": "red jacket",
+        },
+        subjects=["vehicle"],
+    )
+    worker._record_sightings(
+        camera_id="cam_front",
+        start_ms=110_000,
+        end_ms=114_000,
+        description="A person pulls a package out of a shopping bag.",
+        queries=[("person", person)],
+        attributes={
+            "clothing": "Blue   jacket, BLACK jeans",
+            "accessories": "Alice's backpack, 8ABC123",
+            "carrier": "Amazon",
+            "vehicle_color": "red",
+        },
+        identities=("Alice",),
+        subjects=["person"],
+    )
+    hint = worker._build_context_hint(
+        camera_id="cam_garage",
+        start_ms=125_000,
+        end_ms=129_000,
+        queries=[("vehicle", vehicle), ("person", _cos_vec(0.50, base_axis=1, ortho_axis=2))],
+    )
+
+    assert hint.startswith("Camera layout (Garage): Interior garage facing bay door.")
+    assert (
+        "Related sightings (chronological): Gate (25s earlier): vehicle "
+        "(vehicle color=blue, vehicle type=delivery van); Front Yard (Nest) (15s earlier): "
+        "person (clothing=blue jacket, black jeans)" in hint
+    )
+    for excluded in ("fedex", "amazon", "pulls a package", "turns left", "alice", "8abc123", "red"):
+        assert excluded not in hint.lower()
+
+    # Matching and delivery bridging can still use the source metadata.
+    gate = worker._recent_sightings[0]
+    assert gate.description == conflicting_caption
+    assert gate.attributes["vehicle_make"] == gate.attributes["carrier"] == "FedEx"
 
 
 # ---------------------------------------------------------------------------
@@ -765,14 +921,18 @@ async def test_animal_context_flows_across_three_cameras_into_ir_night_view(tmp_
     ir_coyote = _cos_vec(0.42, base_axis=0, ortho_axis=2)
 
     embedder.by_camera["cam_gate"] = [day_coyote]
-    vision.script.append(VisionResult(description="Brown coyote trots past driveway gate.", tags=["coyote", "animal"]))
+    vision.script.append(VisionResult(
+        description="Brown coyote trots past driveway gate.", tags=["coyote", "animal"], animals=["coyote"]
+    ))
     embedder.current_camera = "cam_gate"
     await worker._run_recognize_keyframes(
         _job("cam_gate", "ev1", 2_000_000, thumb_meta=[_roi(1, 2_003_000, [200, 400, 160, 140], "animal")])
     )
 
     embedder.by_camera["cam_front"] = [front_coyote]
-    vision.script.append(VisionResult(description="Brown coyote crosses front lawn toward side yard.", tags=["coyote", "animal"]))
+    vision.script.append(VisionResult(
+        description="Brown coyote crosses front lawn toward side yard.", tags=["coyote", "animal"], animals=["coyote"]
+    ))
     embedder.current_camera = "cam_front"
     await worker._run_recognize_keyframes(
         _job("cam_front", "ev2", 2_020_000, thumb_meta=[_roi(2, 2_023_000, [250, 400, 150, 130], "animal")])
@@ -788,8 +948,8 @@ async def test_animal_context_flows_across_three_cameras_into_ir_night_view(tmp_
     hint = vision.calls[-1]["hint"]
     assert "Related sightings (chronological):" in hint
     assert hint.index("Gate (") < hint.index("Front Yard (Nest) (")
-    assert "Brown coyote trots past driveway gate." in hint
-    assert "Brown coyote crosses front lawn toward side yard." in hint
+    assert hint.count("animal (species=coyote)") == 2
+    assert "Brown coyote" not in hint
 
 
 async def test_person_with_dog_propagates_to_person_plus_dog_but_not_dog_alone(tmp_path: Path):
@@ -806,7 +966,7 @@ async def test_person_with_dog_propagates_to_person_plus_dog_but_not_dog_alone(t
     recognizer.script = [_face_result("Colin"), _face_result()]
     embedder.by_camera["cam_front"] = [person_front, dog_vec]
     vision.script.append(
-        VisionResult(description="Colin walks a golden retriever down the driveway.", tags=["person", "dog"])
+        VisionResult(description="Colin walks a golden retriever down the driveway.", tags=["person", "dog"], animals=["dog"])
     )
     embedder.current_camera = "cam_front"
     await worker._run_recognize_keyframes(
@@ -824,7 +984,7 @@ async def test_person_with_dog_propagates_to_person_plus_dog_but_not_dog_alone(t
     # Backyard: person from behind + golden retriever -> Colin propagates via animal!
     embedder.by_camera["cam_back"] = [person_back, dog_side]
     vision.script.append(
-        VisionResult(description="Colin walks golden retriever across backyard lawn.", tags=["person", "dog"])
+        VisionResult(description="Colin walks golden retriever across backyard lawn.", tags=["person", "dog"], animals=["dog"])
     )
     embedder.current_camera = "cam_back"
     await worker._run_recognize_keyframes(
@@ -854,7 +1014,7 @@ async def test_person_with_dog_propagates_to_person_plus_dog_but_not_dog_alone(t
             thumb_meta=[_roi(5, 3_048_000, [300, 360, 180, 160], "animal")],
         )
     )
-    assert "golden retriever" in vision.calls[-1]["hint"].lower()
+    assert "animal (species=dog)" in vision.calls[-1]["hint"]
     assert vision.calls[-1]["people"] == []
     assert notifier.calls[-1]["identities"] == []
 
@@ -903,7 +1063,8 @@ async def test_delivery_van_bridges_to_courier_and_porch_package(tmp_path: Path)
             ],
         )
     )
-    assert "Brown UPS delivery van stops at driveway gate." in vision.calls[-1]["hint"]
+    assert "vehicle (vehicle color=brown, vehicle type=van)" in vision.calls[-1]["hint"]
+    assert "UPS" not in vision.calls[-1]["hint"]
 
     # 3. Front Door: top-down package drop -> sees Gate (UPS van) AND Front Yard chronologically!
     embedder.by_camera["cam_door"] = [_cos_vec(0.75, base_axis=2, ortho_axis=5), _cos_vec(0.72, base_axis=4, ortho_axis=6)]
@@ -925,7 +1086,8 @@ async def test_delivery_van_bridges_to_courier_and_porch_package(tmp_path: Path)
     door_hint = vision.calls[-1]["hint"]
     assert "Related sightings (chronological):" in door_hint
     assert door_hint.index("Gate (") < door_hint.index("Front Yard (Nest) (")
-    assert "Brown UPS delivery van" in door_hint
+    assert "vehicle (vehicle color=brown, vehicle type=van)" in door_hint
+    assert "ups" not in door_hint.lower()
 
 
 async def test_lpr_vehicle_identity_propagates_to_matching_vehicle_but_never_to_person_only_camera(
@@ -1011,14 +1173,15 @@ async def test_temporal_cross_camera_context_works_when_clip_is_disabled(tmp_pat
     await worker._run_recognize_keyframes(
         _job("cam_garage", "ev2", 6_035_000, thumb_meta=[_roi(2, 6_038_000, [280, 320, 180, 160], "vehicle")])
     )
-    assert 'Related sighting on Gate (35s earlier): "White Tesla Model 3 turns through gate."' in vision.calls[-1]["hint"]
+    assert "Related sighting on Gate (35s earlier): vehicle —" in vision.calls[-1]["hint"]
+    assert "White Tesla" not in vision.calls[-1]["hint"]
 
     # Unrelated class (animal) on Backyard must NOT receive Gate's vehicle sighting
     vision.script.append(VisionResult(description="Cat crosses patio.", tags=["cat", "animal"]))
     await worker._run_recognize_keyframes(
         _job("cam_back", "ev3", 6_045_000, thumb_meta=[_roi(3, 6_048_000, [300, 300, 120, 120], "animal")])
     )
-    assert "White Tesla" not in vision.calls[-1]["hint"]
+    assert "Related sighting" not in vision.calls[-1]["hint"]
 
 
 async def test_person_multiview_late_crop_propagates_when_early_front_crop_differs(tmp_path: Path):
