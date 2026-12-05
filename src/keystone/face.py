@@ -23,6 +23,7 @@ import logging
 import math
 import os
 import re
+import tempfile
 import threading
 import time
 import urllib.request
@@ -31,6 +32,7 @@ from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
+from itertools import batched
 from pathlib import Path
 from typing import Any
 
@@ -62,18 +64,24 @@ ARCFACE_TEMPLATE = np.array(
 )
 
 _INSIGHTFACE_RELEASE = "https://github.com/deepinsight/insightface/releases/download/v0.7"
+_OPENCV_ZOO_MODELS = (
+    "https://media.githubusercontent.com/media/opencv/opencv_zoo/"
+    "48b10fa505aeb51fbd127fc60a5c660040e823b7/models"
+)
 
 
 @dataclass(frozen=True)
 class FaceModelSpec:
-    """A single ONNX file inside an official InsightFace model-pack zip."""
+    """An ONNX file from an InsightFace pack or directly from the pinned OpenCV Zoo."""
 
-    pack: str
+    pack: str | None
     member: str
     sha256: str
 
     @property
     def url(self) -> str:
+        if self.pack is None:
+            return f"{_OPENCV_ZOO_MODELS}/{self.member}"
         return f"{_INSIGHTFACE_RELEASE}/{self.pack}.zip"
 
     @property
@@ -92,6 +100,11 @@ DETECTOR_MODELS: dict[str, FaceModelSpec] = {
         "det_500m.onnx",
         "5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a",
     ),
+    "yunet": FaceModelSpec(
+        None,
+        "face_detection_yunet/face_detection_yunet_2023mar.onnx",
+        "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+    ),
 }
 
 RECOGNIZER_MODELS: dict[str, FaceModelSpec] = {
@@ -104,6 +117,11 @@ RECOGNIZER_MODELS: dict[str, FaceModelSpec] = {
         "buffalo_sc",
         "w600k_mbf.onnx",
         "9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f",
+    ),
+    "sface": FaceModelSpec(
+        None,
+        "face_recognition_sface/face_recognition_sface_2021dec.onnx",
+        "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
     ),
 }
 
@@ -669,18 +687,27 @@ def _sha256_file(path: Path) -> str:
 
 
 def ensure_face_model(spec: FaceModelSpec, model_dir: Path, *, auto_download: bool) -> Path:
-    """Return a verified local path for ``spec``, downloading the pack zip if allowed."""
+    """Return a verified local path for ``spec``, downloading the selected model if allowed."""
     target = model_dir / spec.filename
     if target.is_file():
         digest = _sha256_file(target)
         if digest == spec.sha256:
             return target
         LOG.warning("Face model %s has unexpected SHA-256 %s; re-fetching", target, digest)
-        target.unlink()
     if not auto_download:
         raise FileNotFoundError(f"Missing face model {target} (faces.auto_download is false)")
 
     model_dir.mkdir(parents=True, exist_ok=True)
+    if spec.pack is None:
+        from .embedder import _download_file
+
+        # Standalone devices can share the model directory. Give each download its own staging path.
+        with tempfile.TemporaryDirectory(dir=model_dir) as staging:
+            downloaded = Path(staging) / spec.filename
+            _download_file(spec.url, downloaded, expected_sha256=spec.sha256)
+            downloaded.replace(target)
+        return target
+
     zip_path = model_dir / f".{spec.pack}.zip.part"
     LOG.info("Downloading face model pack %s -> %s", spec.url, model_dir)
     req = urllib.request.Request(spec.url, headers={"User-Agent": USER_AGENT})
@@ -692,12 +719,13 @@ def ensure_face_model(spec: FaceModelSpec, model_dir: Path, *, auto_download: bo
                     break
                 out.write(chunk)
         with zipfile.ZipFile(zip_path) as zf:
-            wanted = [
-                s
-                for s in (*DETECTOR_MODELS.values(), *RECOGNIZER_MODELS.values())
-                if s.pack == spec.pack
+            wanted = [spec] + [
+                other for other in (*DETECTOR_MODELS.values(), *RECOGNIZER_MODELS.values())
+                if other.pack == spec.pack and other != spec
             ]
             names = set(zf.namelist())
+            if spec.member not in names:
+                raise FileNotFoundError(f"{spec.member} not found in {spec.pack}.zip")
             for other in wanted:
                 if other.member not in names:
                     continue
@@ -720,8 +748,6 @@ def ensure_face_model(spec: FaceModelSpec, model_dir: Path, *, auto_download: bo
                 tmp.replace(dest)
     finally:
         zip_path.unlink(missing_ok=True)
-    if not target.is_file():
-        raise FileNotFoundError(f"{spec.member} not found in {spec.pack}.zip")
     return target
 
 
@@ -822,6 +848,62 @@ class ScrfdDetector:
         return results
 
 
+class YuNetDetector:
+    """Decode score, box and five landmarks at strides 8, 16, 32 (FaceDetectorYN)."""
+
+    _STRIDES = (8, 16, 32)
+
+    def __init__(self, session: Any, *, input_size: int) -> None:
+        inp = session.get_inputs()[0]
+        if list(inp.shape) != [1, 3, input_size, input_size]:
+            raise ValueError(f"faces.det_size={input_size} is incompatible with YuNet {inp.shape}")
+        self.size = input_size
+        self.input = inp.name
+        self.session = session
+        self.outputs = [f"{head}_{s}" for s in self._STRIDES for head in ("cls", "obj", "bbox", "kps")]
+        if set(self.outputs) != {output.name for output in session.get_outputs()}:
+            raise ValueError("Expected YuNet score, box, and landmark outputs at strides 8, 16, and 32")
+
+    def detect(
+        self, image: Image.Image, *, score_threshold: float = 0.5, max_upscale: float = 4.0
+    ) -> list[tuple[np.ndarray, float, np.ndarray]]:
+        w, h = image.size
+        if min(w, h) < 8:
+            return []
+        scale = min(self.size / max(w, h), max_upscale)
+        nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+        resized = np.asarray(image.resize((nw, nh), Image.Resampling.BILINEAR))
+        # OpenCV blobFromImage consumes unscaled BGR, padding the bottom / right with zeros.
+        blob = np.zeros((1, 3, self.size, self.size), np.float32)
+        blob[0, :, :nh, :nw] = resized[:, :, ::-1].transpose(2, 0, 1)
+        outputs = self.session.run(self.outputs, {self.input: blob})
+        scores, boxes, landmarks = [], [], []
+        for stride, (cls, obj, box, kps) in zip(self._STRIDES, batched(outputs, 4), strict=True):
+            confidence = np.sqrt(np.clip(cls.ravel(), 0, 1) * np.clip(obj.ravel(), 0, 1))
+            keep = np.flatnonzero(confidence >= score_threshold)
+            if not keep.size:
+                continue
+            row, col = np.divmod(keep, self.size // stride)
+            grid = np.column_stack((col, row))
+            box = box.reshape(-1, 4)[keep]
+            centers = (grid + box[:, :2]) * stride
+            half_sizes = np.exp(box[:, 2:]) * (stride / 2)
+            boxes.append(np.column_stack((centers - half_sizes, centers + half_sizes)))
+            landmarks.append((grid[:, None, :] + kps.reshape(-1, 5, 2)[keep]) * stride)
+            scores.append(confidence[keep])
+        if not scores:
+            return []
+        scores = np.concatenate(scores)
+        boxes = np.concatenate(boxes) * np.array([w / nw, h / nh] * 2)
+        landmarks = np.concatenate(landmarks) * np.array([w / nw, h / nh])
+        detections = []
+        for i in _nms(boxes, scores, 0.3):
+            box = np.clip(boxes[i], 0, [w, h, w, h])
+            if min(box[2:] - box[:2]) >= 2:
+                detections.append((box, float(scores[i]), landmarks[i]))
+        return detections
+
+
 # --------------------------------------------------------------------------------------
 # ArcFace embedder
 # --------------------------------------------------------------------------------------
@@ -856,6 +938,33 @@ class ArcFaceEmbedder:
         return emb / norms
 
 
+class SFaceEmbedder:
+    """OpenCV FaceRecognizerSF input and cosine metric in Keystone's 512-float wire format."""
+
+    def __init__(self, session: Any) -> None:
+        inp, out = session.get_inputs()[0], session.get_outputs()[0]
+        if list(inp.shape) != [1, 3, ALIGNED_FACE_SIZE, ALIGNED_FACE_SIZE] or list(out.shape) != [1, 128]:
+            raise ValueError(f"Unexpected SFace graph {inp.shape} -> {out.shape}")
+        self.input, self.output = inp.name, out.name
+        self.session = session
+
+    def embed(self, faces: Sequence[Image.Image]) -> np.ndarray:
+        result = np.zeros((len(faces), FACE_EMBED_DIM), np.float32)
+        for index, face in enumerate(faces):
+            # Keystone align_face uses the same five-point 112x112 template as OpenCV.
+            # SFace normalizes pixels inside the ONNX graph. Input is raw RGB, 0..255.
+            rgb = np.asarray(face.convert("RGB"), dtype=np.float32)
+            blob = np.ascontiguousarray(rgb.transpose(2, 0, 1)[None])
+            vector = self.session.run([self.output], {self.input: blob})[0].reshape(128)
+            norm = np.linalg.norm(vector)
+            if not np.isfinite(norm) or norm <= 0:
+                raise ValueError("Invalid SFace embedding norm")
+            # Fixed zero extension is an isometry for SFace cosine and L2 distances.
+            # This model space is distinct from InsightFace / Ubiquiti embeddings.
+            result[index, :128] = vector / norm
+        return result
+
+
 # --------------------------------------------------------------------------------------
 # Analyzer (detect -> align -> quality -> embed)
 # --------------------------------------------------------------------------------------
@@ -879,8 +988,8 @@ class FaceAnalyzer:
         self.config = config
         self.acceleration = acceleration
         self.model_dir = Path(config.model_dir)
-        self.detector: ScrfdDetector | None = None
-        self.embedder: ArcFaceEmbedder | None = None
+        self.detector: ScrfdDetector | YuNetDetector | None = None
+        self.embedder: ArcFaceEmbedder | SFaceEmbedder | None = None
         self._load_lock = threading.Lock()
 
     @property
@@ -921,7 +1030,7 @@ class FaceAnalyzer:
                     allow_migraphx=True,
                     allow_openvino=True,
                     # Both SCRFD exports benefited at Keystone's 640px input size.
-                    allow_coreml=self.config.det_size == 640,
+                    allow_coreml=self.config.detector != "yunet" and self.config.det_size == 640,
                     label=f"face:{self.config.detector}",
                 )
                 rec_sess, _ = create_onnx_session(
@@ -937,8 +1046,11 @@ class FaceAnalyzer:
             else:
                 det_sess = _ort_session(det_path, threads)
                 rec_sess = _ort_session(rec_path, threads)
-            self.detector = ScrfdDetector(det_sess, input_size=self.config.det_size)
-            self.embedder = ArcFaceEmbedder(rec_sess)
+            detector = YuNetDetector if self.config.detector == "yunet" else ScrfdDetector
+            embedder = SFaceEmbedder if self.config.recognizer == "sface" else ArcFaceEmbedder
+            self.detector, self.embedder = (
+                detector(det_sess, input_size=self.config.det_size), embedder(rec_sess),
+            )
             LOG.info(
                 "Loaded face models %s (%s) + %s (%s) from %s (threads=%d)",
                 self.config.detector,

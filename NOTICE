@@ -70,6 +70,11 @@ Upstream code attribution & third-party model acknowledgments:
   repository. YAMNet's 521-class AudioSet ontology and class names
   (https://research.google.com/audioset/, Google LLC) are licensed under CC-BY-4.0
   (Creative Commons Attribution 4.0 International).
+- Optional OpenCV Zoo face models are YuNet (MIT) and SFace (Apache-2.0).
+  Keystone downloads the ONNX weights from opencv/opencv_zoo at
+  48b10fa505aeb51fbd127fc60a5c660040e823b7 and verifies their SHA-256.
+  The model authors' license texts are in models/face_detection_yunet/LICENSE
+  and models/face_recognition_sface/LICENSE at https://github.com/opencv/opencv_zoo.
 - Optional local face recognition uses InsightFace SCRFD (det_2.5g / det_500m)
   and ArcFace (w600k_r50 / w600k_mbf) ONNX weights from the official
   deepinsight/insightface v0.7 release

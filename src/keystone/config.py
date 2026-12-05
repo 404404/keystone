@@ -199,14 +199,14 @@ class EmbeddingsConfig:
 
 @dataclass
 class FacesConfig:
-    """Local face recognition (SCRFD + 512-dim ArcFace) against a known-faces gallery."""
+    """Local face detection and recognition against a known-faces gallery."""
 
     enabled: bool = False
     gallery_dir: str = ""  # Defaults to <state_dir>/faces (<gallery_dir>/<Person Name>/*.jpg)
     model_dir: str = ""  # Defaults to <state_dir>/models/face
     auto_download: bool = True
-    detector: str = "scrfd_2.5g"  # scrfd_2.5g | scrfd_500m
-    recognizer: str = "w600k_r50"  # w600k_r50 (accurate) | w600k_mbf (lightweight)
+    detector: str = "scrfd_2.5g"  # scrfd_2.5g | scrfd_500m | yunet
+    recognizer: str = "w600k_r50"  # w600k_r50 | w600k_mbf | sface
     threads: int = 2
     det_size: int = 640
     min_det_score: float = 0.6
