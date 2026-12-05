@@ -423,13 +423,13 @@ async def vision_server(request) -> AsyncIterator[tuple[VisionClient, list[Reply
     ("language", "localized"),
     [("", False), ("English", False), ("en", False), ("  ENGLISH\t", False), ("  French ", True)],
 )
-async def test_description_language_system_prompt(
+async def test_description_language_prompts(
     openai_server, custom_prompt, summary_only, base_prompt, language, localized,
 ):
     client, _, payloads = openai_server
     client.config.language = language
     client.config.custom_prompt = custom_prompt
-    await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=summary_only)
+    await client.describe([_jpeg((32, 32), (0, 0, 0))], hint="Loading bay", summary_only=summary_only)
 
     suffix = ""
     if localized:
@@ -440,6 +440,13 @@ async def test_description_language_system_prompt(
                 "and attribute values in lowercase English."
             )
     assert payloads[0]["messages"][0]["content"] == base_prompt + suffix
+    user_text = payloads[0]["messages"][1]["content"][0]["text"]
+    _, context, instruction = user_text.partition("\nContext: Loading bay")
+    assert context
+    if localized and not summary_only:
+        assert "in French" in instruction and "lowercase English" in instruction
+    else:
+        assert instruction == ""
 
 
 @pytest.mark.parametrize("status", [400, 422])

@@ -593,6 +593,12 @@ class VisionClient:
             user_prompt += f"\n{focus_line}"
         if hint.strip():
             user_prompt += f"\nContext: {hint.strip()}"
+        if language and not summary_only:
+            user_prompt += (
+                f"\nFirst describe the scene in one natural sentence in {language} for the viewer. "
+                'Put that sentence in "description". Then switch to lowercase English '
+                'for the search metadata, including "tags".'
+            )
 
         provider = self.config.provider.lower()
         if provider == "ollama":
