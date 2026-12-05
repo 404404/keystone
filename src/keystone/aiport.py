@@ -90,6 +90,9 @@ from .tls import (
 from .worker import ACTIVITY_MAX_ITEMS, append_activity
 
 LOG = logging.getLogger(__name__)
+
+# Protect's RTSPS restream port (same stream tokens as its plain RTSP restream on 7447).
+PROTECT_RTSPS_PORT = 7441
 CAMERA_NAME_REFRESH_SECONDS = 300
 
 
@@ -1750,6 +1753,8 @@ class AiPortService:
 
         Instead of a ``streamUrl``, Protect sends its own RTSP restream of the camera as
         ``ip``, ``port`` (7447) and ``uri`` (the stream token); otherwise it is the ONVIF path.
+        With ``aiport.restream_tls`` the same token is pulled from Protect's RTSPS restream
+        on 7441, so the camera video is encrypted between Protect and Keystone.
         """
         keys = ("ip", "port", "uri")
         source = {k: payload[k] for k in keys} if all(payload.get(k) for k in keys) else None
@@ -1757,7 +1762,11 @@ class AiPortService:
             host = str(source["ip"])
             if ":" in host:
                 host = f"[{host}]"
-            payload = {**payload, "streamUrl": f"rtsp://{host}:{source['port']}/{source['uri']}"}
+            if self.config.aiport.restream_tls:
+                scheme, port = "rtsps", PROTECT_RTSPS_PORT
+            else:
+                scheme, port = "rtsp", source["port"]
+            payload = {**payload, "streamUrl": f"{scheme}://{host}:{port}/{source['uri']}"}
         reply = await self._handle_onvif_stream_control(payload)
         cam = self._cameras.get(str(payload.get("deviceID") or "").strip().upper())
         if cam is not None and source:

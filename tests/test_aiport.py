@@ -37,7 +37,7 @@ from keystone.aiport_flv import (
     parse_flv_destination,
     redact_credentials,
 )
-from keystone.config import Config
+from keystone.config import Config, load_config
 from keystone.discovery import build_discovery_response, parse_discovery_query
 from keystone.lpr import PlateDetection
 from keystone.tls import (
@@ -2601,6 +2601,50 @@ async def test_ui_stream_control_pairs_unifi_camera_from_protect_restream(
     )
     assert reply == {"status": "error", "description": "missing streamUrl"}
     assert "AABBCCDDEE11" not in svc._cameras
+
+
+@pytest.mark.parametrize(
+    ("ip", "expected"),
+    [
+        ("192.0.2.1", "rtsps://192.0.2.1:7441/streamtoken"),
+        ("2001:db8::1", "rtsps://[2001:db8::1]:7441/streamtoken"),
+    ],
+)
+async def test_ui_stream_control_restream_tls_pulls_protect_rtsps(
+    tmp_path: Path, monkeypatch, ip: str, expected: str
+):
+    """aiport.restream_tls pulls the same stream token from Protect's RTSPS restream on 7441."""
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.aiport.restream_tls = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    monkeypatch.setattr(svc, "_ensure_analyzer", lambda cam: None)
+    monkeypatch.setattr(svc, "_sync_audio_vad", AsyncMock())
+    monkeypatch.setattr(svc, "_emit_camera_ready", AsyncMock())
+
+    pair = {"streaming": True, "ip": ip, "port": "7447", "uri": "streamtoken", "deviceID": "aabbccddeeff"}
+    reply = await svc._dispatch_rpc("UiStreamControl", pair)
+    assert reply == {"status": "started", "usedPoints": 3}
+    assert svc._cameras["AABBCCDDEEFF"].stream_url == expected
+
+    # Protect's own restream details are still reported back unchanged.
+    (entry,) = (await svc._dispatch_rpc("GetStreamList", {}))["list"]
+    assert (entry["type"], entry["port"], entry["uri"]) == ("ui", "7447", "streamtoken")
+
+    # ONVIF cameras keep the URL Protect sent.
+    await svc._dispatch_rpc(
+        "OnvifStreamControl",
+        {"deviceID": "112233445566", "streaming": True, "streamUrl": "rtsp://192.0.2.2/live"},
+    )
+    assert svc._cameras["112233445566"].stream_url == "rtsp://192.0.2.2/live"
+
+
+def test_aiport_restream_tls_defaults_off_and_env_override(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("KEYSTONE_STATE_DIR", str(tmp_path / "state"))
+    assert load_config().aiport.restream_tls is False
+    monkeypatch.setenv("KEYSTONE_AIPORT_RESTREAM_TLS", "true")
+    assert load_config().aiport.restream_tls is True
 
 
 async def test_aiport_accepts_launchd_socket(tmp_path, monkeypatch):

@@ -321,6 +321,9 @@ class AiPortConfig:
     advertise_ip: str = ""  # Optional dedicated LAN IP advertised to Protect (defaults to device.advertise_ip)
     mgmt_port: int = 443
     mgmt_use_tls: bool = True
+    # Pull paired UniFi cameras (UiStreamControl) from Protect's RTSPS restream on TCP 7441
+    # instead of plain RTSP on 7447. Protect serves the same stream token on both.
+    restream_tls: bool = False
     username: str = "ubnt"
     password: str = "ubnt"
     detector_variant: str = "yolox_m"  # "yolox_tiny" (416px) | "yolox_s"/"yolox_m"/"yolox_l" (640px)
@@ -886,6 +889,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("AIPORT_BIND_HOST", cfg.aiport, "bind_host", str),
         ("AIPORT_ADVERTISE_IP", cfg.aiport, "advertise_ip", str),
         ("AIPORT_MGMT_PORT", cfg.aiport, "mgmt_port", int),
+        ("AIPORT_RESTREAM_TLS", cfg.aiport, "restream_tls", _as_bool),
         ("AIPORT_DETECTOR_VARIANT", cfg.aiport, "detector_variant", str),
         ("AIPORT_REENTRY_SECONDS", cfg.aiport, "reentry_seconds", float),
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
