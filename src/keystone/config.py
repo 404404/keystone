@@ -302,6 +302,8 @@ class LprConfig:
     min_plate_px: int = 24  # Minimum plate box short side (source pixels)
     max_frames: int = 6  # Frames scanned per AI Key event
     stationary_cooldown_seconds: int = 3600  # AI Key only; 0 disables suppression
+    # Plate formats used to fix look-alike characters (0/O, 1/I, 8/B ...): us, de
+    plate_formats: list[str] = field(default_factory=lambda: ["us"])
 
 
 @dataclass
@@ -550,7 +552,7 @@ class Config:
 
     def validate_lpr(self) -> None:
         """Normalize lpr.* settings (raises ValueError on invalid values)."""
-        from .lpr import normalize_detector, normalize_ocr_model
+        from .lpr import normalize_detector, normalize_ocr_model, normalize_plate_formats
 
         lpr = self.lpr
         for key in ("enabled", "native_protect", "auto_download"):
@@ -583,6 +585,7 @@ class Config:
         if isinstance(cooldown, bool) or cooldown < 0:
             raise ValueError("lpr.stationary_cooldown_seconds must be >= 0")
         lpr.stationary_cooldown_seconds = int(cooldown)
+        lpr.plate_formats = normalize_plate_formats(lpr.plate_formats)
 
     def validate_resource_tuning(self) -> None:
         """Normalize and validate the low-RAM / CPU tuning knobs (raises ValueError)."""
@@ -1190,6 +1193,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("LPR_MIN_PLATE_PX", cfg.lpr, "min_plate_px", int),
         ("LPR_MAX_FRAMES", cfg.lpr, "max_frames", int),
         ("LPR_STATIONARY_COOLDOWN_SECONDS", cfg.lpr, "stationary_cooldown_seconds", int),
+        ("LPR_PLATE_FORMATS", cfg.lpr, "plate_formats", str),
         ("WEBHOOK_URL", cfg.notifier, "webhook_url", str),
         ("MQTT_HOST", cfg.notifier, "mqtt_host", str),
         ("MQTT_PORT", cfg.notifier, "mqtt_port", int),

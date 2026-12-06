@@ -869,6 +869,27 @@ async def test_analyze_frames_unlocks_moving_vehicle_track_for_stationary_plate(
     assert [p.text for p in kept2] == ["ABC1234"] and not suppressed2
 
 
+async def test_analyze_frames_unlocks_moving_track_for_a_format_corrected_stationary_plate():
+    """The parked plate is recorded under its corrected text, so the check uses it too."""
+    rec = _ready_recognizer(plate_formats=["de"])
+    rec._ocr_session = _RegionOcrSession("BA0123", {2: ("O", 0.05)}, True)
+    plate_filter = StationaryPlateFilter(3600)
+    parked_region = (0.10, 0.20, 0.40, 0.60)
+    moved_region = (0.55, 0.20, 0.85, 0.60)
+
+    first = await rec.analyze_frames([(1000, _frame(), [(55, parked_region)])])
+    kept, _ = plate_filter.filter_plates("gate", first.plates, now=0)
+    assert [p.text for p in kept] == ["BAO123"]
+
+    pullout = await rec.analyze_frames(
+        [(4000, _frame(), [(55, parked_region)]), (5000, _frame(), [(55, moved_region)])],
+        is_stationary=lambda p: plate_filter.is_stationary("gate", p, now=10),
+    )
+    assert pullout.frames_scanned == 2
+    kept2, suppressed2 = plate_filter.filter_plates("gate", pullout.plates, now=10)
+    assert [p.text for p in kept2] == ["BAO123"] and not suppressed2
+
+
 async def test_suppressed_stationary_plate_blocks_cross_camera_vehicle_propagation(
     tmp_path: Path, lpr_callback_server,
 ):
@@ -1297,7 +1318,10 @@ def test_small_plate_ocr_compares_raw_and_enhanced_once(monkeypatch, higher):
 
     def ocr(crops):
         sizes.extend(c.size for c in crops)
-        return [[(name, 0.97 if i == higher else 0.73)] for i, name in enumerate(["RAW123", "SR123"])]
+        return [
+            lpr_mod.OcrRead([(name, 0.97 if i == higher else 0.73)])
+            for i, name in enumerate(["RAW123", "SR123"])
+        ]
 
     monkeypatch.setattr(rec, "_ocr", ocr)
     detections = rec.detect_plates_in_frame_sync(_frame(240, 160))
@@ -1333,3 +1357,259 @@ def test_consensus_excludes_other_lengths_from_positional_vote():
     reads = [_plate(s, 0.8, 1) for s in ["ARMSRNG", "ARMSRNG", "ARMSRN"]]
     result = lpr_mod.aggregate_plate_reads(reads)
     assert result.text == "ARMSRNG" and "ARMSRN" in dict(result.candidates)
+
+
+# ----------------------------------------------------------------------------------------------
+# Plate formats: one registry, gated by the OCR region head, ranked by slot probabilities
+# ----------------------------------------------------------------------------------------------
+
+_DE = lpr_mod.resolve_plate_formats(["de"])
+
+
+def _regional(
+    text: str, region: str = "Germany", alt: dict[int, tuple[str, float]] | None = None, **kw: Any
+) -> PlateDetection:
+    read = _plate(text, 0.9, kw.pop("vid", None))
+    read.candidates = [(text, 0.9)]
+    read.char_probs = _slot_probs(text, 0.9, alt)[: len(text)]
+    read.region, read.region_confidence = region, 0.99
+    return dataclasses.replace(read, **kw)
+
+
+@pytest.mark.parametrize(
+    ("ocr_text", "alt", "expected"),
+    [
+        ("BA0123", {2: ("O", 0.05)}, "BAO123"),  # the report: O before the number read as 0
+        ("DDX01", {3: ("O", 0.05)}, "DDXO1"),  # a regular number never starts at 0
+        ("S1A123", {1: ("I", 0.05)}, "SIA123"),  # digit inside the letter block
+        ("6AB123", {0: ("G", 0.05)}, "GAB123"),  # 6 can be G or B: the OCR probability decides
+        ("6AB123", {0: ("B", 0.05)}, "BAB123"),
+        ("BA0123", None, "BA0123"),  # O and D equally likely: leave it
+        ("HHAB1234E", None, "HHAB1234E"),  # nine characters: no single fix is legal
+    ],
+)
+def test_german_format_fixes_impossible_reads(ocr_text, alt, expected):
+    assert lpr_mod.aggregate_plate_reads([_regional(ocr_text, alt=alt)], _DE).text == expected
+
+
+def test_implied_fix_must_be_the_ocrs_runner_up():
+    """An impossible read is fixed only to the OCR's most likely letter at that spot."""
+    # A confident misread: the O gets 0.05%, still the likeliest letter (typical of real reads).
+    sure = _regional("BA0123", alt={2: ("O", 0.0005)})
+    sure.char_probs = _slot_probs("BA0123", 0.9994, {2: ("O", 0.0005)})[:6]
+    assert lpr_mod.aggregate_plate_reads([sure], _DE).text == "BAO123"
+    # Another letter is likelier than the look-alike: leave the read alone.
+    other = _regional("BA0123", alt={2: ("O", 0.01)})
+    other.char_probs[2, OCR_ALPHABET.index("Q")] = 0.03
+    assert lpr_mod.aggregate_plate_reads([other], _DE).text == "BA0123"
+    # The look-alike has next to nothing: below the floor.
+    nothing = _regional("BA0123")
+    nothing.char_probs = _slot_probs("BA0123", 0.99995, {2: ("O", 0.00005)})[:6]
+    assert lpr_mod.aggregate_plate_reads([nothing], _DE).text == "BA0123"
+    no_probs = _regional("BA0123", alt={2: ("O", 0.05)}, char_probs=None)
+    assert lpr_mod.aggregate_plate_reads([no_probs], _DE).text == "BA0123"
+    # A close beam alternative is evidence of its own, whatever the averaged probability.
+    nothing.candidates = [("BA0123", 0.9), ("BAO123", 0.895)]
+    assert lpr_mod.aggregate_plate_reads([nothing], _DE).text == "BAO123"
+
+
+@pytest.mark.parametrize(
+    "valid",
+    [
+        "B04123",  # short-term plate (03/04)
+        "M06123",  # red dealer plate
+        "K07123",  # red classic plate
+        "B1234",  # authority plate: district and digits only
+        "BP12345",  # federal police
+        "THW81234",
+        "Y123456",  # Bundeswehr
+        "Y1234",
+        "Y81234",
+        "MA81234",  # could be MAB1234, but MA 81234 is a legal authority plate
+        "HHA8123E",  # electric suffix
+        "B1234A",  # export plate
+        "01234",  # diplomatic corps
+    ],
+)
+def test_german_format_keeps_legal_special_plates(valid):
+    assert lpr_mod.aggregate_plate_reads([_regional(valid, alt={1: ("O", 0.05)})], _DE).text == valid
+
+
+def test_format_only_applies_to_its_region():
+    """Foreign plates keep their text, and without a region a fix needs evidence from the reads."""
+    for plate, region in (
+        ("1ABC123", "Belgium"),
+        ("1AB1234", "Czech Republic"),
+        ("ZH12345", "Switzerland"),
+        ("WA12345", "Poland"),
+    ):
+        read = _regional(plate, region, alt={0: ("I", 0.05)})
+        assert lpr_mod.aggregate_plate_reads([read], lpr_mod.resolve_plate_formats(["us", "de"])).text == plate
+    assert lpr_mod.aggregate_plate_reads([_regional("BA0123", "Austria")], _DE).text == "BA0123"
+    assert lpr_mod.aggregate_plate_reads([_regional("BA0123", "")], _DE).text == "BA0123"
+    evidenced = _regional("BA0123", "", alt={2: ("O", 0.05)})
+    evidenced.candidates = [("BA0123", 0.9), ("BAO123", 0.895)]
+    assert lpr_mod.aggregate_plate_reads([evidenced], _DE).text == "BAO123"
+    # A region the format does not cover switches the US rules off as well.
+    us = _regional("ABC1B34", "Germany")
+    us.candidates = [("ABC1B34", 0.9), ("ABC1834", 0.895)]
+    assert lpr_mod.aggregate_plate_reads([us]).text == "ABC1B34"
+    us.region = "United States"
+    assert lpr_mod.aggregate_plate_reads([us]).text == "ABC1834"
+
+
+def test_region_needs_most_of_the_vote():
+    reads = [_regional("BA0123", "Germany", alt={2: ("O", 0.05)}), _regional("BA0123", "Poland")]
+    assert lpr_mod.aggregate_plate_reads(reads, _DE).text == "BA0123"
+    # Two thirds of the vote picks the German formats, so a swap the beams support applies.
+    reads.append(_regional("BA0123", "Germany", alt={2: ("O", 0.05)}))
+    for read in reads:
+        read.candidates = [("BA0123", 0.9), ("BAO123", 0.895)]
+    assert lpr_mod.aggregate_plate_reads(reads, _DE).text == "BAO123"
+
+
+def test_no_evidence_fix_needs_a_confident_region():
+    """Two thirds is enough to pick the formats, not to rewrite a read without evidence."""
+    mixed = [_regional("BA0123", alt={2: ("O", 0.05)}) for _ in range(2)] + [_regional("BA0123", "Poland")]
+    assert lpr_mod.aggregate_plate_reads(mixed, _DE).text == "BA0123"
+    mostly = [_regional("BA0123", alt={2: ("O", 0.05)}) for _ in range(20)] + [_regional("BA0123", "Poland")]
+    assert lpr_mod.aggregate_plate_reads(mostly, _DE).text == "BAO123"
+    # The head's own confidence counts: a lone read labelled Germany at 0.85 stays as read.
+    for plate, alt in (("BA0123", {2: ("O", 0.05)}), ("W12345A", {1: ("I", 0.05)}), ("1AB1234", {0: ("I", 0.05)})):
+        unsure = _regional(plate, alt=alt, region_confidence=0.85)
+        assert lpr_mod.aggregate_plate_reads([unsure], _DE).text == plate
+    sure = _regional("BA0123", alt={2: ("O", 0.05)}, region_confidence=0.95)
+    assert lpr_mod.aggregate_plate_reads([sure], _DE).text == "BAO123"
+
+
+def test_contested_us_read_keeps_mains_confidence():
+    """A fix the reads support is scored against the corrected text, as on main."""
+    reads = [_plate("ABC1B34", 0.85, 7) for _ in range(5)] + [_plate("ABC1834", 0.86, 7) for _ in range(4)]
+    for read in reads:
+        read.candidates = [(read.text, read.confidence)]
+    result = lpr_mod.aggregate_plate_reads(reads)
+    assert result.text == "ABC1834"
+    assert result.confidence == pytest.approx(0.792, abs=1e-3)
+    assert result.confidence < LPR_LOCK_CONFIDENCE
+
+
+@pytest.mark.parametrize(
+    ("text", "beams", "region", "expected"),
+    [
+        ("ABC1B34", {"ABC1834": 0.895}, "", "ABC1834"),  # US serial fix with a close beam
+        ("ABC1B34", {}, "", "ABC1B34"),  # no evidence, no region: left as read
+        ("AB61234", {"ABG1234": 0.895, "ABB1234": 0.895}, "", "AB61234"),  # G or B: no clear winner
+        ("ABCD234", {"ABC0234": 0.895}, "", "ABC0234"),  # D and 0 are look-alikes now
+        ("ABC1B34", {"ABC1834": 0.895}, "Canada", "ABC1B34"),  # another region: no US rules
+    ],
+)
+def test_default_us_behaviour(text, beams, region, expected):
+    """Pin the default ``[us]`` path, with and without a region label."""
+    read = _plate(text, 0.9, None)
+    read.candidates = [(text, 0.9), *beams.items()]
+    read.region, read.region_confidence = region, (0.99 if region else 0.0)
+    assert lpr_mod.aggregate_plate_reads([read]).text == expected
+
+
+def test_format_fix_keeps_the_ai_port_lock():
+    """Unanimous reads keep their corroborated confidence after the format fix."""
+    reads = [_regional("BA0123", alt={2: ("O", 0.05)}, vid=7) for _ in range(3)]
+    result = lpr_mod.aggregate_plate_reads(reads, _DE)
+    assert result.text == "BAO123" and result.confidence >= LPR_LOCK_CONFIDENCE
+    tracker = lpr_mod.PlateVoteTracker(formats=_DE)
+    for read in reads:
+        tracker.add(read)
+    assert tracker.consensus().text == "BAO123"
+
+
+def test_plate_formats_config(tmp_path: Path, monkeypatch):
+    assert len(lpr_mod.OCR_REGIONS) == 66 and lpr_mod.OCR_REGIONS[23] == "Germany"
+    assert Config(state_dir=tmp_path / "s").resolve_defaults().lpr.plate_formats == ["us"]
+    assert lpr_mod.normalize_plate_formats(" DE, us,de ") == ["de", "us"]
+    assert lpr_mod.normalize_plate_formats([]) == []
+    bad = Config(state_dir=tmp_path / "s")
+    bad.lpr.plate_formats = ["de", "xx"]
+    with pytest.raises(ValueError):
+        bad.resolve_defaults()
+    for key in list(__import__("os").environ):
+        if key.startswith("KEYSTONE_"):
+            monkeypatch.delenv(key, raising=False)
+    path = tmp_path / "c.yaml"
+    path.write_text(f"state_dir: {tmp_path / 'y'}\nlpr:\n  plate_formats: [de]\n", encoding="utf-8")
+    assert load_config(path).lpr.plate_formats == ["de"]
+    monkeypatch.setenv("KEYSTONE_LPR_PLATE_FORMATS", "us,DE")
+    assert load_config(path).lpr.plate_formats == ["us", "de"]
+    rec = LicensePlateRecognizer(LprConfig(enabled=True, plate_formats=["de"]))
+    assert rec.plate_formats == _DE
+
+
+class _RegionOcrSession(_FakeOcrSession):
+    def __init__(self, text: str, alt: dict[int, tuple[str, float]], region_logits: bool) -> None:
+        super().__init__(text, 0.9)
+        self.alt = alt
+        self.region_logits = region_logits
+
+    def run(self, _outs, feeds):
+        n = feeds["input"].shape[0]
+        regions = np.zeros((n, 66), dtype=np.float32)
+        regions[:, 23] = 8.0 if self.region_logits else 1.0
+        probs = np.stack([_slot_probs(self.text, self.conf, self.alt) for _ in range(n)])
+        return [probs, regions]
+
+
+@pytest.mark.parametrize("region_logits", [False, True])
+def test_ocr_region_and_char_probs_reach_the_vote(region_logits):
+    rec = _ready_recognizer(plate_formats=["de"])
+    rec._ocr_session = _RegionOcrSession("BA0123", {2: ("O", 0.05)}, region_logits)
+    read = rec.detect_plates_in_frame_sync(_frame())[0]
+    assert read.text == "BA0123" and read.region == "Germany" and read.region_confidence > 0.9
+    assert read.char_probs.shape == (6, len(OCR_ALPHABET))
+    assert read.char_probs[2, OCR_ALPHABET.index("O")] == pytest.approx(0.05)
+    frames = [(1000 + i, _frame(), [(5, (0.0, 0.0, 1.0, 1.0))]) for i in range(2)]
+    assert [p.text for p in rec.analyze_frames_sync(frames).plates] == ["BAO123"]
+
+
+def test_fake_ocr_without_region_leaves_region_unknown():
+    read = _ready_recognizer().detect_plates_in_frame_sync(_frame())[0]
+    assert lpr_mod._plate_region([(read, 1.0)]) == ("", 0.0)
+
+
+async def test_aiport_uses_the_recognizer_formats(tmp_path: Path):
+    fake = _FakeLpr([_regional("BA0123", alt={2: ("O", 0.05)})])
+    fake.plate_formats = _DE
+    svc = _aiport(tmp_path, lpr=fake)
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://127.0.0.1/s1")
+    cam.enabled_types = {"person", "vehicle", "licensePlate"}
+    svc._cameras["CAM1"] = cam
+    cam.tracker = SmartDetectTracker(
+        device_id="CAM1", snapshots=SnapshotRingBuffer(), allowed_types=svc._tracker_types(cam), confirm_hits=1
+    )
+    frame = _frame_jpeg()
+    cam.tracker.update([_vehicle_det()], frame, wall_ms=1000, stream_ms=0)
+    await svc._run_lpr(cam, frame, 1000)
+    moving = cam.tracker.update([_vehicle_det(0.3)], frame, wall_ms=1600, stream_ms=600)
+    assert moving[0]["descriptors"][0]["name"] == "BAO123"
+
+
+async def test_recognize_frames_voted_uses_the_recognizer_formats(monkeypatch):
+    rec = _ready_recognizer(plate_formats=["de"])
+    reads = iter([[_regional("BA0123", alt={2: ("O", 0.05)})] for _ in range(2)])
+
+    async def detect(data, regions):
+        return next(reads)
+
+    monkeypatch.setattr(rec, "detect_plates_in_frame", detect)
+    assert (await rec.recognize_frames_voted([b"frame"] * 2)).text == "BAO123"
+
+
+def test_trackerless_reads_that_converge_are_reported_once(monkeypatch):
+    rec = _ready_recognizer(plate_formats=["de"])
+    reads = iter(
+        [
+            [_regional("BA0123", alt={2: ("O", 0.05)})],
+            [dataclasses.replace(_regional("BAO123"), confidence=0.95)],
+        ]
+    )
+    monkeypatch.setattr(rec, "detect_plates_in_frame_sync", lambda *a, **kw: next(reads))
+    plates = rec.analyze_frames_sync([(1000, b"a", []), (1001, b"b", [])]).plates
+    assert [(p.text, p.confidence) for p in plates] == [("BAO123", 0.95)]

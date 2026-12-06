@@ -142,6 +142,18 @@ OCR_PAD_CHAR = "_"
 OCR_MAX_SLOTS = 10
 OCR_IMG_H = 64
 OCR_IMG_W = 128
+# ``plate_regions`` of cct_*_v2_global_plate_config.yaml, in region head order
+OCR_REGIONS = (
+    "Albania", "Andorra", "Argentina", "Armenia", "Australia", "Austria", "Azerbaijan", "Bahrain",
+    "Belarus", "Belgium", "Bosnia and Herzegovina", "Brazil", "Bulgaria", "Cambodia", "Canada",
+    "Croatia", "Cyprus", "Czech Republic", "Denmark", "Estonia", "Finland", "France", "Georgia",
+    "Germany", "Gibraltar", "Greece", "Guernsey", "Hungary", "Iceland", "Indonesia", "Ireland",
+    "Israel", "Italy", "Latvia", "Liechtenstein", "Lithuania", "Luxembourg", "Malaysia", "Malta",
+    "Mexico", "Moldova", "Monaco", "Montenegro", "Netherlands", "New Zealand", "North Macedonia",
+    "Norway", "Poland", "Portugal", "Qatar", "Romania", "San Marino", "Serbia", "Singapore",
+    "Slovakia", "Slovenia", "Spain", "Sweden", "Switzerland", "Thailand", "Turkey",
+    "United States", "Ukraine", "United Kingdom", "Vietnam", "Unknown",
+)
 
 DEFAULT_DETECTOR = "yolox_tiny"
 DEFAULT_OCR_MODEL = "cct_s_v2"
@@ -267,6 +279,10 @@ class PlateDetection:
     vehicle_tracker_id: int | None = None
     crop_quality: float | None = None  # measured before thumbnail compression or enhancement
     observed_boxes: tuple[tuple[float, float, float, float], ...] = ()
+    # OCR softmax rows ``[len(text), len(OCR_ALPHABET)]`` behind each character of ``text``
+    char_probs: np.ndarray | None = field(default=None, repr=False, compare=False)
+    region: str = ""  # OCR region head label (OCR_REGIONS), "" when unavailable
+    region_confidence: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -280,8 +296,181 @@ class PlateDetection:
         }
 
 
-_SERIAL_FORMAT = re.compile(r"(?:[0-9][A-Z]{3}[0-9]{3}|[0-9][A-Z]{2}[0-9]{4}|[0-9][A-Z][0-9]{5}|[A-Z]{3}[0-9]{4})")
-_CONFUSABLE = dict(zip("0O1I8B5S2Z6G", "O0I1B8S5Z2G6", strict=True))
+# --------------------------------------------------------------------------------------------
+# Plate formats
+# --------------------------------------------------------------------------------------------
+
+# Look-alike characters the OCR confuses. A character can have several look-alikes (6 can be
+# a misread G or B); slot evidence decides between them.
+_CONFUSABLE: dict[str, str] = {
+    "0": "OD", "O": "0", "D": "0", "1": "I", "I": "1", "8": "B", "B": "86",
+    "5": "S", "S": "5", "2": "Z", "Z": "2", "6": "GB", "G": "6",
+}  # fmt: skip
+# The region head must agree on one region for most of the vote before a format trusts it.
+_REGION_MIN_SHARE = 0.6
+# A swap made only because the read is impossible in its region must be the OCR's own runner-up:
+# the swapped-in character has to be the most likely letter (or digit) at that position, with at
+# least this probability averaged over the reads. On consistent reads the OCR is very sure, so
+# the look-alike's share is small (median 0.06% for a correctly read O vs 0) but almost always
+# the most likely of its kind; this floor only rules out a slot that gives it nothing at all.
+_IMPLIED_MIN_PROB = 1e-4
+# That swap also needs a confident region: the reads' region confidence, averaged by vote weight
+# with reads of any other region counting as zero. The share above only picks the formats.
+_IMPLIED_MIN_REGION = 0.9
+_LETTER_SLOTS = np.array([i for i, c in enumerate(OCR_ALPHABET) if c.isalpha()])
+_DIGIT_SLOTS = np.array([i for i, c in enumerate(OCR_ALPHABET) if c.isdigit()])
+_REGION_UNKNOWN = "Unknown"
+
+
+@dataclass(frozen=True)
+class PlateFormat:
+    """Plate layouts one country issues, used to correct look-alike characters.
+
+    ``complete`` means the patterns cover every plate the country issues. A read that matches
+    none of them is then a misread, and when the OCR region head agrees on the country, it is
+    corrected without needing other frames to have read the right character.
+    """
+
+    key: str
+    regions: frozenset[str]
+    patterns: tuple[re.Pattern[str], ...]
+    max_chars: int = OCR_MAX_SLOTS
+    complete: bool = False
+
+    def matches(self, text: str) -> bool:
+        return len(text) <= self.max_chars and any(p.fullmatch(text) for p in self.patterns)
+
+
+PLATE_FORMATS: dict[str, PlateFormat] = {
+    # Common US serial layouts. Vanity and many state plates fall outside them, so a correction
+    # still needs evidence from the reads.
+    "us": PlateFormat(
+        key="us",
+        regions=frozenset({"United States"}),
+        patterns=(
+            re.compile(
+                r"[0-9][A-Z]{3}[0-9]{3}|[0-9][A-Z]{2}[0-9]{4}|[0-9][A-Z][0-9]{5}|[A-Z]{3}[0-9]{4}"
+            ),
+        ),
+    ),
+    # Germany, Fahrzeug-Zulassungsverordnung (FZV):
+    # https://www.gesetze-im-internet.de/fzv_2023/
+    "de": PlateFormat(
+        key="de",
+        regions=frozenset({"Germany"}),
+        patterns=(
+            # 1-3 letter district, 1-2 letter group, number 1-9999 (Anlage 1), optional E/H
+            re.compile(r"[A-Z]{2,5}[1-9][0-9]{0,3}[EH]?"),
+            # Authority, federal and Bundeswehr plates: district and up to six digits (§ 9 (1))
+            re.compile(r"[A-Z]{1,3}[1-9][0-9]{0,5}"),
+            # Short-term 03/04, red 05/06 and red classic 07 plates: digits only
+            re.compile(r"[A-Z]{1,3}0[3-7][0-9]{1,5}"),
+            # Export plates: number 1-9999 followed by one letter
+            re.compile(r"[A-Z]{1,3}[1-9][0-9]{0,3}[A-Z]"),
+            # Diplomatic corps
+            re.compile(r"0[0-9]{1,7}"),
+        ),
+        max_chars=8,  # Anlage 4: at most eight characters, E/H included
+        complete=True,
+    ),
+}
+DEFAULT_PLATE_FORMATS = ("us",)
+DEFAULT_FORMATS = tuple(PLATE_FORMATS[key] for key in DEFAULT_PLATE_FORMATS)
+
+
+def normalize_plate_formats(value: str | Iterable[str] | None) -> list[str]:
+    """Accept ``"us,de"`` or ``["us", "de"]``; raise ValueError for an unknown format."""
+    items = value.split(",") if isinstance(value, str) else list(value or [])
+    keys = list(dict.fromkeys(str(item).strip().lower() for item in items if str(item).strip()))
+    unknown = [key for key in keys if key not in PLATE_FORMATS]
+    if unknown:
+        raise ValueError(f"lpr.plate_formats must be among {sorted(PLATE_FORMATS)} (got {unknown})")
+    return keys
+
+
+def resolve_plate_formats(keys: Iterable[str] | None) -> tuple[PlateFormat, ...]:
+    return tuple(PLATE_FORMATS[key] for key in normalize_plate_formats(keys))
+
+
+def _plate_region(votes: Sequence[tuple[PlateDetection, float]]) -> tuple[str, float]:
+    """Region the OCR region head agrees on across the weighted reads, or ``""``.
+
+    Also return its averaged confidence: the vote-weighted region confidence, with reads that
+    name another region counting as zero.
+    """
+    support: Counter[str] = Counter()
+    for read, weight in votes:
+        if read.region:
+            support[read.region] += weight * read.region_confidence
+    total = sum(weight for _, weight in votes)
+    if not support or total <= 0:
+        return "", 0.0
+    region, share = support.most_common(1)[0]
+    if region == _REGION_UNKNOWN or share < _REGION_MIN_SHARE * total:
+        return "", 0.0
+    return region, share / total
+
+
+def _likeliest_of_kind(row: np.ndarray, char: str) -> bool:
+    """Whether ``char`` is the most likely letter (or digit) in a slot, above the floor."""
+    kind = _LETTER_SLOTS if char.isalpha() else _DIGIT_SLOTS
+    best = kind[int(np.argmax(row[kind]))]
+    return OCR_ALPHABET[best] == char and row[best] >= _IMPLIED_MIN_PROB
+
+
+def _disambiguate(
+    text: str,
+    slots: list[Counter[str]],
+    probs: np.ndarray | None,
+    formats: Sequence[PlateFormat],
+    region: str,
+    region_confidence: float = 0.0,
+) -> tuple[str, bool]:
+    """Swap one look-alike character so the text fits a configured plate format.
+
+    A format whose region the OCR named is used alone. Without a region, every configured
+    format applies, but only with evidence. A swap needs other reads or beam alternatives
+    close to the voted character, unless the format is complete and its region was named with
+    an averaged confidence of at least ``_IMPLIED_MIN_REGION``; then the swapped-in character
+    must be the OCR's most likely letter (or digit) at that position, with at least
+    ``_IMPLIED_MIN_PROB``. When several swaps qualify, the OCR probability (or vote share) must
+    favour one twofold.
+
+    Return the text and whether the swap came from that no-evidence path.
+    """
+    in_region = [f for f in formats if region in f.regions]
+    active = in_region if region else list(formats)
+    if not active or any(f.matches(text) for f in active):
+        return text, False
+    readings: dict[str, float] = {}
+    implied_readings: set[str] = set()
+    for i, char in enumerate(text):
+        top = max(slots[i].values())
+        for alt in _CONFUSABLE.get(char, ""):
+            corrected = text[:i] + alt + text[i + 1:]
+            fits = [f for f in active if f.matches(corrected)]
+            voted = slots[i][alt] >= 0.8 * top
+            if not fits:
+                continue
+            if not voted:
+                implied = (
+                    region
+                    and region_confidence >= _IMPLIED_MIN_REGION
+                    and any(f.complete for f in fits)
+                )
+                if not implied or probs is None:
+                    continue
+                if not _likeliest_of_kind(probs[i], alt):
+                    continue
+                implied_readings.add(corrected)
+            share = slots[i][alt] / top
+            evidence = float(probs[i, OCR_ALPHABET.index(alt)]) if probs is not None else share
+            readings[corrected] = max(evidence, readings.get(corrected, 0.0))
+    ranked = sorted(readings.values(), reverse=True)
+    if len(ranked) == 1 or (len(ranked) > 1 and ranked[0] > 0 and ranked[0] >= 2 * ranked[1]):
+        best = max(readings, key=readings.__getitem__)
+        return best, best in implied_readings
+    return text, False
 
 
 def _crop_quality(crop: Image.Image) -> float:
@@ -302,22 +491,10 @@ def _vote_weight(read: PlateDetection) -> float:
     return read.det_score * read.confidence * (quality if quality is not None else 0.25)
 
 
-def _disambiguate(text: str, slots: list[Counter[str]]) -> str:
-    """Break a close, evidenced one-character tie only for a unique standard serial."""
-    if _SERIAL_FORMAT.fullmatch(text):
-        return text
-    corrections = []
-    for i, char in enumerate(text):
-        alt = _CONFUSABLE.get(char)
-        if not alt or not slots[i][alt] or slots[i][alt] < 0.8 * max(slots[i].values()):
-            continue
-        corrected = text[:i] + alt + text[i + 1:]
-        if _SERIAL_FORMAT.fullmatch(corrected):
-            corrections.append(corrected)
-    return corrections[0] if len(corrections) == 1 else text
-
-
-def _consensus(votes: Sequence[tuple[PlateDetection, float]]) -> PlateDetection | None:
+def _consensus(
+    votes: Sequence[tuple[PlateDetection, float]],
+    formats: Sequence[PlateFormat] | None = None,
+) -> PlateDetection | None:
     if not votes:
         return None
     lengths = Counter()
@@ -329,15 +506,20 @@ def _consensus(votes: Sequence[tuple[PlateDetection, float]]) -> PlateDetection 
     slots: list[Counter[str]] = [Counter() for _ in range(length)]
     # Keep beam alternatives out of the independent frame count and the majority vote.
     alternatives: list[Counter[str]] = [Counter() for _ in range(length)]
+    probs = np.zeros((length, len(OCR_ALPHABET)))
+    probs_weight = 0.0
     for read, weight in group:
         totals[read.text] += weight
         for i, char in enumerate(read.text):
             slots[i][char] += weight
+        if read.char_probs is not None and read.char_probs.shape == probs.shape:
+            probs += weight * read.char_probs
+            probs_weight += weight
         for alt, confidence in read.candidates:
             if len(alt) != length or alt == read.text:
                 continue
             diff = [i for i in range(length) if read.text[i] != alt[i]]
-            if len(diff) == 1 and _CONFUSABLE.get(read.text[diff[0]]) == alt[diff[0]]:
+            if len(diff) == 1 and alt[diff[0]] in _CONFUSABLE.get(read.text[diff[0]], ""):
                 # Beam scores are geometric means over ten slots. Undo the root so
                 # a very unlikely slot can't masquerade as a close whole-string score.
                 ratio = min(1.0, confidence / read.confidence) ** OCR_MAX_SLOTS
@@ -350,19 +532,30 @@ def _consensus(votes: Sequence[tuple[PlateDetection, float]]) -> PlateDetection 
         if support > lengths[length] / 2:
             chars[i] = char
         slot.update(alternatives[i])
-    text = _disambiguate("".join(chars), slots)
+    voted = "".join(chars)
+    text, implied = _disambiguate(
+        voted,
+        slots,
+        probs / probs_weight if probs_weight > 0 else None,
+        DEFAULT_FORMATS if formats is None else formats,
+        *_plate_region(votes),
+    )
+    # A no-evidence swap is an inference that every read disagrees with equally, so agreement is
+    # measured against the voted text and the swap can't cost the read its AI Port lock. A swap
+    # backed by other reads or beams is measured against the corrected text, as before.
+    reference = voted if implied else text
 
     # Keep a real observation's crop, timestamp and geometry together. Prefer an
     # exact read, or the closest supporting frame for a reconstructed string.
     def matches(read: PlateDetection) -> int:
-        return sum(a == b for a, b in zip(read.text, text, strict=True))
+        return sum(a == b for a, b in zip(read.text, reference, strict=True))
 
     best, _ = max(group, key=lambda pair: (matches(pair[0]), pair[1]))
     agreement = sum(w * matches(read) / length for read, w in group) / sum(lengths.values())
     confidence = best.confidence * agreement
     # Modest, bounded corroboration bonus for repeated independent whole-string reads.
-    exact = sum(read.text == text for read, _ in group)
-    share = totals[text] / sum(lengths.values())
+    exact = sum(read.text == reference for read, _ in group)
+    share = totals[reference] / sum(lengths.values())
     if exact >= 2 and share > 0.5:
         confidence = best.confidence + (1 - best.confidence) * share * min(0.45, (exact - 1) * 0.20)
     confidence = min(1.0, confidence)
@@ -376,19 +569,22 @@ def _consensus(votes: Sequence[tuple[PlateDetection, float]]) -> PlateDetection 
     return replace(best, text=text, confidence=confidence, candidates=top, observed_boxes=observed or (best.box_norm,))
 
 
-def aggregate_plate_reads(reads: Iterable[PlateDetection]) -> PlateDetection | None:
+def aggregate_plate_reads(
+    reads: Iterable[PlateDetection], formats: Sequence[PlateFormat] | None = None
+) -> PlateDetection | None:
     """Vote observations of one vehicle, one read per frame. Return None without evidence."""
     votes = [(read, _vote_weight(read)) for read in reads if read.text]
-    return _consensus([(read, w) for read, w in votes if w > 0])
+    return _consensus([(read, w) for read, w in votes if w > 0], formats)
 
 
 class PlateVoteTracker:
     """Rolling window for one tracked vehicle. Call add once per frame."""
 
-    def __init__(self, max_reads: int = 16) -> None:
+    def __init__(self, max_reads: int = 16, formats: Sequence[PlateFormat] | None = None) -> None:
         if max_reads < 1:
             raise ValueError("max_reads must be positive")
         self._votes: deque[tuple[PlateDetection, float]] = deque(maxlen=max_reads)
+        self._formats = formats
 
     def add(self, read: PlateDetection) -> None:
         weight = _vote_weight(read)
@@ -396,7 +592,7 @@ class PlateVoteTracker:
             self._votes.append((read, weight))
 
     def consensus(self) -> PlateDetection | None:
-        return _consensus(list(self._votes))
+        return _consensus(list(self._votes), self._formats)
 
 
 @dataclass
@@ -673,6 +869,34 @@ _CROP_JPEG_MAX_SIDE = 320
 FrameInput = tuple[int | None, bytes, Sequence[tuple[int, tuple[float, float, float, float]]]]
 
 
+@dataclass
+class OcrRead:
+    """One crop's OCR output: beam candidates plus the signals format correction uses."""
+
+    candidates: list[tuple[str, float]]
+    char_probs: np.ndarray | None = None
+    region: str = ""
+    region_confidence: float = 0.0
+
+
+def _char_probs(probs: np.ndarray, text: str) -> np.ndarray | None:
+    """Softmax rows behind ``text`` when it is the per-slot argmax reading, else None."""
+    slots = [i for i, ci in enumerate(probs.argmax(axis=1)) if OCR_ALPHABET[ci] != OCR_PAD_CHAR]
+    if "".join(OCR_ALPHABET[probs[i].argmax()] for i in slots) != text:
+        return None
+    return np.asarray(probs[slots], dtype=np.float32)
+
+
+def _region_label(scores: np.ndarray) -> tuple[str, float]:
+    """Top region head label and its probability (softmaxed if the export returns logits)."""
+    scores = np.asarray(scores, dtype=np.float64)
+    if not (np.all(scores >= 0) and abs(float(scores.sum()) - 1.0) < 1e-3):
+        scores = np.exp(scores - scores.max())
+        scores /= scores.sum()
+    top = int(scores.argmax())
+    return OCR_REGIONS[top], float(scores[top])
+
+
 class LicensePlateRecognizer:
     """Shared plate detector + OCR. One instance serves both the AI Key worker and the AI Port."""
 
@@ -689,6 +913,9 @@ class LicensePlateRecognizer:
         self.detector_spec = PLATE_DETECTORS[normalize_detector(getattr(config, "detector", DEFAULT_DETECTOR))]
         self.ocr_spec = PLATE_OCR_MODELS[normalize_ocr_model(getattr(config, "ocr_model", DEFAULT_OCR_MODEL))]
         self.model_dir = Path(config.model_dir) if config.model_dir else Path("./state/models/lpr")
+        self.plate_formats = resolve_plate_formats(
+            getattr(config, "plate_formats", DEFAULT_PLATE_FORMATS)
+        )
         self._session_factory = session_factory
         self._downloader = downloader
         self._det_session: Any = None
@@ -843,7 +1070,7 @@ class LicensePlateRecognizer:
                 break
         return out
 
-    def _ocr(self, crops: list[Image.Image]) -> list[list[tuple[str, float]]]:
+    def _ocr(self, crops: list[Image.Image]) -> list[OcrRead]:
         batch = np.stack(
             [
                 np.asarray(c.resize((OCR_IMG_W, OCR_IMG_H), Image.Resampling.BILINEAR), dtype=np.uint8)
@@ -854,14 +1081,26 @@ class LicensePlateRecognizer:
         probs = np.asarray(outputs[0], dtype=np.float32)
         if probs.ndim != 3 or probs.shape[1:] != (OCR_MAX_SLOTS, len(OCR_ALPHABET)):
             raise RuntimeError(f"Unexpected plate OCR output shape {probs.shape}")
-        return [
-            decode_plate_slots(
+        regions = np.asarray(outputs[1], dtype=np.float32) if len(outputs) > 1 else None
+        if regions is not None and regions.shape != (len(crops), len(OCR_REGIONS)):
+            regions = None
+        reads = []
+        for i, p in enumerate(probs):
+            candidates = decode_plate_slots(
                 p,
                 min_chars=int(self.config.min_plate_chars),
                 max_chars=int(self.config.max_plate_chars),
             )
-            for p in probs
-        ]
+            region, region_confidence = _region_label(regions[i]) if regions is not None else ("", 0.0)
+            reads.append(
+                OcrRead(
+                    candidates,
+                    _char_probs(p, candidates[0][0]) if candidates else None,
+                    region,
+                    region_confidence,
+                )
+            )
+        return reads
 
     def detect_plates_in_frame_sync(
         self,
@@ -921,11 +1160,14 @@ class LicensePlateRecognizer:
         batch_reads = self._ocr(crops + enhanced)
         reads = batch_reads[:len(crops)]
         for i, alt in zip(small, batch_reads[len(crops):], strict=True):
-            if alt and (not reads[i] or alt[0][1] > reads[i][0][1]):
+            if alt.candidates and (
+                not reads[i].candidates or alt.candidates[0][1] > reads[i].candidates[0][1]
+            ):
                 reads[i] = alt
 
         out: list[PlateDetection] = []
-        for (norm, score, tid), crop, cands in zip(found, crops, reads, strict=True):
+        for (norm, score, tid), crop, read in zip(found, crops, reads, strict=True):
+            cands = read.candidates
             if not cands or cands[0][1] < float(self.config.min_ocr_confidence):
                 continue
             thumb = crop.copy()
@@ -944,6 +1186,9 @@ class LicensePlateRecognizer:
                     crop_quality=_crop_quality(crop),
                     timestamp_ms=timestamp_ms,
                     vehicle_tracker_id=tid,
+                    char_probs=read.char_probs,
+                    region=read.region,
+                    region_confidence=read.region_confidence,
                 )
             )
         self.plates_recognized += len(out)
@@ -1026,16 +1271,28 @@ class LicensePlateRecognizer:
                     if (
                         is_stationary is not None
                         and cur_box is not None
-                        and is_stationary(det)
+                        # Sightings are recorded under the format-corrected text.
+                        and is_stationary(aggregate_plate_reads([det], self.plate_formats) or det)
                         and _tracker_moves_later(scan_frames, idx, tid, cur_box)
                     ):
                         continue
                     locked.add(tid)
 
+        by_text: dict[str, int] = {}
         for reads in votes.values():
-            winner = aggregate_plate_reads(reads)
-            if winner is not None:
-                result.plates.append(winner)
+            winner = aggregate_plate_reads(reads, self.plate_formats)
+            if winner is None:
+                continue
+            # Tracker-less groups are keyed by the raw read, so BA0123 and BAO123 vote apart
+            # and can both settle on the corrected text. Keep the more confident one.
+            if winner.vehicle_tracker_id is None:
+                if winner.text in by_text:
+                    i = by_text[winner.text]
+                    if winner.confidence > result.plates[i].confidence:
+                        result.plates[i] = winner
+                    continue
+                by_text[winner.text] = len(result.plates)
+            result.plates.append(winner)
         result.plates.sort(key=lambda d: -d.confidence)
         result.elapsed_ms = round((time.monotonic() - started) * 1000)
         result.infer_ms = result.elapsed_ms
@@ -1067,7 +1324,7 @@ class LicensePlateRecognizer:
             detections = await self.detect_plates_in_frame(frame, [vehicle_region] if vehicle_region else None)
             if len(detections) == 1:
                 reads.append(detections[0])
-        return aggregate_plate_reads(reads)
+        return aggregate_plate_reads(reads, self.plate_formats)
 
     def status(self) -> dict[str, Any]:
         return {

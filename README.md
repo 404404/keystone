@@ -415,6 +415,8 @@ Restart Keystone, then enable **Legacy Camera Enhancement → License Plate Reco
 
 On the AI Key, repeat reads of a plate in the same position on the same camera are excluded from Protect uploads and caption identities. Each repeat refreshes the one-hour cooldown. A plate is reported again when it moves or the cooldown expires. Set `lpr.stationary_cooldown_seconds` or `KEYSTONE_LPR_STATIONARY_COOLDOWN_SECONDS` to change the duration in seconds. Set it to `0` to disable suppression.
 
+Plate reads are checked against the plate formats in `lpr.plate_formats` or `KEYSTONE_LPR_PLATE_FORMATS` (`us` by default; `de` is also available, for example `[us, de]`). When a read doesn't fit, one look-alike character such as `0`/`O`, `1`/`I` or `8`/`B` is swapped if other reads or the OCR's alternatives support it. A format applies only to plates the OCR assigns to its country. The German format is complete, so a read that no German plate can have is also fixed without that support when the OCR is confident the plate is German. Reads that are legal plates stay as read: `BA0345` to `BA0789` are valid short-term or red plates (`03` to `07`), so an O misread as 0 there is not corrected.
+
 ### Face recognition & Enhance Face
 
 Both are **off by default**. Turn on whichever you want in `config.yaml`:
