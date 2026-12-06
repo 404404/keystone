@@ -9,6 +9,7 @@ import os
 import shutil
 import socket
 import ssl
+import struct
 import sys
 from io import BytesIO
 from pathlib import Path
@@ -23,7 +24,7 @@ from aiohttp import web
 from aiohttp.test_utils import make_mocked_request
 from PIL import Image
 
-from keystone import aiport, hw_probe
+from keystone import aiport, aiport_flv, hw_probe
 from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_detector import (
     Detection,
@@ -55,6 +56,39 @@ def _encode_jpeg(img: Image.Image) -> bytes:
 
 def _make_jpeg(color: tuple[int, int, int] = (200, 40, 40)) -> bytes:
     return _encode_jpeg(Image.new("RGB", (320, 180), color))
+
+
+def _standard_flv_tags(flv: bytes) -> list[tuple[int, int, bytes]]:
+    assert flv[:4] == b"FLV\x01" and not (flv[4] & 0x02)
+    tags = []
+    offset = 13
+    while offset < len(flv):
+        header = flv[offset:offset + 11]
+        size = int.from_bytes(header[1:4], "big")
+        timestamp = int.from_bytes(header[7:8] + header[4:7], "big")
+        end = offset + 11 + size
+        assert int.from_bytes(flv[end:end + 4], "big") == size + 11
+        tags.append((header[0], timestamp, flv[offset + 11:end]))
+        offset = end + 4
+    assert offset == len(flv)
+    return tags
+
+
+async def _encode_test_flv(ffmpeg: str, size: str, frames: int) -> bytes:
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg, "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", f"color=c=blue:s={size}:r=8",
+        "-c:v", "libx264", "-threads", "2", "-preset", "ultrafast", "-tune", "zerolatency",
+        "-g", "8", "-frames:v", str(frames), "-f", "flv", "pipe:1",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        encoded, error = await asyncio.wait_for(proc.communicate(), 10)
+    finally:
+        await aiport_flv.terminate_process(proc)
+    if b"Unknown encoder" in error and b"libx264" in error:
+        pytest.skip("FFmpeg has no libx264 encoder")
+    assert proc.returncode == 0, error.decode()
+    return encoded
 
 
 def _free_port() -> int:
@@ -1364,7 +1398,7 @@ def test_rewrite_metadata_stream_name_handles_arbitrary_lengths():
     assert b"\x00\x0astreamName\x02\x00\x0aNEW_STREAM" in fallback
 
 
-async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path):
+async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monkeypatch):
     """One ffmpeg RTSP reader fans out to video1 + mid-stream video2 without restarting."""
     import stat
     import struct
@@ -1470,6 +1504,35 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path):
         assert aac_seq in received[0]
         assert keyframe in received[0]
 
+        # Local decoders join the current GOP and receive only their selected track.
+        async with asyncio.timeout(1):
+            while pframe not in received[0]:
+                await asyncio.sleep(0.01)
+        video = relay.subscribe_local()
+        audio = relay.subscribe_local(video=False, audio=True)
+        bootstrap = await asyncio.wait_for(video.read(), 1)
+        assert bootstrap[4] == 0x01
+        tags = _standard_flv_tags(bootstrap)
+        assert len(tags) >= 3 and {kind for kind, _, _ in tags} == {9}
+        assert [payload for _, _, payload in tags[:2]] == [avc_seq, keyframe]
+        assert tags[2][2] == pframe
+        audio_bootstrap = await asyncio.wait_for(audio.read(), 1)
+        assert audio_bootstrap[4] == 0x04
+        assert _standard_flv_tags(audio_bootstrap) == [(8, 0, aac_seq)]
+        live_audio = await asyncio.wait_for(audio.read(), 1)
+        assert _standard_flv_tags(audio_bootstrap[:13] + live_audio)[0][::2] == (8, audio_pkt)
+        audio.close()
+
+        # Stop draining video while Protect is still recording.
+        monkeypatch.setattr(aiport_flv, "_LOCAL_QUEUE_BYTES", 100)
+        before_overflow = len(received[0])
+        async with asyncio.timeout(2):
+            while not video.closed:
+                await asyncio.sleep(0.02)
+        assert video.source_ended and await video.read() is None
+        assert len(received[0]) > before_overflow and not closed_flags[0].is_set()
+        assert relay.restarts == 0
+
         # Mid-stream: Protect opens video2 (live view) while video1 is recording!
         v1_bytes_before = len(received[0])
         assert relay.set_channel("video2", dest, "MED_LIVE_002_LONGER") is True
@@ -1511,7 +1574,10 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path):
         await server.wait_closed()
 
 
-async def test_aiport_change_video_settings_keeps_multichannel_sinks_alive(tmp_path: Path):
+@pytest.mark.parametrize("with_local_subscriber", [False, True])
+async def test_aiport_change_video_settings_keeps_multichannel_sinks_alive(
+    tmp_path: Path, with_local_subscriber: bool,
+):
     """Separate ChangeVideoSettings RPCs for video1/video2/video3 share one relay without thrashing."""
     from keystone.aiport import PairedCameraState
 
@@ -1595,7 +1661,10 @@ async def test_aiport_change_video_settings_keeps_multichannel_sinks_alive(tmp_p
         assert cam.relay is relay_obj
         assert set(relay_obj.active_channels) == {"video1", "video3"}
 
-        # 5. Closing all remaining channels stops and clears the relay
+        subscriber = relay_obj.subscribe_local() if with_local_subscriber else None
+        relay_obj.bytes_sent = 512
+        relay_obj.running = True
+        # 5. Closing the last Protect channel only stops an unused relay.
         await svc._handle_change_video_settings(
             {
                 "deviceID": "CAM_NEST",
@@ -1606,7 +1675,14 @@ async def test_aiport_change_video_settings_keeps_multichannel_sinks_alive(tmp_p
             }
         )
         assert cam.channels == {}
-        assert cam.relay is None
+        assert cam.relay is (relay_obj if with_local_subscriber else None)
+        assert relay_obj.bytes_sent == 0 and not relay_obj.running
+        if subscriber is not None:
+            assert not subscriber.closed
+            camera_status = svc.status()["pairedCameras"][0]
+            assert (camera_status["relayRunning"], camera_status["channels"], camera_status["bytesSent"]) == (
+                False, {}, 0,
+            )
     finally:
         await svc._stop_camera_pipelines(cam)
 
@@ -1688,6 +1764,82 @@ async def test_camera_clock_retries_after_transient_rtsp_failure(tmp_path, monke
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
     await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=10)
     assert used_probe == [True, True, True, False]
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+async def test_shared_camera_clock_keeps_absolute_pts_after_analyzer_rejoin(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.enabled = False
+    svc.config.aiport.camera_clock = "ALL"
+    svc.config.aiport.detect_fps = 4
+    svc.config.aiport.snapshot_max_width = 0
+    cam.width, cam.height = 160, 96
+    cam.relay = svc._create_camera_relay(cam)
+    encoded = await _encode_test_flv(svc.config.ffmpeg_path, "160x96", 24)
+    video_tags = [(ts, data) for kind, ts, data in _standard_flv_tags(encoded) if kind == 9 and data[1] != 2]
+    launch = asyncio.create_subprocess_exec
+    upstream = asyncio.StreamReader()
+    upstream_launches = []
+    decoders = []
+    lookup = None
+
+    async def synthetic_camera(*args, **kwargs):
+        nonlocal lookup
+        if "-rtsp_transport" in args:
+            upstream_launches.append(args)
+            assert len(upstream_launches) == 1
+            clock = cam.relay._camera_clock
+            assert clock is not None and args[args.index("-write_prft") + 1] == "wallclock"
+            lookup = Mock(wraps=clock._calibration_for_pts)
+            monkeypatch.setattr(clock, "_calibration_for_pts", lookup)
+            (probe_fd,) = kwargs["pass_fds"]
+            for second in range(20, 28):
+                os.write(probe_fd, struct.pack(
+                    ">I4sIIQQ", 32, b"prft", 1 << 24, 1,
+                    (2_208_988_800 + 3600 + second) << 32, second * 90_000,
+                ))
+            stderr = asyncio.StreamReader()
+            stderr.feed_eof()
+            return SimpleNamespace(stdout=upstream, stderr=stderr, returncode=0)
+        assert "-copyts" in args and "-write_prft" not in args
+        assert args[args.index("-i") + 1] == "pipe:0"
+        proc = await launch(*args, **kwargs)
+        decoders.append(proc)
+        return proc
+
+    def publish_clip(start_ms):
+        upstream.feed_data(b"".join(
+            aiport_flv.build_flv_tag(9, payload, start_ms + pts, extended=False)
+            for pts, payload in video_tags
+        ))
+
+    async def until(predicate):
+        async with asyncio.timeout(8):
+            while not predicate():
+                await asyncio.sleep(0.02)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", synthetic_camera)
+    cam.relay.start()
+    svc._ensure_analyzer(cam)
+    try:
+        await until(lambda: lookup is not None and cam.relay._camera_clock.calibrated)
+        upstream.feed_data(encoded[:13])
+        publish_clip(20_000)
+        await until(lambda: cam.frames_analyzed >= 4)
+        assert lookup.call_args_list[0].args[0] == 20_000
+        decoders[0].kill()
+        await until(lambda: len(decoders) == 2)
+        before_rejoin = len(lookup.call_args_list)
+        publish_clip(23_000)
+        await until(lambda: len(lookup.call_args_list) >= before_rejoin + 2)
+        # FFmpeg can skip early frames while probing. Its first output still belongs
+        # to the cached 22-second GOP, with no rebasing or filler before that GOP.
+        first, second = (call.args[0] for call in lookup.call_args_list[before_rejoin:before_rejoin + 2])
+        assert 22_000 <= first < 23_000
+        assert second - first == 250
+        assert len(upstream_launches) == 1 and cam.relay.restarts == 0
+    finally:
+        await svc._stop_camera_pipelines(cam)
 
 
 async def test_camera_clock_retries_local_startup_with_backoff(tmp_path, monkeypatch, caplog):
@@ -1911,6 +2063,44 @@ async def test_videotoolbox_retries_with_p010_before_using_software(
         assert commands[2] == commands[1]
         assert cam.frames_analyzed == 1
     assert cam.hwaccel_disabled == (not alternate_works)
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+async def test_source_snapshot_decodes_4k_keyframe_from_shared_relay(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.width, cam.height = 3840, 2160
+    cam.relay = svc._create_camera_relay(cam)
+    encoded = await _encode_test_flv(svc.config.ffmpeg_path, "3840x2160", 1)
+    launch = asyncio.create_subprocess_exec
+    commands = []
+
+    async def synthetic_camera(*args, **kwargs):
+        commands.append(args)
+        if len(commands) == 1:
+            assert args[args.index("-i") + 1] == cam.stream_url
+            stdout = asyncio.StreamReader()
+            stdout.feed_data(encoded)
+            stderr = asyncio.StreamReader()
+            stderr.feed_eof()
+            return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=0)
+        assert "-rtsp_transport" not in args
+        assert args[args.index("-i") + 1] == "pipe:0"
+        return await launch(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", synthetic_camera)
+    try:
+        jpeg = await svc._source_snapshot(cam)
+        assert jpeg is not None
+        with Image.open(BytesIO(jpeg)) as image:
+            image.load()
+            assert image.format == "JPEG" and image.size == (3840, 2160)
+        keyframe = await cam.relay.snapshot_keyframe_flv()
+        assert keyframe is not None and keyframe[4] == 0x01
+        tags = _standard_flv_tags(keyframe)
+        assert [(kind, data[:2]) for kind, _, data in tags] == [(9, b"\x17\x00"), (9, b"\x17\x01")]
+        assert len(commands) == 2
+    finally:
+        await svc._stop_camera_pipelines(cam)
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
@@ -2612,18 +2802,331 @@ async def test_flv_relay_reports_h264_requirement(tmp_path: Path, include_audio:
         include_audio=include_audio,
     )
     try:
-        relay.start()
+        local = relay.subscribe_local()
         async with asyncio.timeout(3):
             while relay.last_error is None:
                 await asyncio.sleep(0.05)
         assert "Set the camera's main stream encoding to H.264" in relay.last_error
         assert "incompatible with output codec id" in relay.last_error
+        assert relay.avc_incompatible and await asyncio.wait_for(local.read(), 1) is None
+        assert await relay.snapshot_keyframe_flv() is None
+        cam = PairedCameraState(device_id=relay.device_id, stream_url=relay.rtsp_url, relay=relay)
+        assert AiPortService._local_flv_relay(cam) is None
         assert relay.audio_active is include_audio
         assert not relay.running
     finally:
         await relay.stop()
         server.close()
         await server.wait_closed()
+
+
+async def test_onvif_stream_control_recreates_avc_incompatible_relay(tmp_path: Path, monkeypatch):
+    """A fresh OnvifStreamControl with the same URL/audio retries AVC ingest after H.265 -> H.264."""
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    monkeypatch.setattr(svc, "_ensure_analyzer", lambda cam: None)
+    monkeypatch.setattr(svc, "_sync_audio_vad", AsyncMock())
+    monkeypatch.setattr(svc, "_emit_camera_ready", AsyncMock())
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
+
+    pair = {
+        "deviceID": "112233445566",
+        "streaming": True,
+        "streamUrl": "rtsp://192.0.2.10/stream",
+        "audio": True,
+    }
+    await svc._dispatch_rpc("OnvifStreamControl", pair)
+    cam = svc._cameras["112233445566"]
+    first_relay = cam.relay
+    assert first_relay is not None
+    cam.channels["video1"] = ("tcp://127.0.0.1:7550", "112233445566_0")
+    first_relay.avc_incompatible = True
+
+    try:
+        reply = await svc._dispatch_rpc("OnvifStreamControl", pair)
+        assert reply == {"status": "started", "usedPoints": 3}
+        assert cam.relay is not None and cam.relay is not first_relay
+        assert not cam.relay.avc_incompatible
+        assert cam.relay.active_channels == ["video1"]
+        assert AiPortService._local_flv_relay(cam) is cam.relay
+    finally:
+        await svc._stop_camera_pipelines(cam)
+
+
+async def test_flv_relay_recovers_from_clock_probe_startup_failure(monkeypatch):
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path="ffmpeg", device_id="CAM_CLOCK", rtsp_url="rtsp://192.0.2.10/stream",
+        include_audio=False, camera_clock=True,
+    )
+    attempts = []
+    reconnected = asyncio.Event()
+
+    async def launch(*args, **kwargs):
+        probing = "-write_prft" in args
+        attempts.append(probing)
+        stdout = asyncio.StreamReader()
+        stderr = asyncio.StreamReader()
+        if probing:
+            assert "pass_fds" in kwargs
+            stderr.feed_data(b"Unrecognized option 'write_prft'.\nError opening output files.\n")
+            stdout.feed_eof()
+        else:
+            reconnected.set()
+        stderr.feed_eof()
+        return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    first = relay.subscribe_local()
+    try:
+        assert await asyncio.wait_for(first.read(), 1) is None
+        second = relay.subscribe_local()
+        await asyncio.wait_for(reconnected.wait(), 1)
+        assert attempts == [True, False]
+        assert not second.closed and not relay.avc_incompatible
+    finally:
+        await relay.stop()
+
+
+async def test_flv_relay_preserves_multi_pps_avc_for_local_consumers(monkeypatch):
+    """Protect receives normalized single-SPS/PPS AVC config; local decoders keep the original."""
+    sps = b"\x67\x42\x00\x1e"
+    pps0 = b"\x68\xce\x3c\x80"
+    pps1 = b"\x68\xee\x3c\x80"
+    raw_avc = (
+        b"\x17\x00\x00\x00\x00\x01\x42\x00\x1e\xff"
+        + b"\xe1" + struct.pack(">H", len(sps)) + sps
+        + b"\x02"
+        + struct.pack(">H", len(pps0)) + pps0
+        + struct.pack(">H", len(pps1)) + pps1
+    )
+    normalized_avc = aiport_flv.normalize_avc_sequence_header(raw_avc)
+    assert normalized_avc != raw_avc
+    keyframe = b"\x17\x01\x00\x00\x00\x00\x00\x00\x01\x65"
+
+    received = bytearray()
+
+    async def handle_ingest(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while chunk := await reader.read(65536):
+                received.extend(chunk)
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle_ingest, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    upstream = asyncio.StreamReader()
+    upstream.feed_data(
+        b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+        + aiport_flv.build_flv_tag(9, raw_avc, 0, extended=False)
+        + aiport_flv.build_flv_tag(9, keyframe, 33, extended=False)
+    )
+
+    async def fake_exec(*_args, **_kwargs):
+        stderr = asyncio.StreamReader()
+        stderr.feed_eof()
+        return SimpleNamespace(stdout=upstream, stderr=stderr, returncode=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path="ffmpeg", device_id="CAM_PPS", rtsp_url="rtsp://192.0.2.10/stream",
+        destination=f"tcp://127.0.0.1:{port}", stream_name="CAM_PPS_0", include_audio=False,
+    )
+    local = relay.subscribe_local()
+    try:
+        bootstrap = await asyncio.wait_for(local.read(), 2)
+        assert bootstrap is not None
+        tags = _standard_flv_tags(bootstrap)
+        assert tags[0][2] == raw_avc
+        snap = await relay.snapshot_keyframe_flv(timeout=1.0)
+        assert snap is not None and _standard_flv_tags(snap)[0][2] == raw_avc
+        async with asyncio.timeout(2):
+            while relay._sinks["video1"].writer is None:
+                await asyncio.sleep(0.01)
+        upstream.feed_data(aiport_flv.build_flv_tag(9, b"\x27\x01\x00\x00\x00\x41", 66, extended=False))
+        async with asyncio.timeout(2):
+            while normalized_avc not in received:
+                await asyncio.sleep(0.01)
+        assert raw_avc not in received
+    finally:
+        local.close()
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+
+
+async def test_snapshot_keyframe_rejects_stale_keyframe():
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path="ffmpeg", device_id="CAM_STALE", rtsp_url="rtsp://192.0.2.10/stream",
+        include_audio=False,
+    )
+    relay._avc_sequence = b"\x17\x00\x00\x00\x00\x01\x42\x00\x1e\xff\xe1\x00\x02\x67\x42\x01\x00\x01\x68"
+    keyframe_wire = aiport_flv.build_flv_tag(9, b"\x17\x01\x00\x00\x00\x65", 0)
+    relay._keyframe = (0, keyframe_wire)
+    relay._keyframe_at = 0.0  # Stale (> 10s ago)
+    relay.start = lambda: None  # type: ignore[method-assign]
+    assert await relay.snapshot_keyframe_flv(timeout=0.05, max_age=10.0) is None
+
+    relay._keyframe_at = aiport_flv.time.monotonic()
+    fresh = await relay.snapshot_keyframe_flv(timeout=0.05, max_age=10.0)
+    assert fresh is not None
+
+
+async def test_h265_avc_incompatible_relay_does_not_freeze_stream_clock(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    svc._started_at -= 60.0
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path="ffmpeg", device_id="CAM_HEVC", rtsp_url="rtsp://192.0.2.10/stream",
+    )
+    relay.avc_incompatible = True
+    cam = PairedCameraState(device_id="CAM_HEVC", stream_url="rtsp://192.0.2.10/stream", relay=relay)
+    _, stream_ms, _ = svc._audio_clocks(cam)
+    assert stream_ms >= 59_000
+
+
+async def test_stalled_protect_sink_does_not_delay_local_subscribers(monkeypatch):
+    """A Protect sink with a backed-up write buffer never blocks local FLV fan-out."""
+    avc_seq = b"\x17\x00\x00\x00\x00\x01\x42\x00\x1e\xff\xe1\x00\x02\x67\x42\x01\x00\x01\x68"
+    keyframe = b"\x17\x01\x00\x00\x00\x65"
+    upstream = asyncio.StreamReader()
+    upstream.feed_data(
+        b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+        + aiport_flv.build_flv_tag(9, avc_seq, 0, extended=False)
+        + aiport_flv.build_flv_tag(9, keyframe, 33, extended=False)
+    )
+
+    async def fake_exec(*_args, **_kwargs):
+        stderr = asyncio.StreamReader()
+        stderr.feed_eof()
+        return SimpleNamespace(stdout=upstream, stderr=stderr, returncode=0)
+
+    class _StalledTransport:
+        def get_write_buffer_size(self) -> int:
+            return 128 * 1024  # Above 64 KiB, below 2 MiB
+
+    class _StalledWriter:
+        transport = _StalledTransport()
+
+        def is_closing(self) -> bool:
+            return False
+
+        def write(self, _data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            await asyncio.sleep(30)  # Must never be awaited on the fan-out path
+
+        def close(self) -> None:
+            pass
+
+        async def wait_closed(self) -> None:
+            pass
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path="ffmpeg", device_id="CAM_STALL", rtsp_url="rtsp://192.0.2.10/stream",
+        destination="tcp://127.0.0.1:7550", stream_name="CAM_STALL_0", include_audio=False,
+    )
+    sink = relay._sinks["video1"]
+    sink.writer = _StalledWriter()  # type: ignore[assignment]
+    sink.initialized = True
+    local = relay.subscribe_local()
+    try:
+        # Must arrive well below the 2.0s drain timeout even with a stalled Protect writer.
+        bootstrap = await asyncio.wait_for(local.read(), timeout=0.5)
+        assert bootstrap is not None
+        assert len(_standard_flv_tags(bootstrap)) >= 2
+    finally:
+        local.close()
+        await relay.stop()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+async def test_camera_clock_probe_aligns_with_flv_when_video_starts_after_audio():
+    """MP4 prft probe preserves FLV timestamp origin even when audio starts earlier than video."""
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None
+    gen = await asyncio.create_subprocess_exec(
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=15:duration=2",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+        "-filter_complex", "[0:v]setpts=PTS+1.5/TB[v]",
+        "-map", "[v]", "-map", "1:a",
+        "-c:v", "libx264", "-preset", "ultrafast", "-g", "15", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "48000", "-ac", "1", "-b:a", "64k",
+        "-f", "matroska", "pipe:1",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    mkv, gen_err = await asyncio.wait_for(gen.communicate(), 10)
+    if b"Unknown encoder" in gen_err and b"libx264" in gen_err:
+        pytest.skip("FFmpeg has no libx264 encoder")
+    assert gen.returncode == 0, gen_err.decode()
+
+    r_fd, w_fd = os.pipe()
+    probe_read = os.fdopen(r_fd, "rb", buffering=0)
+    probe_stream = asyncio.StreamReader()
+    transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(probe_stream), probe_read,
+    )
+    mp4_chunks: list[bytes] = []
+
+    async def drain_mp4():
+        while chunk := await probe_stream.read(65536):
+            mp4_chunks.append(chunk)
+
+    drain_task = asyncio.create_task(drain_mp4())
+    try:
+        from keystone.aiport_camera_clock import CameraClock
+
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-fflags", "+genpts+nobuffer",
+            "-probesize", "1000000", "-analyzeduration", "2000000",
+            "-f", "matroska", "-i", "pipe:0",
+            "-map", "0:v:0", "-c:v", "copy", "-tag:v", "7",
+            "-map", "0:a:0?", "-c:a", "aac", "-ar", "48000", "-ac", "1", "-b:a", "64k",
+            "-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1",
+            *CameraClock.probe_output_args(w_fd),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, pass_fds=(w_fd,),
+        )
+        os.close(w_fd)
+        w_fd = -1
+        flv_out, err = await asyncio.wait_for(proc.communicate(mkv), 10)
+        assert proc.returncode == 0, err.decode()
+        await asyncio.wait_for(drain_task, 2)
+    finally:
+        if w_fd >= 0:
+            os.close(w_fd)
+        transport.close()
+        if not drain_task.done():
+            drain_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await drain_task
+
+    flv_pts = [
+        ts + int.from_bytes(payload[2:5], "big", signed=True)
+        for kind, ts, payload in _standard_flv_tags(flv_out)
+        if kind == 9 and len(payload) >= 5 and payload[1] == 1
+    ]
+    mp4_out = b"".join(mp4_chunks)
+    prft_pts = []
+    offset = 0
+    while offset + 8 <= len(mp4_out):
+        size, kind = struct.unpack(">I4s", mp4_out[offset:offset + 8])
+        if kind == b"prft" and size == 32 and offset + 32 <= len(mp4_out):
+            _, _, _, pts = struct.unpack(">IIQQ", mp4_out[offset + 8:offset + 32])
+            prft_pts.append(pts * 1000 // 90_000)
+        offset += size if size >= 8 else 8
+
+    assert flv_pts and prft_pts
+    assert flv_pts[0] >= 1000
+    assert abs(flv_pts[0] - prft_pts[0]) <= 2
 
 
 async def test_flv_relay_start_ignored_while_stop_in_progress():

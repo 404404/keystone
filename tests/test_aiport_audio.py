@@ -497,6 +497,25 @@ FAKE_FFMPEG = """
 import sys, time, struct, math
 url = sys.argv[sys.argv.index("-i") + 1]
 out = sys.stdout.buffer
+if "-tag:v" in sys.argv:
+    from keystone.aiport_flv import build_flv_tag
+    out.write(b"FLV" + bytes([1, 5, 0, 0, 0, 9, 0, 0, 0, 0]))
+    out.write(build_flv_tag(8, bytes.fromhex("af001190"), 0, extended=False))
+    for ts in range(0, 60000, 20):
+        out.write(build_flv_tag(9, bytes.fromhex("17010000000000000165"), ts, extended=False))
+        out.write(build_flv_tag(8, bytes.fromhex("af0142"), ts, extended=False))
+        out.flush()
+        time.sleep(0.02)
+    sys.exit(0)
+if url == "pipe:0":
+    source = sys.stdin.buffer
+    assert source.read(13) == b"FLV" + bytes([1, 4, 0, 0, 0, 9, 0, 0, 0, 0])
+    for expected in ("af001190", "af0142"):
+        tag_header = source.read(11)
+        assert tag_header[0] == 8
+        assert source.read(int.from_bytes(tag_header[1:4], "big")).hex() == expected
+        source.read(4)
+    url = "speech-hold"
 def write(seconds, amp):
     n = int(16000 * seconds)
     out.write(struct.pack("<%dh" % n, *[int(amp * 32767 * math.sin(i * 0.2)) for i in range(n)]))
@@ -2730,3 +2749,26 @@ async def test_disabling_speech_during_suspended_yamnet_verify_emits_no_speech_e
     await asyncio.sleep(0.1)
     assert all(e.get("alrmSpeak") != "enter" for e in _audio(sent))
     await svc._stop_camera_pipelines(cam)
+
+
+async def test_smart_audio_falls_back_to_direct_rtsp_when_relay_is_video_only(tmp_path: Path):
+    """When the shared relay fell back to -an, Smart Audio recovers via direct RTSP."""
+    svc = _service(tmp_path / "video_only_relay")
+    sent = _capture(svc)
+    relay = FlvStreamRelay(
+        ffmpeg_path=svc.config.ffmpeg_path,
+        device_id=CAM,
+        rtsp_url="rtsp://cam/speech-hold",
+        include_audio=True,
+    )
+    relay._use_audio = False  # Simulates prior _AudioHeaderError video-only fallback
+    cam = PairedCameraState(
+        device_id=CAM, stream_url="rtsp://cam/speech-hold", audio=True, relay=relay
+    )
+    svc._cameras[CAM] = cam
+    try:
+        await svc._dispatch_rpc("ChangeAudioEventsSettings", _settings(speak=1))
+        await _wait_for(lambda: any(e.get("alrmSpeak") == "enter" for e in _audio(sent)))
+        assert not relay._local_subscribers
+    finally:
+        await svc._stop_camera_pipelines(cam)
