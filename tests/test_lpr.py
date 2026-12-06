@@ -295,6 +295,23 @@ def test_recognizer_reverifies_sha256_before_session_load(tmp_path: Path, monkey
     assert created == [] and not rec.ready
 
 
+def test_recognizer_gpu_rebuild_reverifies_sha256(tmp_path: Path, monkeypatch):
+    model = tmp_path / "det.onnx"
+    model.write_bytes(b"pinned model")
+    rec = LicensePlateRecognizer(LprConfig(enabled=True, model_dir=str(tmp_path)))
+    spec = dataclasses.replace(
+        rec.detector_spec, filename=model.name, sha256=hashlib.sha256(b"pinned model").hexdigest()
+    )
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(lpr_mod, "ensure_lpr_model", lambda *a, **k: model)
+    monkeypatch.setattr(lpr_mod, "create_onnx_session", lambda path, **kw: (seen.update(kw), (None, "CPU"))[1])
+    rec._load_verified(spec, label="lpr:detector")
+    seen["verify"]()  # the file the session was built from still passes
+    model.write_bytes(b"swapped after load")
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        seen["verify"]()
+
+
 def test_pinned_models_are_permissive_and_immutable():
     for spec in [*lpr_mod.PLATE_DETECTORS.values(), *lpr_mod.PLATE_OCR_MODELS.values()]:
         assert spec.license in {"MIT", "Apache-2.0", "BSD-3-Clause"}

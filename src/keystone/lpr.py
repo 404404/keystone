@@ -595,10 +595,15 @@ class LicensePlateRecognizer:
         path = ensure_lpr_model(
             spec, self.model_dir, auto_download=bool(self.config.auto_download), downloader=self._downloader
         )
-        # Re-verify immediately before load so a file swapped after the check is never trusted.
-        digest = _sha256_file(path)
-        if digest != spec.sha256:
-            raise RuntimeError(f"SHA-256 mismatch for {path}: got {digest}, expected {spec.sha256}")
+
+        def verify() -> None:
+            digest = _sha256_file(path)
+            if digest != spec.sha256:
+                raise RuntimeError(f"SHA-256 mismatch for {path}: got {digest}, expected {spec.sha256}")
+
+        # Re-verify immediately before every load, including a GPU rebuild after a fallback,
+        # so a file swapped after the check is never trusted.
+        verify()
         threads = max(1, int(self.config.threads))
         if self._session_factory is not None:
             return self._session_factory(path, threads)
@@ -611,6 +616,7 @@ class LicensePlateRecognizer:
             allow_migraphx=allow_migraphx,
             allow_coreml=allow_coreml,
             label=label,
+            verify=verify,
         )
         return sess
 
