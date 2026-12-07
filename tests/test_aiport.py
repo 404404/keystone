@@ -1805,6 +1805,27 @@ def _analyzer_camera(tmp_path, lpr=None):
     return svc, cam
 
 
+async def test_analyzer_status_warns_after_three_minutes_without_a_frame(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.stream_requested_at = 100.0
+    now = 279.0
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now))
+    assert not svc.status()["pairedCameras"][0]["analyzerStalled"]
+    now += 1
+    assert svc.status()["pairedCameras"][0]["analyzerStalled"]
+
+    cam.frames_analyzed = 1
+    cam.latest_frame_at = now
+    assert not svc.status()["pairedCameras"][0]["analyzerStalled"]
+    now += 180
+    assert svc.status()["pairedCameras"][0]["analyzerStalled"]
+    # An interrupted replacement can leave this flag set on an active pairing.
+    cam.stopping_pipelines = True
+    assert svc.status()["pairedCameras"][0]["analyzerStalled"]
+    await svc._retire_camera(cam.device_id)
+    assert svc.status()["pairedCameras"] == []
+
+
 @pytest.mark.parametrize("enabled_in_protect", [True, False])
 async def test_analyzer_filters_animals_before_baseline_and_tracking(tmp_path, monkeypatch, enabled_in_protect):
     svc, cam = _analyzer_camera(tmp_path)
