@@ -185,6 +185,9 @@ class AccelerationConfig:
     migraphx_cache_dir: str = ""  # Defaults to <state_dir>/migraphx_cache
     ffmpeg_hwaccel: str = "auto"  # "none" | "auto" | "vaapi" | "videotoolbox"
     ffmpeg_device: str = DEFAULT_VAAPI_DEVICE
+    ffmpeg_transcode: str = "auto"
+    ffmpeg_transcode_rc_mode: str = "bitrate"
+    ffmpeg_transcode_qp: int = 26
     # When the GPU context is lost (e.g. an Intel xe engine reset), exit so systemd/Docker
     # restart Keystone with a fresh one. After gpu_loss_max_restarts such restarts within
     # gpu_loss_window_minutes, start on the CPU instead to avoid a restart loop.
@@ -851,6 +854,8 @@ class Config:
             ("coreml_compute_units", COREML_COMPUTE_UNITS),
             ("coreml_model_format", COREML_MODEL_FORMATS),
             ("migraphx_precision", MIGRAPHX_PRECISIONS),
+            ("ffmpeg_transcode", ("auto", "none", "vaapi")),
+            ("ffmpeg_transcode_rc_mode", ("bitrate", "cqp")),
         ):
             value = str(getattr(acc, field_name) or choices[0]).strip()
             normalized = next((choice for choice in choices if choice.lower() == value.lower()), None)
@@ -869,6 +874,14 @@ class Config:
             )
         acc.ffmpeg_hwaccel = normalize_ffmpeg_hwaccel(acc.ffmpeg_hwaccel)
         acc.ffmpeg_device = (acc.ffmpeg_device or "").strip() or DEFAULT_VAAPI_DEVICE
+        qp_error = "acceleration.ffmpeg_transcode_qp must be an integer from 1 to 51"
+        try:
+            qp = int(str(acc.ffmpeg_transcode_qp))
+        except ValueError as exc:
+            raise ValueError(qp_error) from exc
+        if not 1 <= qp <= 51:
+            raise ValueError(qp_error)
+        acc.ffmpeg_transcode_qp = qp
         acc.restart_on_gpu_loss = (
             _as_bool(acc.restart_on_gpu_loss)
             if isinstance(acc.restart_on_gpu_loss, str)
@@ -1273,6 +1286,9 @@ def load_config(
         ),
         ("ACCEL_FFMPEG_HWACCEL", cfg.acceleration, "ffmpeg_hwaccel", str),
         ("ACCEL_FFMPEG_DEVICE", cfg.acceleration, "ffmpeg_device", str),
+        ("ACCEL_FFMPEG_TRANSCODE", cfg.acceleration, "ffmpeg_transcode", str),
+        ("ACCEL_FFMPEG_TRANSCODE_RC_MODE", cfg.acceleration, "ffmpeg_transcode_rc_mode", str),
+        ("ACCEL_FFMPEG_TRANSCODE_QP", cfg.acceleration, "ffmpeg_transcode_qp", int),
         ("SEARCH_LANGUAGE", cfg.search, "language", str),
         ("SEARCH_AUTO_DEFAULT_LANGUAGE", cfg.search, "auto_default_language", str),
         ("SEARCH_TRANSLATION_ENABLED", cfg.search.translation, "enabled", _search_env_bool),

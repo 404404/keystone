@@ -359,7 +359,7 @@ aiport:
   enabled: true
 ```
 
-Set the camera's main stream to **H.264 (AVC)** before pairing. The virtual AI Port requires H.264 for live view and recordings. If a camera only sends H.265 (HEVC) and `acceleration.ffmpeg_hwaccel` is `auto` or `vaapi` with a usable VA-API render node, Keystone re-encodes the stream to H.264 on the GPU automatically. Otherwise detections can still work while Protect receives no video from the relay. Change the encoding on the camera or in the ONVIF bridge that provides the stream.
+The virtual AI Port requires H.264 (AVC) for live view and recordings. Keystone relays native H.264 without re-encoding. For H.265 (HEVC) cameras, Keystone can [re-encode the video to H.264 using VA-API](#ai-port-va-api-transcoding). If transcoding is unavailable or fails, detections can still work through direct RTSP analysis while Protect receives no video from the relay.
 
 Restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi Devices**, pair your ONVIF cameras (or older UniFi cameras without smart detections) to it (up to 10 HD cameras), and enable the smart detections you want on each camera. Package detection and all 9 Protect Smart Audio alarms load automatically only when you enable them in Protect.
 
@@ -588,17 +588,17 @@ pip install 'onnxruntime-openvino>=1.21.0' 'openvino>=2025.0.0'
 pip install 'openvino-genai>=2026.2.0'
 ```
 
-Configure inference and video decode under `acceleration` in `config.yaml`.
+Configure inference and video acceleration under `acceleration` in `config.yaml`.
 
 ```yaml
 acceleration:
   enabled: true                  # Set false for CPU inference and software video decode
   provider: auto                  # auto | cpu | openvino | coreml | cuda | migraphx
   openvino_device: "AUTO:GPU,CPU" # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU
-  ffmpeg_hwaccel: auto            # none | auto | vaapi | videotoolbox (AI Port decode only)
+  ffmpeg_hwaccel: auto            # none | auto | vaapi | videotoolbox (AI Port decode)
 ```
 
-Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone's service environment to force CPU inference and software decoding regardless of the backend settings. The default is `true`, which allows the configured providers to be used when available. To install the feature before the next versioned release is tagged, set `release=main` in the [Proxmox or Linux install command](#proxmox-lxc-debian-or-ubuntu).
+Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone's service environment to force CPU inference and software decoding and disable hardware transcoding. The default is `true`, which allows the configured providers to be used when available. To install the feature before the next versioned release is tagged, set `release=main` in the [Proxmox or Linux install command](#proxmox-lxc-debian-or-ubuntu).
 
 If OpenVINO fails to initialize, Keystone logs a warning and falls back to CPU automatically. When OpenVINO finds no GPU or NPU for an `AUTO` device, models run on ONNX Runtime's CPU provider. `openvino_device: CPU` runs them on OpenVINO's CPU plugin instead, which can use several GB more memory. Active providers show up on the status dashboard and in `/api/status`.
 
@@ -612,6 +612,43 @@ At AI Port startup, Keystone warns and uses software decode if an explicitly req
 - **Automatic recovery:** If a GPU reset still drops the OpenCL context (`CL_OUT_OF_RESOURCES`), after 3 device-lost errors within 2 minutes Keystone logs the cause and exits with code `75` so systemd or Docker restarts it with a fresh context. If that happens 3 times within 30 minutes, Keystone starts on CPU instead to prevent a restart loop, and the dashboard flags the GPU as suspended. A manual restart (`systemctl restart keystone` / `docker compose restart`) clears that history and retries the GPU. Tune or disable with `acceleration.restart_on_gpu_loss`, `gpu_loss_max_restarts`, and `gpu_loss_window_minutes` (set `restart_on_gpu_loss: false` if running without a process supervisor).
 
 </details>
+
+### AI Port VA-API transcoding
+
+`acceleration.ffmpeg_transcode` controls the H.264 encoder used when the AI Port relay cannot pass through a camera's video.
+
+| Mode | Relay behavior |
+| --- | --- |
+| `auto` (default) | Use VA-API for both decoding and encoding when `ffmpeg_hwaccel` is `auto` or `vaapi` and the configured render node is accessible. |
+| `none` | Disable the relay's automatic transcoding. |
+| `vaapi` | Use VA-API encoding when the configured render node is accessible. The relay uses VA-API decoding with `ffmpeg_hwaccel: auto` or `vaapi`, and software decoding with `none` or `videotoolbox`. |
+
+The encoder uses `ffmpeg_device` (default `/dev/dri/renderD128`). In Docker, pass the render device through and give Keystone read and write access. The source resolution must fit the encoder's limits. For example, an Intel UHD P630 driver may cap the encode width at 4096 pixels.
+
+`ffmpeg_transcode_rc_mode: bitrate` keeps the default 8 Mbps target and 12 Mbps maximum. For older Intel GPUs whose drivers only offer constant quantization parameter (CQP) rate control, use `cqp`. Set `ffmpeg_transcode_qp` to an integer from 1 to 51 (default 26). Lower values generally preserve more detail and produce larger recordings. With CQP, bandwidth and storage use vary with scene complexity.
+
+For an older Intel GPU with unstable HEVC decoding, the following configuration uses software decoding, VA-API encoding, and OpenVINO GPU inference. Software HEVC decoding increases CPU use, especially with high-resolution streams or several cameras.
+
+```yaml
+acceleration:
+  provider: openvino
+  openvino_device: GPU
+  ffmpeg_hwaccel: none
+  ffmpeg_transcode: vaapi
+  ffmpeg_transcode_rc_mode: cqp
+  ffmpeg_transcode_qp: 26
+```
+
+For Docker, including Unraid, set the equivalent variables or update the mounted `config.yaml`.
+
+```dotenv
+KEYSTONE_ACCEL_PROVIDER=openvino
+KEYSTONE_ACCEL_OPENVINO_DEVICE=GPU
+KEYSTONE_ACCEL_FFMPEG_HWACCEL=none
+KEYSTONE_ACCEL_FFMPEG_TRANSCODE=vaapi
+KEYSTONE_ACCEL_FFMPEG_TRANSCODE_RC_MODE=cqp
+KEYSTONE_ACCEL_FFMPEG_TRANSCODE_QP=26
+```
 
 ### NVIDIA CUDA with Docker Compose
 
