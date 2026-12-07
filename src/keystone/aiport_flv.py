@@ -11,7 +11,7 @@ import re
 import ssl
 import struct
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import BinaryIO
 from urllib.parse import parse_qs, urlsplit
@@ -458,6 +458,8 @@ class FlvStreamRelay:
         camera_clock: bool = False,
         local_consumers_wanted: Callable[[], bool] | None = None,
         vaapi_transcode: VaapiTranscode | None = None,
+        max_consecutive_failures: int = 0,
+        on_unavailable: Callable[[], None] | None = None,
     ) -> None:
         self.ffmpeg_path = ffmpeg_path
         self._vaapi_transcode = vaapi_transcode
@@ -491,12 +493,16 @@ class FlvStreamRelay:
         self._gop: list[tuple[int, bytes]] = []
         self._media_changed = asyncio.Event()
         self._snapshot_waiters = 0
+        self._probe_waiters = 0
+        self.max_consecutive_failures = max(0, int(max_consecutive_failures))
+        self._on_unavailable = on_unavailable
         self._camera_clock_enabled = camera_clock
         self._camera_clock: CameraClock | None = None
         self._clock_retry_at = 0.0
         self._clock_backoff = 1.0
         self._clock_startup_failed = False
         self.avc_incompatible = False
+        self.unavailable = False
 
         self._sinks: dict[str, _FlvChannelSink] = {}
         if destination:
@@ -536,7 +542,12 @@ class FlvStreamRelay:
 
     @property
     def has_local_consumers(self) -> bool:
-        return bool(self._local_subscribers or self._snapshot_waiters or self._local_consumers_wanted())
+        return bool(
+            self._local_subscribers
+            or self._snapshot_waiters
+            or self._probe_waiters
+            or self._local_consumers_wanted()
+        )
 
     def subscribe_local(self, *, video: bool = True, audio: bool = False) -> LocalFlvSubscription:
         if video == audio:
@@ -611,6 +622,35 @@ class FlvStreamRelay:
         finally:
             self._snapshot_waiters -= 1
         return None
+
+    @contextlib.contextmanager
+    def hold_probe(self) -> Iterator[None]:
+        """Keep the relay's upstream active while probing and handing off sinks."""
+        self._probe_waiters += 1
+        try:
+            yield
+        finally:
+            self._probe_waiters -= 1
+
+    async def wait_until_ready(
+        self, *, timeout: float = 15.0, max_failures: int = 2
+    ) -> bool:
+        """Wait until the relay emits an AVC sequence header and keyframe, or fails."""
+        with self.hold_probe():
+            if not self._stopped:
+                self.start()
+            try:
+                async with asyncio.timeout(timeout):
+                    while not self._stopped and not self.avc_incompatible and not self.unavailable:
+                        if self._keyframe is not None and self._avc_sequence is not None:
+                            return True
+                        if max_failures > 0 and self._consecutive_failures >= max_failures:
+                            return False
+                        self._media_changed.clear()
+                        await self._media_changed.wait()
+            except TimeoutError:
+                pass
+        return False
 
     def channel_status(self) -> dict[str, dict[str, object]]:
         return {
@@ -789,7 +829,12 @@ class FlvStreamRelay:
         return now_wall, self.last_stream_clock_ms
 
     def start(self) -> None:
-        if self._stopping or self.avc_incompatible or (self._task is not None and not self._task.done()):
+        if (
+            self._stopping
+            or self.avc_incompatible
+            or self.unavailable
+            or (self._task is not None and not self._task.done())
+        ):
             return
         self._stopped = False
         self._stream_established = False
@@ -911,8 +956,22 @@ class FlvStreamRelay:
                     )
                 if self.avc_incompatible:
                     LOG.warning("FLV relay for %s unavailable (%s)", self.device_id, self.last_error)
+                    self.unavailable = True
                     break
                 self._consecutive_failures += 1
+                if (
+                    self.max_consecutive_failures > 0
+                    and self._consecutive_failures >= self.max_consecutive_failures
+                ):
+                    LOG.warning(
+                        "FLV relay for %s (%s) unavailable after %d consecutive failures (%s)",
+                        self.device_id,
+                        self.stream_name or ",".join(self._sinks),
+                        self._consecutive_failures,
+                        self.last_error,
+                    )
+                    self.unavailable = True
+                    break
                 error_key = _HEX_ADDR_RE.sub("0x", self.last_error)
                 now_mono = time.monotonic()
                 should_warn = (
@@ -952,6 +1011,9 @@ class FlvStreamRelay:
                     self.restarts += 1
             if not self._stopped:
                 await asyncio.sleep(delay)
+        self._media_changed.set()
+        if self.unavailable and not self._stopped and self._on_unavailable is not None:
+            self._on_unavailable()
 
     def _write_to_sink(self, sink: _FlvChannelSink, data: bytes) -> bool:
         writer = sink.writer
@@ -1294,7 +1356,7 @@ class FlvStreamRelay:
                 wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
 
                 if tag_type in (_FLV_VIDEO, _FLV_AUDIO):
-                    if not self._stream_established:
+                    if not self._stream_established and cached_avc_seq is not None and is_keyframe:
                         self._stream_established = True
                         self._transcode_verified |= self.transcoding
                         if self._consecutive_failures > 0:
