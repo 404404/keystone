@@ -9,7 +9,7 @@ import os
 import re
 import secrets
 import socket
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, is_dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -1402,7 +1402,16 @@ def load_config(
         ("WEB_PORT", cfg.web, "port", int),
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
     ]
-    sections = {id(value): key for key, value in vars(cfg).items()}
+    # Dotted paths of every nested section, so an option such as search.translation.enabled
+    # can be reported; a top-level-only map raised KeyError for those at startup.
+    sections: dict[int, str] = {}
+    pending: list[tuple[str, Any]] = [("", cfg)]
+    while pending:
+        prefix, node = pending.pop()
+        for key, value in vars(node).items():
+            if is_dataclass(value):
+                sections[id(value)] = f"{prefix}{key}"
+                pending.append((f"{prefix}{key}.", value))
     for suffix, target, attr, cast in env_map:
         name = env_var(suffix)
         raw_val = os.environ.get(name)
@@ -1414,7 +1423,9 @@ def load_config(
         if env_messages is not None and (ignored or value != old):
             section = "" if target is cfg else sections[id(target)]
             key = f"{section}.{attr}" if section else attr
-            yaml_section = raw.get(section) if section else raw
+            yaml_section: Any = raw
+            for part in section.split(".") if section else ():
+                yaml_section = yaml_section.get(part) if isinstance(yaml_section, dict) else None
             in_yaml = isinstance(yaml_section, dict) and yaml_section.get(attr) is not None
             if ignored:
                 source = "config.yaml" if in_yaml else "its default"

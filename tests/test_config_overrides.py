@@ -93,3 +93,27 @@ def test_reporting_allows_an_environment_override_to_repair_invalid_yaml(tmp_pat
     assert messages == [
         (logging.INFO, "acceleration.provider=cpu from KEYSTONE_ACCEL_PROVIDER (config.yaml: invalid)")
     ]
+
+
+def test_reporting_names_nested_sections_set_from_the_environment(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    path.write_text("search:\n  translation:\n    backend: dictionary\n")
+    monkeypatch.setenv("KEYSTONE_SEARCH_LANGUAGE", "nl")
+    monkeypatch.setenv("KEYSTONE_SEARCH_TRANSLATION_ENABLED", "true")
+    monkeypatch.setenv("KEYSTONE_SEARCH_TRANSLATION_BACKEND", "ollama")
+    monkeypatch.setenv("KEYSTONE_SEARCH_TRANSLATION_OLLAMA_MODEL", "example-model")
+    messages = []
+    cfg = load_config(path, env_messages=messages)
+    assert cfg.search.translation.enabled is True
+    assert cfg.search.translation.ollama.model == "example-model"
+    texts = [text for _, text in messages]
+    assert "search.language=nl from KEYSTONE_SEARCH_LANGUAGE (default: en)" in texts
+    assert (
+        "search.translation.enabled=true from KEYSTONE_SEARCH_TRANSLATION_ENABLED (default: false)"
+        in texts
+    )
+    assert (
+        "search.translation.backend=ollama from KEYSTONE_SEARCH_TRANSLATION_BACKEND "
+        "(config.yaml: dictionary)" in texts
+    )
+    assert any(text.startswith("search.translation.ollama.model=") for text in texts)
