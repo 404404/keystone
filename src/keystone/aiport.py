@@ -241,6 +241,10 @@ class PairedCameraState:
     frames_analyzed: int = 0
     analyzer_timeline_ms: float = 0.0
     analyzer_disconnected_at: float | None = None
+    # (monotonic time, ms) a relay-fed frame waited to be analyzed, keeping only the samples that
+    # can still be the longest wait in the last ANALYZER_LAG_WINDOW_S.
+    analyzer_lags: deque[tuple[float, int]] = field(default_factory=deque)
+    analyzer_overflow_warned_at: float | None = None
     enabled_audio_types: set[str] = field(default_factory=set)  # Protect ChangeAudioEventsSettings
     audio_speak_enabled: bool = False  # Mirror of "alrmSpeak" in enabled_audio_types
     audio_vad_task: asyncio.Task[None] | None = None
@@ -259,6 +263,18 @@ class PairedCameraState:
     # Protect's own restream (ip, port, uri) for a non-AI UniFi camera paired via UiStreamControl
     ui_source: dict[str, Any] | None = None
 
+    def record_analyzer_lag(self, lag_ms: int, now: float) -> None:
+        lags = self.analyzer_lags
+        while lags and lags[-1][1] <= lag_ms:
+            lags.pop()
+        lags.append((now, lag_ms))
+        while now - lags[0][0] >= ANALYZER_LAG_WINDOW_S:
+            lags.popleft()
+
+    def recent_analyzer_lag_ms(self, now: float) -> int:
+        """Return the longest wait in the last ANALYZER_LAG_WINDOW_S."""
+        return next((lag_ms for at, lag_ms in self.analyzer_lags if now - at < ANALYZER_LAG_WINDOW_S), 0)
+
 
 # Native Protect face scans run at most this often per camera while a person is visible.
 FACE_SCAN_INTERVAL_S = 1.5
@@ -266,6 +282,9 @@ _SUBSTREAM_CHANNELS = ("video2", "video3")
 # A quality=max snapshot uses the analyzer's frames only while they are this recent.
 LIVE_FRAME_MAX_AGE_S = 10.0
 ANALYZER_STALL_SECONDS = 180
+# The dashboard reports the longest analysis delay of this window.
+ANALYZER_LAG_WINDOW_S = 300.0
+ANALYZER_OVERFLOW_WARN_INTERVAL_S = 600.0
 SOURCE_SNAPSHOT_TIMEOUT_S = 8.0
 # The session has no read timeout and heartbeats start only after the upgrade, so bound the handshake.
 WS_HANDSHAKE_TIMEOUT_S = 30.0
@@ -825,6 +844,7 @@ class AiPortService:
                     "analyzerStalled": (
                         now - (cam.latest_frame_at or cam.stream_requested_at) >= ANALYZER_STALL_SECONDS
                     ),
+                    "analyzerLagMs": cam.recent_analyzer_lag_ms(now),
                     "eventsEmitted": cam.events_emitted,
                     "enabledTypes": sorted(cam.enabled_types),
                     "audioSpeakEnabled": cam.audio_speak_enabled,
@@ -2203,6 +2223,21 @@ class AiPortService:
             return relay
         return None
 
+    @staticmethod
+    def _warn_analyzer_overflow(cam: PairedCameraState) -> None:
+        now = time.monotonic()
+        warned_at = cam.analyzer_overflow_warned_at
+        if warned_at is not None and now - warned_at < ANALYZER_OVERFLOW_WARN_INTERVAL_S:
+            return
+        cam.analyzer_overflow_warned_at = now
+        LOG.warning(
+            "AI Port analysis for %s fell behind live video, so Keystone dropped the queued video "
+            "and missed any detections in it. This host decodes and analyzes video slower than "
+            "real time: turn on hardware acceleration, set aiport.detector_variant: yolox_tiny and "
+            "aiport.analyze_max_width: 640, or pair fewer cameras.",
+            cam.device_id,
+        )
+
     async def _emit_camera_ready(self, cam: PairedCameraState) -> None:
         dev_id = cam.device_id
         await asyncio.sleep(0.25)
@@ -3560,6 +3595,14 @@ class AiPortService:
                         # Stamp this frame before inference can advance the relay clock.
                         wall_ms, stream_ms = self._camera_clocks(cam, now_mono)
                         read_wall_ms = wall_ms
+                        # FFmpeg's fps filter fills each sample with the last frame before the
+                        # midpoint to the next one, so that frame was recorded half a sample later.
+                        timing = (
+                            local.frame_timing(sampled_ms + 500 / detect_fps, now_mono)
+                            if local is not None else None
+                        )
+                        if timing is not None:
+                            cam.record_analyzer_lag(timing[1], now_mono)
                         clock_epoch = None
                         media_clock = camera_clock
                         if camera_clock is not None:
@@ -3588,6 +3631,15 @@ class AiPortService:
                                 read_clock_epoch = object()
                                 read_clock_offset_ms = wall_offset_ms
                             clock_epoch = read_clock_epoch
+                            if timing is not None:
+                                # Frames queue in FFmpeg and the relay while inference runs. Place this
+                                # one where Protect recorded it, not where analysis caught up with it,
+                                # and never before the last tracked frame.
+                                behind_ms = max(0, stream_ms - timing[0])
+                                if (last_wall_ms := cam.tracker.last_frame_wall_ms) is not None:
+                                    behind_ms = min(behind_ms, max(0, read_wall_ms - last_wall_ms))
+                                wall_ms -= behind_ms
+                                stream_ms -= behind_ms
                         has_motion = motion_gate.has_motion(frame)
                         if not baseline_seeded:
                             baseline_seeded = True
@@ -3728,6 +3780,8 @@ class AiPortService:
                 # An upstream restart, or a decoder that fell behind after producing frames, ends
                 # this decoder's input. Neither implies a fault with hardware decode or the clock.
                 zero_frame_failures = 0
+                if local.overflowed:
+                    self._warn_analyzer_overflow(cam)
                 continue
             # A stream URL (including a camera name or credentials) is not diagnostic text.
             diagnostic = re.sub(r"\w+://\S+", "", failure).strip()
