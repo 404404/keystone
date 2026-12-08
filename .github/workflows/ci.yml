@@ -2,15 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
-  pull_request:
-  workflow_dispatch:
-    inputs:
-      source_sha:
-        description: Optional source revision to check out (defaults to this workflow revision)
-        required: false
-        type: string
-        default: ""
+    branches: [main, codex/onvif-independent-analysis]
   workflow_call:
     inputs:
       source_sha:
@@ -21,9 +13,9 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request cancels its superseded run; main pushes always run.
+# Runs only for branch pushes, deliberate dispatches, or the gated Preview Publisher call.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ inputs.source_sha || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -31,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
@@ -180,7 +172,7 @@ jobs:
           )
 
   lint-and-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -210,11 +202,43 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      - name: Lint with ruff
-        run: ruff check src tests scripts/onvif_profile_verify.py
+      - name: Create Python qualification report directory
+        run: mkdir -p "$RUNNER_TEMP/python-report"
 
-      - name: Run pytest
-        run: pytest -v
+      - name: Record Python environment and run Ruff plus the full suite
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+        run: |
+          set +e
+          report="$RUNNER_TEMP/python-report"
+          {
+            printf 'source=%s\n' "$SOURCE_SHA"
+            printf 'runner=%s/%s\n' "$RUNNER_OS" "$RUNNER_ARCH"
+            uname -a
+            python --version
+            lscpu
+            ffmpeg -hide_banner -version | sed -n '1p'
+            python -m pip freeze
+          } > "$report/environment.txt" 2>&1
+          ruff check src tests scripts/onvif_profile_verify.py > "$report/ruff.log" 2>&1
+          ruff_status=$?
+          pytest -v > "$report/pytest.log" 2>&1
+          pytest_status=$?
+          printf 'ruff=%s\npytest=%s\n' "$ruff_status" "$pytest_status" > "$report/status.txt"
+          cat "$report/ruff.log"
+          cat "$report/pytest.log"
+          printf 'Ruff exit: %s; full pytest exit: %s\n' "$ruff_status" "$pytest_status" >> "$GITHUB_STEP_SUMMARY"
+          test "$ruff_status" -eq 0 && test "$pytest_status" -eq 0
+
+      - name: Upload Python CI logs and environment
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-ci-${{ inputs.source_sha || github.sha }}-${{ matrix.python-version }}
+          path: ${{ runner.temp }}/python-report/
+          if-no-files-found: warn
+          retention-days: 30
 
   macos-test:
     runs-on: macos-latest
@@ -230,8 +254,28 @@ jobs:
         run: *install-ffmpeg
       - name: Install dependencies
         run: python -m pip install -e ".[dev]"
-      - run: ruff check src tests scripts/onvif_profile_verify.py
-      - run: pytest -v
+      - name: Run Ruff and the full suite
+        shell: bash
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/macos-report"
+          ruff check src tests scripts/onvif_profile_verify.py > "$RUNNER_TEMP/macos-report/ruff.log" 2>&1
+          ruff_status=$?
+          pytest -v > "$RUNNER_TEMP/macos-report/pytest.log" 2>&1
+          pytest_status=$?
+          printf 'ruff=%s\npytest=%s\n' "$ruff_status" "$pytest_status" > "$RUNNER_TEMP/macos-report/status.txt"
+          cat "$RUNNER_TEMP/macos-report/ruff.log"
+          cat "$RUNNER_TEMP/macos-report/pytest.log"
+          test "$ruff_status" -eq 0 && test "$pytest_status" -eq 0
+
+      - name: Upload macOS test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-python-ci-${{ inputs.source_sha || github.sha }}
+          path: ${{ runner.temp }}/macos-report/
+          if-no-files-found: warn
+          retention-days: 30
 
   dashboard:
     runs-on: ubuntu-24.04
@@ -259,14 +303,192 @@ jobs:
           cache-dependency-path: web/package-lock.json
 
       - run: npm ci
-      - run: npm run typecheck
-      - run: npm run lint
-      - run: npm test
-      - run: npm run build
-
-      - name: Committed bundle is up to date
+      - name: Run Dashboard checks and real-browser smoke tests
+        shell: bash
+        env:
+          DASHBOARD_SCREENSHOT: ${{ runner.temp }}/dashboard-synthetic-fixture.png
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
         run: |
-          if ! git diff --quiet -- ../src/keystone/ui/index.html; then
-            echo "::error::src/keystone/ui/index.html is stale. Run 'cd web && npm run build' and commit the result."
+          set +e
+          report="$RUNNER_TEMP/dashboard-report"
+          mkdir -p "$report"
+          {
+            printf 'source=%s\n' "$SOURCE_SHA"
+            printf 'runner=%s/%s\n' "$RUNNER_OS" "$RUNNER_ARCH"
+            uname -a
+            node --version
+            npm --version
+            lscpu
+          } > "$report/environment.txt" 2>&1
+
+          run_check() {
+            local label="$1"
+            shift
+            "$@" > "$report/$label.log" 2>&1
+            local result=$?
+            printf '%s=%s\n' "$label" "$result" >> "$report/status.txt"
+            cat "$report/$label.log"
+            return 0
+          }
+
+          : > "$report/status.txt"
+          run_check typecheck npm run typecheck
+          run_check lint npm run lint
+          run_check unit-tests npm test
+          run_check build npm run build
+          if grep -q '^build=0$' "$report/status.txt"; then
+            run_check playwright-install npm install --no-save --package-lock=false playwright@1.65.0
+            if grep -q '^playwright-install=0$' "$report/status.txt"; then
+              run_check browser-install npx playwright install --with-deps chromium
+              if grep -q '^browser-install=0$' "$report/status.txt"; then
+                run_check browser-smoke node browser-smoke.mjs
+              fi
+            fi
+          fi
+
+          if [ -f ../src/keystone/ui/index.html ]; then
+            cp ../src/keystone/ui/index.html "$report/generated-bundle.html"
+          fi
+          cat "$report/status.txt" >> "$GITHUB_STEP_SUMMARY"
+          if awk -F= '$2 != 0 { failed=1 } END { exit !failed }' "$report/status.txt"; then
+            echo "::error::At least one Dashboard qualification check failed; see uploaded logs."
             exit 1
           fi
+
+      - name: Upload Dashboard logs and environment
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-ci-${{ inputs.source_sha || github.sha }}
+          path: ${{ runner.temp }}/dashboard-report/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload generated Dashboard bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-bundle-${{ inputs.source_sha || github.sha }}
+          path: src/keystone/ui/index.html
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload synthetic browser screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-synthetic-fixture-${{ inputs.source_sha || github.sha }}
+          path: ${{ runner.temp }}/dashboard-synthetic-fixture.png
+          if-no-files-found: warn
+          retention-days: 30
+
+  aio-image-qualification:
+    needs: [home-assistant-app, compose-setup, lint-and-test, macos-test, dashboard]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+
+      - name: Resolve exact build revision
+        id: source
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          echo "sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the AIO CPU image for linux/amd64
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          IMAGE: keystone-aio-qualification:${{ steps.source.outputs.sha }}
+        run: |
+          docker buildx build --pull --load \
+            --platform linux/amd64 --target cpu \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --tag "$IMAGE" --file docker/Dockerfile.aio .
+
+      - name: Verify image metadata, modules, config, entrypoint, tool, and embedded Dashboard
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          IMAGE: keystone-aio-qualification:${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/aio-qualification"
+          docker image inspect "$IMAGE" > "$RUNNER_TEMP/aio-qualification/image-inspect.json"
+          python - "$RUNNER_TEMP/aio-qualification/image-inspect.json" "$SOURCE_SHA" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          image = json.loads(Path(sys.argv[1]).read_text())[0]
+          expected = sys.argv[2]
+          assert image["Os"] == "linux", image["Os"]
+          assert image["Architecture"] == "amd64", image["Architecture"]
+          labels = image["Config"].get("Labels") or {}
+          assert labels.get("org.opencontainers.image.revision") == expected
+          assert image["Config"].get("Entrypoint") == ["tini", "--", "/app/docker/aio-entrypoint.sh"]
+          assert "/data" in (image["Config"].get("Volumes") or {})
+          print(f'architecture={image["Os"]}/{image["Architecture"]}')
+          print(f'revision={labels["org.opencontainers.image.revision"]}')
+          print(f'image_id={image["Id"]}')
+          PY
+
+          docker create --name keystone-aio-qualification-check "$IMAGE" >/dev/null
+          docker cp keystone-aio-qualification-check:/app/src/keystone/ui/index.html \
+            "$RUNNER_TEMP/aio-qualification/image-index.html"
+          docker rm keystone-aio-qualification-check >/dev/null
+          docker run --rm --network none --entrypoint python "$IMAGE" - <<'PY'
+          from pathlib import Path
+
+          from keystone.aiport_profile_probe import parse_ffprobe_video, verify_rtsp_profile_transport
+          from keystone.config import load_config
+          from keystone.onvif_substream import discover_onvif_profiles
+
+          config = load_config("/app/config.example.yaml", use_env=False)
+          assert config.web.port == 8088
+          assert config.aiport.enabled is False
+          assert callable(discover_onvif_profiles)
+          assert callable(parse_ffprobe_video)
+          assert callable(verify_rtsp_profile_transport)
+          assert Path("/app/docker/aio-entrypoint.sh").is_file()
+          assert Path("/app/scripts/onvif_profile_verify.py").is_file()
+          html = Path("/app/src/keystone/ui/index.html").read_text(encoding="utf-8")
+          assert "Refresh profiles" in html
+          assert "Actual analysis frame:" in html
+          print("config, Python modules, ONVIF tool, AIO entrypoint, and embedded Dashboard passed")
+          PY
+
+      - name: Compare embedded Dashboard with the exact-source bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dashboard-bundle-${{ steps.source.outputs.sha }}
+          path: ${{ runner.temp }}/aio-qualification/dashboard-bundle
+
+      - name: Save image qualification record
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          IMAGE: keystone-aio-qualification:${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          cmp "$RUNNER_TEMP/aio-qualification/image-index.html" \
+            "$RUNNER_TEMP/aio-qualification/dashboard-bundle/index.html"
+          docker image inspect --format '{{.Id}}' "$IMAGE" > "$RUNNER_TEMP/aio-qualification/image-id.txt"
+          printf 'source=%s\nplatform=linux/amd64\n' "$SOURCE_SHA" > "$RUNNER_TEMP/aio-qualification/qualification.txt"
+          sha256sum "$RUNNER_TEMP/aio-qualification/image-index.html" >> "$RUNNER_TEMP/aio-qualification/qualification.txt"
+          cat "$RUNNER_TEMP/aio-qualification/qualification.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload AIO image qualification record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aio-image-qualification-${{ steps.source.outputs.sha || github.sha }}
+          path: ${{ runner.temp }}/aio-qualification/
+          if-no-files-found: warn
+          retention-days: 30

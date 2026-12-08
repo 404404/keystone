@@ -1,18 +1,18 @@
-name: Phase 1 Baseline Qualification
+name: Baseline Regression Qualification
 
 on:
-  workflow_dispatch:
+  push:
+    branches: [codex/onvif-independent-analysis]
+  workflow_call:
     inputs:
       candidate_sha:
-        description: Frozen Phase 1 candidate commit
-        required: true
+        description: Exact candidate revision to compare
+        required: false
         type: string
-        default: cf54613ff943c096d8d999a02c277f5fc8da673b
       baseline_sha:
-        description: Unmodified upstream main commit used as the Phase 1 parent
-        required: true
+        description: Frozen upstream base revision
+        required: false
         type: string
-        default: 6ebdb322f4e32b20f77bed5a690a3884baf63698
 
 permissions:
   contents: read
@@ -20,45 +20,56 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
-      - name: Check out the frozen Phase 1 candidate
+      - name: Resolve comparison revisions
+        id: revisions
+        env:
+          INPUT_CANDIDATE_SHA: ${{ inputs.candidate_sha || github.sha }}
+          INPUT_BASELINE_SHA: ${{ inputs.baseline_sha || '6ebdb322f4e32b20f77bed5a690a3884baf63698' }}
+        run: |
+          set -euo pipefail
+          [[ "$INPUT_CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$INPUT_BASELINE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          echo "candidate=$INPUT_CANDIDATE_SHA" >> "$GITHUB_OUTPUT"
+          echo "baseline=$INPUT_BASELINE_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the exact candidate
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.candidate_sha }}
+          ref: ${{ steps.revisions.outputs.candidate }}
           path: candidate
           fetch-depth: 0
 
-      - name: Check out the unmodified upstream baseline
+      - name: Check out the frozen upstream baseline
         uses: actions/checkout@v4
         with:
           repository: seeARMS/keystone
-          ref: ${{ inputs.baseline_sha }}
+          ref: ${{ steps.revisions.outputs.baseline }}
           path: baseline
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
 
-      - name: Record comparison environment
+      - name: Record exact revisions and runner environment
         env:
-          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
-          BASELINE_SHA: ${{ inputs.baseline_sha }}
+          CANDIDATE_SHA: ${{ steps.revisions.outputs.candidate }}
+          BASELINE_SHA: ${{ steps.revisions.outputs.baseline }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/qualification"
+          report="$RUNNER_TEMP/qualification"
+          mkdir -p "$report"
           {
-            printf 'candidate=%s\n' "$CANDIDATE_SHA"
-            printf 'baseline=%s\n' "$BASELINE_SHA"
+            printf 'candidate=%s\nbaseline=%s\n' "$CANDIDATE_SHA" "$BASELINE_SHA"
             printf 'runner=%s/%s\n' "$RUNNER_OS" "$RUNNER_ARCH"
             uname -a
             python --version
             lscpu
-          } > "$RUNNER_TEMP/qualification/environment.txt"
+          } > "$report/environment.txt"
           test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
           test "$(git -C baseline rev-parse HEAD)" = "$BASELINE_SHA"
           git -C candidate merge-base --is-ancestor "$BASELINE_SHA" "$CANDIDATE_SHA"
-          test "$(git -C candidate rev-list --count "$BASELINE_SHA..$CANDIDATE_SHA")" = 1
 
       - name: Install pinned FFmpeg
         run: |
@@ -66,48 +77,60 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin"
           ln -s "$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" "$RUNNER_TEMP/bin/ffmpeg"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/bin/ffmpeg" -hide_banner -version
-          "$RUNNER_TEMP/bin/ffmpeg" -hide_banner -version 2>&1 | sed -n '1p' >> "$RUNNER_TEMP/qualification/environment.txt"
+          ffmpeg -hide_banner -version 2>&1 | sed -n '1p' >> "$RUNNER_TEMP/qualification/environment.txt"
 
-      - name: Install each revision in an isolated environment
+      - name: Install baseline and candidate into isolated environments
         run: |
+          set -euo pipefail
           python -m venv "$RUNNER_TEMP/baseline-venv"
           python -m venv "$RUNNER_TEMP/candidate-venv"
           "$RUNNER_TEMP/baseline-venv/bin/python" -m pip install --upgrade pip
           "$RUNNER_TEMP/baseline-venv/bin/pip" install -e "$GITHUB_WORKSPACE/baseline[dev]"
           "$RUNNER_TEMP/candidate-venv/bin/python" -m pip install --upgrade pip
           "$RUNNER_TEMP/candidate-venv/bin/pip" install -e "$GITHUB_WORKSPACE/candidate[dev]"
+          "$RUNNER_TEMP/baseline-venv/bin/pip" freeze > "$RUNNER_TEMP/qualification/baseline-packages.txt"
+          "$RUNNER_TEMP/candidate-venv/bin/pip" freeze > "$RUNNER_TEMP/qualification/candidate-packages.txt"
 
-      - name: Run full suites and isolate the two reported FFmpeg timer cases
+      - name: Run Ruff and full Python suites for both revisions
         shell: bash
         run: |
-          set -euo pipefail
+          set +e
           report="$RUNNER_TEMP/qualification"
           : > "$report/status.tsv"
+          run_check() {
+            local label="$1" worktree="$2" venv="$3" tool="$4"
+            shift 4
+            (cd "$worktree" && "$venv/bin/$tool" "$@") > "$report/$label.log" 2>&1
+            local status=$?
+            printf '%s\t%s\n' "$label" "$status" >> "$report/status.tsv"
+            return 0
+          }
+          run_check baseline-ruff "$GITHUB_WORKSPACE/baseline" "$RUNNER_TEMP/baseline-venv" ruff check src tests
+          run_check candidate-ruff "$GITHUB_WORKSPACE/candidate" "$RUNNER_TEMP/candidate-venv" ruff check src tests scripts/onvif_profile_verify.py
+          run_check baseline-full "$GITHUB_WORKSPACE/baseline" "$RUNNER_TEMP/baseline-venv" pytest -v
+          run_check candidate-full "$GITHUB_WORKSPACE/candidate" "$RUNNER_TEMP/candidate-venv" pytest -v
 
-          run_pytest() {
+      - name: Re-run the two previously timing-sensitive cases for comparison
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          report="$RUNNER_TEMP/qualification"
+          run_focus() {
             local label="$1" worktree="$2" venv="$3"
             shift 3
-            set +e
             (cd "$worktree" && "$venv/bin/pytest" -v "$@") > "$report/$label.log" 2>&1
             local status=$?
-            cat "$report/$label.log"
-            set -e
             printf '%s\t%s\n' "$label" "$status" >> "$report/status.tsv"
           }
-
-          run_pytest baseline-full "$GITHUB_WORKSPACE/baseline" "$RUNNER_TEMP/baseline-venv"
-          run_pytest candidate-full "$GITHUB_WORKSPACE/candidate" "$RUNNER_TEMP/candidate-venv"
-
-          run_pytest baseline-focused "$GITHUB_WORKSPACE/baseline" "$RUNNER_TEMP/baseline-venv" \
+          run_focus baseline-timer-rerun "$GITHUB_WORKSPACE/baseline" "$RUNNER_TEMP/baseline-venv" \
             'tests/test_aiport.py::test_flv_relay_reencodes_h265_with_vaapi[transcode-disabled]' \
             'tests/test_aiport_audio.py::test_flv_relay_skips_audio_retry_within_cooldown'
-          run_pytest candidate-focused "$GITHUB_WORKSPACE/candidate" "$RUNNER_TEMP/candidate-venv" \
+          run_focus candidate-timer-rerun "$GITHUB_WORKSPACE/candidate" "$RUNNER_TEMP/candidate-venv" \
             'tests/test_aiport.py::test_flv_relay_reencodes_h265_with_vaapi[transcode-disabled]' \
             'tests/test_aiport_audio.py::test_flv_relay_skips_audio_retry_within_cooldown'
-
           {
-            printf 'Comparison results (pytest exit codes; 0 means that run passed):\n'
+            printf 'Baseline and candidate results (0 means pass; focused reruns do not replace full-suite results):\n'
             cat "$report/status.tsv"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -115,18 +138,18 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: phase1-baseline-qualification-${{ inputs.candidate_sha }}
+          name: baseline-qualification-${{ steps.revisions.outputs.candidate }}
           path: ${{ runner.temp }}/qualification/
-          if-no-files-found: error
-          retention-days: 30
+          if-no-files-found: warn
+          retention-days: 90
 
-      - name: Fail if any comparison run failed
+      - name: Require candidate Ruff and full-suite success
         if: always()
         run: |
           set -euo pipefail
           report="$RUNNER_TEMP/qualification/status.tsv"
           test -s "$report"
-          if awk -F '\t' '$2 != 0 { failed=1 } END { exit !failed }' "$report"; then
-            echo "::error::At least one baseline, candidate, or focused pytest run failed. See the uploaded logs."
+          if awk -F '\t' '$1 == "candidate-ruff" || $1 == "candidate-full" { if ($2 != 0) failed=1 } END { exit !failed }' "$report"; then
+            echo "::error::Candidate Ruff or full pytest failed. Baseline and focused rerun logs are available in the artifact."
             exit 1
           fi
