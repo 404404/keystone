@@ -1,0 +1,167 @@
+"""Unit tests for bounded FFprobe metadata parsing and candidate sampling."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+from keystone.aiport_profile_probe import (
+    parse_ffprobe_video,
+    probe_rtsp_profile,
+    verify_rtsp_profile_transport,
+)
+
+
+def test_parse_ffprobe_video_measures_packets_separately_from_stream_declarations():
+    raw = json.dumps(
+        {
+            "streams": [{"codec_name": "h264", "width": 1280, "height": 720}],
+            "packets": [
+                {"pts_time": "0.000", "size": "1000"},
+                {"pts_time": "0.040", "size": "1200"},
+                {"pts_time": "0.080", "size": "800"},
+            ],
+        }
+    ).encode()
+    observed = parse_ffprobe_video(raw)
+
+    assert observed == {
+        "codec": "h264",
+        "width": 1280,
+        "height": 720,
+        "fps": 25.0,
+        "bitrateKbps": 300.0,
+        "sampleSeconds": 0.08,
+        "decodedFrames": None,
+    }
+
+
+def test_parse_ffprobe_video_rejects_invalid_or_missing_video_stream():
+    assert parse_ffprobe_video(b"not-json") is None
+    assert parse_ffprobe_video(b'{"streams": []}') is None
+
+
+def test_parse_ffprobe_video_keeps_dimensions_when_frame_count_is_unavailable():
+    raw = json.dumps(
+        {"streams": [{"codec_name": "h264", "width": 640, "height": 360, "nb_read_frames": "N/A"}]}
+    ).encode()
+
+    assert parse_ffprobe_video(raw) == {
+        "codec": "h264",
+        "width": 640,
+        "height": 360,
+        "fps": None,
+        "bitrateKbps": None,
+        "sampleSeconds": None,
+        "decodedFrames": None,
+    }
+
+
+async def test_probe_rtsp_profile_returns_bounded_video_measurements(monkeypatch):
+    raw = json.dumps(
+        {
+            "streams": [{"codec_name": "h265", "width": 640, "height": 360}],
+            "packets": [
+                {"pts_time": "1.0", "size": "500"},
+                {"pts_time": "1.1", "size": "500"},
+            ],
+        }
+    ).encode()
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(raw)
+    stdout.feed_eof()
+
+    class FakeProcess:
+        returncode = None
+
+        def __init__(self):
+            self.stdout = stdout
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+
+        async def wait(self):
+            self.returncode = 0
+            return 0
+
+        def kill(self):
+            self.returncode = -9
+
+    async def create_subprocess_exec(*_args, **_kwargs):
+        return FakeProcess()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
+    observed = await probe_rtsp_profile(
+        "/usr/bin/ffprobe",
+        "rtsp://user:secret@192.0.2.10/profile2",
+    )
+
+    assert observed == {
+        "codec": "h265",
+        "width": 640,
+        "height": 360,
+        "fps": 10.0,
+        "bitrateKbps": 80.0,
+        "sampleSeconds": 0.1,
+        "decodedFrames": None,
+    }
+
+
+async def test_transport_verification_reports_negotiation_packets_keyframe_and_decode(monkeypatch):
+    probe_json = json.dumps(
+        {
+            "streams": [{"codec_name": "h264", "width": 1280, "height": 720}],
+            "packets": [{"pts_time": "0.0", "size": "100"}, {"pts_time": "0.1", "size": "120"}],
+            "frames": [{"key_frame": 1, "pict_type": "I"}],
+        }
+    ).encode()
+    seen: list[tuple[str, float]] = []
+
+    async def run(executable, args, *, timeout):
+        transport = args[args.index("-rtsp_transport") + 1]
+        seen.append((transport, timeout))
+        if executable.endswith("ffprobe"):
+            return 0, probe_json, False, "completed"
+        return 0, b"frame=1\nprogress=end\n", False, "completed"
+
+    monkeypatch.setattr("keystone.aiport_profile_probe._run_probe_command", run)
+    report = await verify_rtsp_profile_transport(
+        "/usr/bin/ffprobe",
+        "/usr/bin/ffmpeg",
+        "rtsp://fixture-user:fixture-password@192.0.2.10/sub",
+        transport="udp",
+        timeout=20,
+    )
+
+    encoded = json.dumps(report)
+    assert "fixture-user" not in encoded and "fixture-password" not in encoded
+    assert "rtsp://" not in encoded
+    assert report["status"] == "playable"
+    assert report["rtspNegotiated"] is True
+    assert report["mediaPackets"] == 2
+    assert report["keyFrameObserved"] is True
+    assert report["decodedFrames"] == 1
+    assert seen[0][0] == seen[1][0] == "udp"
+    assert all(0 < timeout <= 20 for _, timeout in seen)
+
+
+async def test_transport_verification_rejects_redirect_and_overlong_budget(monkeypatch):
+    async def redirected(*_args, **_kwargs):
+        return 1, b"", True, "redirect_rejected"
+
+    monkeypatch.setattr("keystone.aiport_profile_probe._run_probe_command", redirected)
+    report = await verify_rtsp_profile_transport(
+        "/usr/bin/ffprobe", "/usr/bin/ffmpeg", "rtsp://fixture@192.0.2.10/sub",
+        transport="tcp", timeout=20,
+    )
+    assert report["status"] == "incompatible"
+    assert report["redirectRejected"] is True
+
+    try:
+        await verify_rtsp_profile_transport(
+            "/usr/bin/ffprobe", "/usr/bin/ffmpeg", "rtsp://fixture@192.0.2.10/sub",
+            transport="tcp", timeout=20.1,
+        )
+    except ValueError as exc:
+        assert "20 seconds" in str(exc)
+    else:
+        raise AssertionError("probe accepted a duration above the 20-second cap")

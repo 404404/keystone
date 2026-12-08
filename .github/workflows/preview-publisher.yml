@@ -1,0 +1,307 @@
+name: GHCR Preview Publisher
+
+on:
+  push:
+    tags: [preview-*]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keystone-preview-publisher
+  cancel-in-progress: false
+
+jobs:
+  validate-release-ref:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      source_sha: ${{ steps.validate.outputs.source_sha }}
+      branch_ci_run_id: ${{ steps.validate.outputs.branch_ci_run_id }}
+      branch_qualification_run_id: ${{ steps.validate.outputs.branch_qualification_run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      - name: Verify fork, exact tag, branch ancestry, and successful branch qualification
+        id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+          BRANCH_NAME: codex/onvif-independent-analysis
+          EXPECTED_REPOSITORY: 404404/keystone
+        run: |
+          set -euo pipefail
+          test "$REPOSITORY" = "$EXPECTED_REPOSITORY"
+          [[ "$TAG_NAME" =~ ^preview-([0-9a-f]{40})$ ]]
+          source_sha="${BASH_REMATCH[1]}"
+          test "$(git rev-parse "refs/tags/$TAG_NAME^{commit}")" = "$source_sha"
+          git fetch --no-tags origin "refs/heads/$BRANCH_NAME:refs/remotes/origin/$BRANCH_NAME"
+          git merge-base --is-ancestor "$source_sha" "refs/remotes/origin/$BRANCH_NAME"
+
+          ci_run_id="$(gh run list --repo "$REPOSITORY" --workflow ci.yml \
+            --branch "$BRANCH_NAME" --commit "$source_sha" --status success \
+            --json databaseId,headSha,event --limit 20 \
+            | jq -r --arg sha "$source_sha" '[.[] | select(.headSha == $sha and .event == "push")][0].databaseId // empty')"
+          qualification_run_id="$(gh run list --repo "$REPOSITORY" \
+            --workflow phase1-baseline-qualification.yml --branch "$BRANCH_NAME" \
+            --commit "$source_sha" --status success --json databaseId,headSha,event --limit 20 \
+            | jq -r --arg sha "$source_sha" '[.[] | select(.headSha == $sha and .event == "push")][0].databaseId // empty')"
+          test -n "$ci_run_id" || { echo 'No successful full CI run exists for this exact source commit.'; exit 1; }
+          test -n "$qualification_run_id" || { echo 'No successful baseline qualification exists for this exact source commit.'; exit 1; }
+          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
+          echo "branch_ci_run_id=$ci_run_id" >> "$GITHUB_OUTPUT"
+          echo "branch_qualification_run_id=$qualification_run_id" >> "$GITHUB_OUTPUT"
+          {
+            printf 'Source commit: `%s`\n' "$source_sha"
+            printf 'Branch CI run: `%s`\n' "$ci_run_id"
+            printf 'Baseline qualification run: `%s`\n' "$qualification_run_id"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  full-ci:
+    needs: validate-release-ref
+    uses: ./.github/workflows/ci.yml
+    with:
+      source_sha: ${{ needs.validate-release-ref.outputs.source_sha }}
+    permissions:
+      contents: read
+
+  baseline-qualification:
+    needs: validate-release-ref
+    uses: ./.github/workflows/phase1-baseline-qualification.yml
+    with:
+      candidate_sha: ${{ needs.validate-release-ref.outputs.source_sha }}
+      baseline_sha: 6ebdb322f4e32b20f77bed5a690a3884baf63698
+    permissions:
+      contents: read
+
+  publish:
+    needs: [validate-release-ref, full-ci, baseline-qualification]
+    if: ${{ needs.full-ci.result == 'success' && needs.baseline-qualification.result == 'success' }}
+    concurrency:
+      group: keystone-preview-image-${{ needs.validate-release-ref.outputs.source_sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      SOURCE_SHA: ${{ needs.validate-release-ref.outputs.source_sha }}
+      IMAGE: ghcr.io/404404/keystone
+      IMMUTABLE_TAG: sha-${{ needs.validate-release-ref.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-release-ref.outputs.source_sha }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build the source Dashboard bundle for later image comparison
+        working-directory: web
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build
+          cp ../src/keystone/ui/index.html "$RUNNER_TEMP/dashboard-index.html"
+          grep -Fq 'Refresh profiles' "$RUNNER_TEMP/dashboard-index.html"
+          grep -Fq 'Actual analysis frame:' "$RUNNER_TEMP/dashboard-index.html"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR with the job-scoped token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Refuse to replace an immutable SHA image tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMMUTABLE_TAG: sha-${{ needs.validate-release-ref.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          tag = os.environ["IMMUTABLE_TAG"]
+          url = "https://api.github.com/user/packages/container/keystone/versions?per_page=100"
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+          page_count = 0
+          tag_exists = False
+          while url:
+              parsed_url = urllib.parse.urlsplit(url)
+              if (
+                  parsed_url.scheme != "https"
+                  or parsed_url.netloc.lower() != "api.github.com"
+                  or parsed_url.path != "/user/packages/container/keystone/versions"
+              ):
+                  raise RuntimeError("Unexpected GHCR package-version pagination URL")
+              request = urllib.request.Request(url, headers=headers)
+              try:
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      versions = json.load(response)
+                      link_header = response.headers.get("Link", "")
+              except urllib.error.HTTPError as exc:
+                  if page_count == 0 and exc.code == 404:
+                      print("GHCR package does not exist yet; immutable tag is absent.")
+                      break
+                  raise
+              if not isinstance(versions, list):
+                  raise RuntimeError("GHCR package-version response was not a list")
+              for version in versions:
+                  metadata = version.get("metadata") or {}
+                  container = metadata.get("container") or {}
+                  if tag in container.get("tags", []):
+                      tag_exists = True
+                      break
+              if tag_exists:
+                  break
+              page_count += 1
+              url = ""
+              for link in link_header.split(","):
+                  target, separator, relation = link.partition(";")
+                  if separator and 'rel="next"' in relation:
+                      url = target.strip().strip("<>")
+                      break
+          if tag_exists:
+              raise SystemExit("Immutable image tag already exists; refusing to overwrite it.")
+          print("Immutable image tag is absent.")
+          PY
+
+      - name: Build and push the immutable linux/amd64 image
+        id: build
+        run: |
+          set -euo pipefail
+          docker buildx build --pull --platform linux/amd64 --target cpu \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --label "org.opencontainers.image.version=preview-$SOURCE_SHA" \
+            --label "org.opencontainers.image.description=Keystone independent analysis profile Preview" \
+            --tag "$IMAGE:$IMMUTABLE_TAG" --metadata-file "$RUNNER_TEMP/build-metadata.json" \
+            --push --file docker/Dockerfile.aio .
+          digest="$(jq -r '.["containerimage.digest"] // .containerimage.digest' "$RUNNER_TEMP/build-metadata.json")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Pull the pushed digest and verify image, config, modules, entrypoint, and bundle
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          image_ref="$IMAGE@$DIGEST"
+          docker pull --platform linux/amd64 "$image_ref"
+          docker image inspect "$image_ref" > "$RUNNER_TEMP/published-image-inspect.json"
+          python - "$RUNNER_TEMP/published-image-inspect.json" "$SOURCE_SHA" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          image = json.loads(Path(sys.argv[1]).read_text())[0]
+          labels = image["Config"].get("Labels") or {}
+          assert image["Os"] == "linux" and image["Architecture"] == "amd64"
+          assert labels.get("org.opencontainers.image.revision") == sys.argv[2]
+          assert image["Config"].get("Entrypoint") == ["tini", "--", "/app/docker/aio-entrypoint.sh"]
+          assert "/data" in (image["Config"].get("Volumes") or {})
+          print(f'architecture={image["Os"]}/{image["Architecture"]}')
+          print(f'revision={labels["org.opencontainers.image.revision"]}')
+          print(f'image_id={image["Id"]}')
+          PY
+          docker create --name keystone-preview-verify "$image_ref" >/dev/null
+          docker cp keystone-preview-verify:/app/src/keystone/ui/index.html "$RUNNER_TEMP/image-index.html"
+          docker rm keystone-preview-verify >/dev/null
+          cmp "$RUNNER_TEMP/dashboard-index.html" "$RUNNER_TEMP/image-index.html"
+          docker run --rm --network none --entrypoint python "$image_ref" - <<'PY'
+          from pathlib import Path
+
+          from keystone.aiport_profile_probe import parse_ffprobe_video, verify_rtsp_profile_transport
+          from keystone.config import load_config
+          from keystone.onvif_substream import discover_onvif_profiles
+
+          config = load_config("/app/config.example.yaml", use_env=False)
+          assert config.web.port == 8088 and config.aiport.enabled is False
+          assert callable(parse_ffprobe_video) and callable(verify_rtsp_profile_transport)
+          assert callable(discover_onvif_profiles)
+          assert Path("/app/docker/aio-entrypoint.sh").is_file()
+          assert Path("/app/scripts/onvif_profile_verify.py").is_file()
+          print("config, Python modules, ONVIF tool, and AIO entrypoint passed")
+          PY
+
+      - name: Point the floating Preview tag to the verified immutable digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --tag "$IMAGE:preview" "$IMAGE@$DIGEST"
+          docker buildx imagetools inspect --raw "$IMAGE:preview" > "$RUNNER_TEMP/preview-manifest.json"
+          python - "$RUNNER_TEMP/preview-manifest.json" "$DIGEST" <<'PY'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          raw = Path(sys.argv[1]).read_bytes()
+          expected = sys.argv[2]
+          manifest = json.loads(raw)
+          descriptors = manifest.get("manifests")
+          if isinstance(descriptors, list):
+              assert any(
+                  item.get("digest") == expected
+                  and (item.get("platform") or {}).get("os") == "linux"
+                  and (item.get("platform") or {}).get("architecture") == "amd64"
+                  for item in descriptors
+              ), "preview tag does not reference the qualified linux/amd64 digest"
+          else:
+              observed = "sha256:" + hashlib.sha256(raw).hexdigest()
+              assert observed == expected, f"preview tag digest mismatch: {observed}"
+          print(f"preview tag references {expected} for linux/amd64")
+          PY
+
+      - name: Write verifiable release manifest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          BRANCH_CI_RUN_ID: ${{ needs.validate-release-ref.outputs.branch_ci_run_id }}
+          BRANCH_QUALIFICATION_RUN_ID: ${{ needs.validate-release-ref.outputs.branch_qualification_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/preview-release"
+          cat > "$RUNNER_TEMP/preview-release/qualification.json" <<EOF
+          {
+            "repository": "$GITHUB_REPOSITORY",
+            "sourceSha": "$SOURCE_SHA",
+            "platform": "linux/amd64",
+            "immutableTag": "$IMAGE:$IMMUTABLE_TAG",
+            "previewTag": "$IMAGE:preview",
+            "digest": "$DIGEST",
+            "branchCiRunId": "$BRANCH_CI_RUN_ID",
+            "branchBaselineQualificationRunId": "$BRANCH_QUALIFICATION_RUN_ID",
+            "publisherRunId": "$GITHUB_RUN_ID",
+            "publisherRunAttempt": "$GITHUB_RUN_ATTEMPT"
+          }
+          EOF
+          (cd "$RUNNER_TEMP/preview-release" && sha256sum qualification.json > SHA256SUMS)
+          cat "$RUNNER_TEMP/preview-release/qualification.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release digest and qualification manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: keystone-preview-release-${{ env.SOURCE_SHA }}
+          path: ${{ runner.temp }}/preview-release/
+          if-no-files-found: error
+          retention-days: 90

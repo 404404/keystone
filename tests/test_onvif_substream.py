@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 import urllib.parse
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 from aiohttp import web
 
@@ -16,11 +18,15 @@ from keystone.config import Config
 from keystone.onvif_substream import (
     _MAX_SOAP_RESPONSE_BYTES,
     OnvifProfile,
+    OnvifProfileStream,
     OnvifSubstream,
     _build_rtsp_url,
     _normalize_endpoint_url,
+    _parse_profiles,
     _same_stream_target,
+    discover_onvif_profiles,
     discover_onvif_substream,
+    profile_view_compatibility,
     select_substream_profiles,
 )
 
@@ -58,6 +64,347 @@ def test_select_substream_profiles_empty_when_no_smaller_h264():
     assert select_substream_profiles(profiles, main_width=1920) == []
 
 
+def test_parse_profile_name_audio_and_reject_dtd():
+    xml = (
+        '<Envelope><Profiles token="profile-main"><Name>Main</Name>'
+        '<VideoSourceConfiguration><SourceToken>source-a</SourceToken></VideoSourceConfiguration>'
+        '<VideoEncoderConfiguration><Encoding>H264</Encoding><Resolution><Width>1920</Width>'
+        '<Height>1080</Height></Resolution><RateControl><FrameRateLimit>25</FrameRateLimit>'
+        '<BitrateLimit>4096</BitrateLimit></RateControl></VideoEncoderConfiguration>'
+        '<AudioEncoderConfiguration/></Profiles></Envelope>'
+    )
+    (profile,) = _parse_profiles(xml)
+    assert profile.name == "Main"
+    assert profile.source_token == "source-a"
+    assert profile.has_audio
+    assert (profile.width, profile.height, profile.fps, profile.bitrate_kbps) == (1920, 1080, 25, 4096)
+
+    dtd = '<!DOCTYPE x [<!ENTITY value "expanded">]><Envelope>&value;</Envelope>'
+    assert _parse_profiles(dtd) == []
+
+
+def test_profile_source_token_must_be_explicit_and_view_mapping_must_be_proven():
+    no_source = (
+        '<Envelope><Profiles token="p"><VideoSourceConfiguration token="cfg">'
+        '<Name>main</Name></VideoSourceConfiguration><VideoEncoderConfiguration>'
+        '<Encoding>H264</Encoding><Resolution><Width>1920</Width><Height>1080</Height>'
+        '</Resolution></VideoEncoderConfiguration></Profiles></Envelope>'
+    )
+    (profile,) = _parse_profiles(no_source)
+    assert profile.source_token == ""
+    assert profile.source_config_token == "cfg"
+
+    paired = OnvifProfile(
+        "main", "H264", 1920, 1080, 25, 4096, "source-a", source_config_token="cfg-a",
+        source_bounds=(0, 0, 1920, 1080), source_rotation=0, source_mirror="none",
+    )
+    same_view = OnvifProfile(
+        "sub", "H264", 1280, 720, 15, 1024, "source-a", source_config_token="cfg-b",
+        source_bounds=(0, 0, 1920, 1080), source_rotation=0, source_mirror="none",
+    )
+    mismatched_aspect = OnvifProfile("wide", "H264", 1280, 600, 15, 1024, "source-a", source_config_token="cfg-a")
+    unknown_view = OnvifProfile("unknown", "H264", 1280, 720, 15, 1024, "source-a")
+    assert profile_view_compatibility(same_view, paired) is True
+    assert profile_view_compatibility(mismatched_aspect, paired) is False
+    assert profile_view_compatibility(unknown_view, paired) is None
+
+
+async def test_discover_profiles_keeps_only_the_paired_physical_source():
+    async def handle_device(request: web.Request) -> web.Response:
+        body = await request.text()
+        assert "GetServices" in body
+        xml = (
+            '<Envelope><GetServicesResponse><Service>'
+            '<Namespace>http://www.onvif.org/ver10/media/wsdl</Namespace>'
+            f'<XAddr>http://127.0.0.1:{request.url.port}/onvif/media</XAddr>'
+            '</Service></GetServicesResponse></Envelope>'
+        )
+        return web.Response(text=xml)
+
+    async def handle_media(request: web.Request) -> web.Response:
+        body = await request.text()
+        if "GetProfiles" in body:
+            return web.Response(text=(
+                '<Envelope><GetProfilesResponse>'
+                '<Profiles token="paired"><Name>Paired main</Name><VideoSourceConfiguration><SourceToken>A</SourceToken></VideoSourceConfiguration>'
+                '<VideoEncoderConfiguration><Encoding>H264</Encoding><Resolution><Width>1920</Width><Height>1080</Height></Resolution></VideoEncoderConfiguration></Profiles>'
+                '<Profiles token="sub-a"><Name>Camera A sub</Name><VideoSourceConfiguration><SourceToken>A</SourceToken></VideoSourceConfiguration>'
+                '<VideoEncoderConfiguration><Encoding>H264</Encoding><Resolution><Width>640</Width><Height>360</Height></Resolution></VideoEncoderConfiguration></Profiles>'
+                '<Profiles token="other"><Name>Camera B</Name><VideoSourceConfiguration><SourceToken>B</SourceToken></VideoSourceConfiguration>'
+                '<VideoEncoderConfiguration><Encoding>H264</Encoding><Resolution><Width>640</Width><Height>360</Height></Resolution></VideoEncoderConfiguration></Profiles>'
+                '</GetProfilesResponse></Envelope>'
+            ))
+        token = next((value for value in ("paired", "sub-a", "other") if value in body), "")
+        path = {"paired": "main", "sub-a": "sub-a", "other": "camera-b"}.get(token)
+        return web.Response(text=(
+            f'<Envelope><GetStreamUriResponse><MediaUri><Uri>rtsp://127.0.0.1:554/{path}</Uri>'
+            '</MediaUri></GetStreamUriResponse></Envelope>'
+        ))
+
+    app = web.Application()
+    app.router.add_post("/onvif/device_service", handle_device)
+    app.router.add_post("/onvif/media", handle_media)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        profiles = await discover_onvif_profiles(
+            "rtsp://user:fixture-secret@127.0.0.1:554/main",
+            ports=(port,),
+        )
+    finally:
+        await runner.cleanup()
+
+    assert [p.profile.token for p in profiles] == ["paired", "sub-a"]
+    assert [p.profile.name for p in profiles] == ["Paired main", "Camera A sub"]
+    assert profiles[0].matches_paired_stream
+    assert not profiles[1].matches_paired_stream
+    assert all(p.profile.source_token == "A" for p in profiles)
+    assert "fixture-secret" not in repr(profiles)
+
+
+async def test_profile_refresh_keeps_analyzer_input_and_hides_rtsp_uri(tmp_path: Path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    stream_url = "rtsp://user:fixture-secret@127.0.0.1:554/main"
+    relay = FlvStreamRelay(ffmpeg_path="ffmpeg", device_id="CAM_PROFILE", rtsp_url=stream_url)
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url=stream_url, width=3840, height=2160, fps=15)
+    cam.relay = relay
+    analyzer = asyncio.create_task(asyncio.sleep(60))
+    cam.analyzer_task = analyzer
+    svc._cameras[cam.device_id] = cam
+    profile = OnvifProfileStream(
+        OnvifProfile("profile-low", "H264", 640, 360, 10, 512, "source-1", "Low", False),
+        "rtsp://user:fixture-secret@127.0.0.1:554/low",
+    )
+    monkeypatch.setattr("keystone.aiport.discover_onvif_profiles", AsyncMock(return_value=[profile]))
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    monkeypatch.setattr(
+        "keystone.aiport.verify_rtsp_profile_transport",
+        AsyncMock(return_value={"status": "not_observed", "transport": "tcp"}),
+    )
+    monkeypatch.setattr(
+        "keystone.aiport.probe_paired_relay",
+        AsyncMock(return_value={"codec": "h264", "width": 3840, "height": 2160, "fps": 14.8, "bitrateKbps": 6200.0}),
+    )
+
+    try:
+        assert await svc.refresh_onvif_profiles(cam.device_id)
+        status = svc.status()["pairedCameras"][0]
+        encoded = json.dumps(status)
+        assert "fixture-secret" not in encoded
+        assert "rtsp://" not in encoded
+        assert status["profileDiscovery"]["protectDeclared"]["width"] == 3840
+        assert status["profileDiscovery"]["observedPaired"]["width"] == 3840
+        assert status["profileDiscovery"]["profiles"][0]["observed"] is None
+        assert status["analysisStream"]["schemaVersion"] == 1
+        assert status["analysisStream"]["profileDiscoveryStatus"] == "partial"
+        assert "profileToken" not in status["analysisStream"]["availableProfiles"][0]
+        assert cam.stream_url == stream_url
+        assert cam.relay is relay
+        assert cam.analyzer_task is analyzer
+    finally:
+        analyzer.cancel()
+        await asyncio.gather(analyzer, return_exceptions=True)
+
+
+async def test_analysis_profile_selection_persists_binding_without_changing_protect_route(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    stream_url = "rtsp://fixture-user:fixture-secret@127.0.0.1:554/main"
+    paired_relay = FlvStreamRelay(ffmpeg_path="ffmpeg", device_id="CAM_PROFILE", rtsp_url=stream_url)
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url=stream_url, relay=paired_relay)
+    cam.profile_catalog = [
+        OnvifProfileStream(
+            OnvifProfile(
+                "profile-main", "H264", 1920, 1080, 25, 4096,
+                source_token="source-camera", name="Paired main", source_config_token="source-config",
+            ),
+            stream_url,
+            matches_paired_stream=True,
+            observed={"codec": "h264", "width": 1920, "height": 1080, "fps": 25},
+            playback={"status": "playable", "decodedFrames": 1},
+            view_compatible=True,
+        ),
+    ]
+    svc._cameras[cam.device_id] = cam
+
+    def activate_analysis(_cam):
+        cam.analysis_status = "active"
+        cam.latest_frame_at = 1.0
+        cam.analysis_ready_event.set()
+
+    monkeypatch.setattr(svc, "_ensure_analyzer", activate_analysis)
+
+    result = await svc.update_analysis_profile(
+        {"deviceId": cam.device_id, "profileToken": "profile-main", "detectFps": 8, "maxWidth": 640}
+    )
+
+    assert result["ok"] is True
+    assert cam.analysis_mode == "profile"
+    assert cam.analysis_profile_token == "profile-main"
+    assert cam.analysis_relay is None  # The paired reader is shared for the same input.
+    assert cam.stream_url == stream_url
+    assert cam.relay is paired_relay
+    status = svc._analysis_stream_status(cam, 0)
+    assert status["activeAnalysisStream"] is None
+    assert status["activeAnalysisProfile"] is None
+    cam.analysis_status = "active"
+    cam.latest_frame_at = 1.0
+    paired_relay.running = True
+    status = svc._analysis_stream_status(cam, 2.0)
+    assert status["activeAnalysisStream"] == "onvif_profile"
+    assert status["activeAnalysisProfile"] == svc._analysis_profile_id(cam, cam.profile_catalog[0])
+    assert status["readerRunning"] is True
+    setting = svc._analysis_profile_path.read_text(encoding="utf-8")
+    assert "profile-main" in setting and "source-camera" in setting
+    assert "fixture-secret" not in setting and "rtsp://" not in setting
+    assert svc._analysis_profile_path.stat().st_mode & 0o777 == 0o600
+
+
+async def test_unplayable_analysis_candidate_keeps_previous_source_and_does_not_persist(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    stream_url = "rtsp://fixture-user:fixture-secret@127.0.0.1:554/main"
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url=stream_url)
+    cam.profile_catalog = [
+        OnvifProfileStream(
+            OnvifProfile(
+                "profile-main", "H264", 1920, 1080, 25, 4096, "source-camera",
+                "Paired main", False, "source-config",
+            ),
+            stream_url,
+            matches_paired_stream=True,
+            observed={"codec": "h264", "width": 1920, "height": 1080, "fps": 25},
+            playback={"status": "playable", "decodedFrames": 1},
+            view_compatible=True,
+        ),
+        OnvifProfileStream(
+            OnvifProfile("profile-low", "H264", 1280, 720, 15, 1024, "source-camera"),
+            "rtsp://fixture-user:fixture-secret@127.0.0.1:554/sub",
+            matches_paired_stream=False,
+            playback={"status": "playable"},
+            view_compatible=True,
+        ),
+    ]
+    cam.profile_observed_paired = {"codec": "h264", "width": 1920, "height": 1080}
+    svc._cameras[cam.device_id] = cam
+
+    class CandidateRelay:
+        rtsp_url = cam.profile_catalog[1].rtsp_url
+        restarts = 0
+        avc_incompatible = False
+
+        def __init__(self):
+            self.stopped = False
+
+        def start(self):
+            return None
+
+        async def stop(self):
+            self.stopped = True
+
+    candidate = CandidateRelay()
+    monkeypatch.setattr(svc, "_create_analysis_relay", lambda *_args: candidate)
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    monkeypatch.setattr(
+        "keystone.aiport.probe_paired_relay",
+        AsyncMock(return_value={"codec": "h264", "width": 1280, "height": 720}),
+    )
+
+    try:
+        await svc.update_analysis_profile(
+            {"deviceId": cam.device_id, "profileToken": "profile-low"}
+        )
+    except ValueError as exc:
+        assert "verified decoded video frame" in str(exc)
+    else:
+        raise AssertionError("unplayable candidate was accepted")
+
+    assert candidate.stopped is True
+    assert cam.analysis_mode == "follow_protect"
+    assert cam.analysis_relay is None
+    assert cam.stream_url == stream_url
+    assert not svc._analysis_profile_path.exists()
+    assert cam.analysis_fallback_count == 1
+
+
+async def test_candidate_that_fails_to_activate_restores_the_previous_analysis_source(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    stream_url = "rtsp://fixture-user:fixture-secret@127.0.0.1:554/main"
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url=stream_url)
+    cam.profile_catalog = [
+        OnvifProfileStream(
+            OnvifProfile("profile-main", "H264", 1920, 1080, 25, 4096, "source-camera", source_config_token="source-config"),
+            stream_url,
+            matches_paired_stream=True,
+            observed={"codec": "h264", "width": 1920, "height": 1080},
+            playback={"status": "playable", "decodedFrames": 1},
+            view_compatible=True,
+        ),
+        OnvifProfileStream(
+            OnvifProfile("profile-low", "H264", 1280, 720, 15, 1024, "source-camera"),
+            "rtsp://fixture-user:fixture-secret@127.0.0.1:554/sub",
+            playback={"status": "playable", "decodedFrames": 1},
+            view_compatible=True,
+        ),
+    ]
+    cam.profile_observed_paired = {"codec": "h264", "width": 1920, "height": 1080}
+    svc._cameras[cam.device_id] = cam
+
+    class CandidateRelay:
+        rtsp_url = cam.profile_catalog[1].rtsp_url
+        restarts = 0
+        avc_incompatible = False
+
+        def __init__(self):
+            self.stopped = False
+
+        def start(self):
+            return None
+
+        async def stop(self):
+            self.stopped = True
+
+    candidate = CandidateRelay()
+    monkeypatch.setattr(svc, "_create_analysis_relay", lambda *_args: candidate)
+    monkeypatch.setattr(svc, "_ensure_analyzer", lambda _cam: None)
+    monkeypatch.setattr("keystone.aiport.ANALYSIS_SWITCH_READY_TIMEOUT_S", 0.01)
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    monkeypatch.setattr(
+        "keystone.aiport.probe_paired_relay",
+        AsyncMock(return_value={"codec": "h264", "width": 1280, "height": 720, "decodedFrames": 1}),
+    )
+
+    try:
+        await svc.update_analysis_profile(
+            {"deviceId": cam.device_id, "profileToken": "profile-low"}
+        )
+    except ValueError as exc:
+        assert "previous analysis source was restored" in str(exc)
+    else:
+        raise AssertionError("reader activation failure did not reject the Profile")
+
+    assert candidate.stopped is True
+    assert cam.analysis_mode == "follow_protect"
+    assert cam.analysis_relay is None
+    assert cam.analysis_failure == "candidate_activation_failed"
+    assert cam.analysis_switch_failure == "candidate_activation_failed"
+    assert cam.analysis_fallback_count == 1
+    assert json.loads(svc._analysis_profile_path.read_text(encoding="utf-8"))["cameras"] == {}
+
+
 def test_url_helpers_enforce_tls_ports_params_and_credential_boundaries():
     # Implicit https:// defaults to 443, not fallback port 80; malformed port returns None.
     assert _normalize_endpoint_url("https://198.51.100.9/onvif/media", "192.0.2.10", 80) == (
@@ -75,10 +422,11 @@ def test_url_helpers_enforce_tls_ports_params_and_credential_boundaries():
         "rtsps://admin:pw@192.0.2.10:7441/sub"
     )
 
-    # Credentials are NOT inherited across different RTSP ports.
+    # The returned URI is bound to the exact paired RTSP endpoint and port.
     main_rtsp = urllib.parse.urlparse("rtsp://admin:pw@192.0.2.10:554/main")
-    assert _build_rtsp_url("rtsp://192.0.2.10:8554/sub", main_rtsp) == (
-        "rtsp://192.0.2.10:8554/sub"
+    assert _build_rtsp_url("rtsp://192.0.2.10:8554/sub", main_rtsp) is None
+    assert _build_rtsp_url("rtsp://untrusted.invalid:554/sub", main_rtsp) == (
+        "rtsp://admin:pw@192.0.2.10:554/sub"
     )
     assert _build_rtsp_url("rtsp://192.0.2.10:bad/sub", main_rtsp) is None
 

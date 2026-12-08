@@ -15,7 +15,7 @@ import os
 import re
 import urllib.parse
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from xml.sax.saxutils import escape as _xml_escape
 
 import aiohttp
@@ -30,6 +30,7 @@ _SUBSTREAM_PREFERRED_MAX_WIDTH = 1280
 _DEFAULT_ONVIF_HTTP_PORTS = (80, 8000, 8080)
 _DEFAULT_ONVIF_HTTPS_PORTS = (443, 8443)
 _MAX_SOAP_RESPONSE_BYTES = 512 * 1024
+_MAX_ONVIF_PROFILES = 24
 _DIGEST_PARAM_RE = re.compile(r'(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))')
 
 
@@ -42,6 +43,12 @@ class OnvifProfile:
     fps: int
     bitrate_kbps: int
     source_token: str = ""
+    name: str = ""
+    has_audio: bool = False
+    source_config_token: str = ""
+    source_bounds: tuple[int, int, int, int] | None = None
+    source_rotation: int | None = None
+    source_mirror: str | None = None
 
 
 @dataclass(frozen=True)
@@ -54,8 +61,28 @@ class OnvifSubstream:
     bitrate_kbps: int
 
 
+@dataclass(frozen=True)
+class OnvifProfileStream:
+    profile: OnvifProfile
+    rtsp_url: str = field(repr=False)
+    matches_paired_stream: bool = False
+    observed: dict[str, object] | None = None
+    playback: dict[str, object] | None = None
+    view_compatible: bool | None = None
+
+
 def _local_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
+
+
+def _parse_xml(xml_text: str) -> ET.Element | None:
+    """Parse bounded ONVIF XML without accepting DTD or entity declarations."""
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", xml_text, re.IGNORECASE):
+        return None
+    try:
+        return ET.fromstring(xml_text)
+    except (ET.ParseError, RecursionError):
+        return None
 
 
 def _parse_port(parsed: urllib.parse.ParseResult) -> tuple[bool, int | None]:
@@ -167,9 +194,8 @@ def _build_digest_auth(
 
 
 def _parse_media_xaddr(xml_text: str) -> str | None:
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
+    root = _parse_xml(xml_text)
+    if root is None:
         return None
     for el in root.iter():
         if _local_name(el.tag) == "Media":
@@ -181,9 +207,8 @@ def _parse_media_xaddr(xml_text: str) -> str | None:
 
 def _parse_service_xaddrs(xml_text: str) -> dict[str, str]:
     """Parse ONVIF GetServices response into {namespace: xaddr}."""
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
+    root = _parse_xml(xml_text)
+    if root is None:
         return {}
     services: dict[str, str] = {}
     for el in root.iter():
@@ -203,9 +228,8 @@ def _parse_service_xaddrs(xml_text: str) -> dict[str, str]:
 
 
 def _parse_system_utc(xml_text: str) -> str | None:
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
+    root = _parse_xml(xml_text)
+    if root is None:
         return None
     for el in root.iter():
         if _local_name(el.tag) != "UTCDateTime":
@@ -227,9 +251,8 @@ def _parse_system_utc(xml_text: str) -> str | None:
 
 
 def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
+    root = _parse_xml(xml_text)
+    if root is None:
         return []
 
     profiles: list[OnvifProfile] = []
@@ -239,6 +262,15 @@ def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
         token = el.attrib.get("token", "").strip()
         if not token:
             continue
+
+        profile_name = next(
+            ((child.text or "").strip() for child in el if _local_name(child.tag) == "Name"),
+            "",
+        )
+        has_audio = any(
+            _local_name(child.tag) in ("AudioSourceConfiguration", "AudioEncoderConfiguration")
+            for child in el
+        )
 
         vec = next(
             (
@@ -252,6 +284,10 @@ def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
             continue
 
         source_token = ""
+        source_config_token = ""
+        source_bounds: tuple[int, int, int, int] | None = None
+        source_rotation: int | None = None
+        source_mirror: str | None = None
         vsc = next(
             (
                 sub
@@ -261,38 +297,68 @@ def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
             None,
         )
         if vsc is not None:
+            source_config_token = vsc.attrib.get("token", "").strip()
             for item in vsc.iter():
                 if _local_name(item.tag) == "SourceToken" and item.text and item.text.strip():
                     source_token = item.text.strip()
                     break
-            if not source_token:
-                source_token = vsc.attrib.get("token", "").strip()
+            for item in vsc.iter():
+                name = _local_name(item.tag)
+                if name == "Bounds":
+                    try:
+                        source_bounds = tuple(
+                            int(item.attrib[key]) for key in ("x", "y", "width", "height")
+                        )
+                    except (KeyError, ValueError):
+                        source_bounds = None
+                elif name == "Rotate":
+                    degree = next(
+                        (
+                            child.text
+                            for child in item
+                            if _local_name(child.tag) == "Degree" and child.text
+                        ),
+                        None,
+                    )
+                    try:
+                        source_rotation = int(degree) if degree is not None else None
+                    except ValueError:
+                        source_rotation = None
+                elif name == "Mirror":
+                    source_mirror = next(
+                        (
+                            child.text.strip().lower()
+                            for child in item
+                            if _local_name(child.tag) == "Mode" and child.text
+                        ),
+                        None,
+                    )
 
         encoding = ""
         width = height = fps = bitrate = 0
         for item in vec.iter():
-            name = _local_name(item.tag)
+            item_name = _local_name(item.tag)
             text = (item.text or "").strip()
             if not text:
                 continue
-            if name == "Encoding" and not encoding:
+            if item_name == "Encoding" and not encoding:
                 encoding = text
-            elif name == "Width" and not width:
+            elif item_name == "Width" and not width:
                 try:
                     width = int(text)
                 except ValueError:
                     pass
-            elif name == "Height" and not height:
+            elif item_name == "Height" and not height:
                 try:
                     height = int(text)
                 except ValueError:
                     pass
-            elif name == "FrameRateLimit" and not fps:
+            elif item_name == "FrameRateLimit" and not fps:
                 try:
                     fps = int(float(text))
                 except ValueError:
                     pass
-            elif name == "BitrateLimit" and not bitrate:
+            elif item_name == "BitrateLimit" and not bitrate:
                 try:
                     bitrate = int(float(text))
                 except ValueError:
@@ -308,15 +374,22 @@ def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
                     fps=fps,
                     bitrate_kbps=bitrate,
                     source_token=source_token,
+                    name=profile_name,
+                    has_audio=has_audio,
+                    source_config_token=source_config_token,
+                    source_bounds=source_bounds,
+                    source_rotation=source_rotation,
+                    source_mirror=source_mirror,
                 )
             )
+            if len(profiles) >= _MAX_ONVIF_PROFILES:
+                break
     return profiles
 
 
 def _parse_stream_uri(xml_text: str) -> str | None:
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
+    root = _parse_xml(xml_text)
+    if root is None:
         return None
     for el in root.iter():
         if _local_name(el.tag) == "Uri" and el.text:
@@ -364,12 +437,17 @@ def _normalize_endpoint_url(
         scheme = "https" if require_https else "http"
     if require_https and scheme != "https":
         return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
 
     ok, port = _parse_port(parsed)
     if not ok:
         return None
     if port is None:
         port = 443 if scheme == "https" else fallback_port
+    allowed_ports = _DEFAULT_ONVIF_HTTPS_PORTS if scheme == "https" else _DEFAULT_ONVIF_HTTP_PORTS
+    if port not in allowed_ports and port != fallback_port:
+        return None
 
     host = f"[{camera_host}]" if ":" in camera_host else camera_host
     path = parsed.path or "/onvif/media"
@@ -381,10 +459,15 @@ def _build_rtsp_url(raw_uri: str, main_parsed: urllib.parse.ParseResult) -> str 
     parsed = urllib.parse.urlparse(raw_uri)
     scheme = parsed.scheme.lower()
     main_scheme = main_parsed.scheme.lower()
-    if scheme not in ("rtsp", "rtsps") or not main_parsed.hostname:
-        return None
-    # Never downgrade an rtsps:// pairing to plaintext rtsp://.
-    if main_scheme == "rtsps" and scheme != "rtsps":
+    if (
+        scheme not in ("rtsp", "rtsps")
+        or not main_parsed.hostname
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or scheme != main_scheme
+        or any(ord(char) < 32 for char in raw_uri)
+    ):
         return None
 
     ok_sub, parsed_port = _parse_port(parsed)
@@ -392,22 +475,18 @@ def _build_rtsp_url(raw_uri: str, main_parsed: urllib.parse.ParseResult) -> str 
     if not ok_sub or not ok_main:
         return None
 
-    effective_port = parsed_port or main_port
-    effective_sub_port = effective_port or _default_port_for_scheme(scheme)
     effective_main_port = main_port or _default_port_for_scheme(main_scheme)
-
+    effective_sub_port = parsed_port or _default_port_for_scheme(scheme)
+    if effective_sub_port != effective_main_port:
+        return None
     host = main_parsed.hostname
     host_fmt = f"[{host}]" if ":" in host else host
-    port_part = f":{effective_port}" if effective_port else ""
+    # Preserve Protect's paired URI form while comparing with the effective default port.
+    # This keeps omission of RTSP's default 554 stable on the Protect relay path.
+    port_part = f":{main_port}" if main_port is not None else ""
 
-    if parsed.username is not None:
-        userinfo = f"{parsed.username}:{parsed.password or ''}@"
-    elif (
-        main_parsed.username is not None
-        and scheme == main_scheme
-        and effective_sub_port == effective_main_port
-    ):
-        # Only inherit credentials when transport scheme and effective port match.
+    if main_parsed.username is not None and main_scheme == scheme:
+        # Keep credentials from Protect's paired URI only; never accept credentials from ONVIF.
         userinfo = f"{main_parsed.username}:{main_parsed.password or ''}@"
     else:
         userinfo = ""
@@ -416,12 +495,34 @@ def _build_rtsp_url(raw_uri: str, main_parsed: urllib.parse.ParseResult) -> str 
         (
             scheme,
             f"{userinfo}{host_fmt}{port_part}",
-            parsed.path,
+            parsed.path or "/",
             parsed.params,
             parsed.query,
             "",
         )
     )
+
+
+def profile_view_compatibility(
+    candidate: OnvifProfile, paired: OnvifProfile
+) -> bool | None:
+    """Return whether source crop/orientation is provably the same as the paired profile."""
+    if not candidate.source_token or candidate.source_token != paired.source_token:
+        return False
+    if candidate.width * paired.height != paired.width * candidate.height:
+        # This build does not transform zones or event boxes across aspect ratios.
+        return False
+    candidate_view = (
+        candidate.source_bounds,
+        candidate.source_rotation,
+        candidate.source_mirror,
+    )
+    paired_view = (paired.source_bounds, paired.source_rotation, paired.source_mirror)
+    if candidate.source_config_token and candidate.source_config_token == paired.source_config_token:
+        return True
+    if all(value is not None for value in candidate_view + paired_view):
+        return candidate_view == paired_view
+    return None
 
 
 def _same_stream_target(url_a: str, url_b: str) -> bool:
@@ -636,6 +737,7 @@ async def _discover_on_port(
     password: str,
     timeout: float,
     nonce_counts: dict[str, int],
+    profile_catalog: list[OnvifProfileStream] | None = None,
 ) -> tuple[bool, OnvifSubstream | None]:
     """Probe one ONVIF port. Returns ``(found_onvif_profiles, substream)``."""
     require_https = scheme == "https"
@@ -742,6 +844,40 @@ async def _discover_on_port(
         return False, None
 
     uri_cache: dict[str, str | None] = {}
+
+    if profile_catalog is not None:
+        resolved: list[OnvifProfileStream] = []
+        paired_sources: set[str] = set()
+        for profile in profiles:
+            profile_url, wsse_created = await _fetch_profile_uri(
+                session,
+                media_url=media_url,
+                media_ns=media_ns,
+                profile_token=profile.token,
+                main_parsed=main_parsed,
+                device_url=device_url,
+                username=username,
+                password=password,
+                timeout=timeout,
+                nonce_counts=nonce_counts,
+                wsse_created=wsse_created,
+                uri_cache=uri_cache,
+            )
+            if profile_url is None:
+                continue
+            matches_paired = _same_stream_target(profile_url, stream_url)
+            if matches_paired and profile.source_token:
+                paired_sources.add(profile.source_token)
+            resolved.append(OnvifProfileStream(profile, profile_url, matches_paired))
+
+        # Do not guess the physical source when the paired URL maps to zero or multiple tokens.
+        # Profiles without a source token cannot prove that they belong to the paired lens/input.
+        if len(paired_sources) == 1:
+            paired_source = next(iter(paired_sources))
+            profile_catalog.extend(
+                option for option in resolved if option.profile.source_token == paired_source
+            )
+        return True, None
 
     # On multi-source devices (dual-lens cameras, ONVIF NVRs/bridges), match the paired
     # stream_url to its video source token so we never attach another camera's substream.
@@ -857,6 +993,64 @@ async def discover_onvif_substream(
             if found_onvif:
                 return substream
         return None
+    finally:
+        if owns_session:
+            await session.close()
+
+
+async def discover_onvif_profiles(
+    stream_url: str,
+    *,
+    timeout: float = 2.0,
+    ports: tuple[int, ...] | None = None,
+    session: aiohttp.ClientSession | None = None,
+) -> list[OnvifProfileStream]:
+    """Return only ONVIF profiles proven to share the paired stream's video source.
+
+    RTSP URIs are retained in memory for follow-on internal use. Callers must serialize only
+    ``OnvifProfile`` metadata; never return or log ``OnvifProfileStream.rtsp_url``.
+    """
+    parsed = urllib.parse.urlparse(stream_url)
+    rtsp_scheme = parsed.scheme.lower()
+    ok_port, _ = _parse_port(parsed)
+    if rtsp_scheme not in ("rtsp", "rtsps") or not parsed.hostname or not ok_port:
+        return []
+
+    host = parsed.hostname
+    host_fmt = f"[{host}]" if ":" in host else host
+    username = urllib.parse.unquote(parsed.username or "")
+    password = urllib.parse.unquote(parsed.password or "")
+    onvif_scheme = "https" if rtsp_scheme == "rtsps" else "http"
+    probe_ports = ports or (
+        _DEFAULT_ONVIF_HTTPS_PORTS if onvif_scheme == "https" else _DEFAULT_ONVIF_HTTP_PORTS
+    )
+
+    owns_session = session is None
+    if session is None:
+        session = aiohttp.ClientSession()
+
+    try:
+        nonce_counts: dict[str, int] = {}
+        for port in probe_ports:
+            catalog: list[OnvifProfileStream] = []
+            found_onvif, _ = await _discover_on_port(
+                session,
+                scheme=onvif_scheme,
+                host=host,
+                host_fmt=host_fmt,
+                port=port,
+                stream_url=stream_url,
+                main_parsed=parsed,
+                main_width=0,
+                username=username,
+                password=password,
+                timeout=timeout,
+                nonce_counts=nonce_counts,
+                profile_catalog=catalog,
+            )
+            if found_onvif:
+                return catalog
+        return []
     finally:
         if owns_session:
             await session.close()

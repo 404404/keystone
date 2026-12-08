@@ -1,0 +1,53 @@
+name: keystone-analysis-preview
+
+services:
+  keystone-analysis-preview:
+    image: ${PREVIEW_IMAGE:?Set PREVIEW_IMAGE to the verified GHCR sha256 digest}
+    container_name: keystone-analysis-preview
+    profiles: ["manual-preview"]
+    restart: "no"
+    cpuset: ${PREVIEW_CPUSET:-0-1}
+    cpu_shares: 256
+    mem_limit: ${PREVIEW_MEMORY_LIMIT:-1g}
+    cap_drop:
+      - ALL
+    cap_add:
+      # The AIO entrypoint starts as root, uses setpriv for PostgreSQL/Keystone,
+      # repairs volume ownership, and binds the AI Port HTTPS listener.
+      - CHOWN
+      - FOWNER
+      - KILL
+      - NET_BIND_SERVICE
+      - SETGID
+      - SETUID
+    ports:
+      - "${PREVIEW_DASHBOARD_BIND_IP:-127.0.0.1}:${PREVIEW_DASHBOARD_HOST_PORT:-18088}:8088"
+    volumes:
+      - ${PREVIEW_DATA_DIR:-./data}:/data
+    environment:
+      KEYSTONE_CONFIG: /data/config.yaml
+      KEYSTONE_STATE_DIR: /data/state
+      KEYSTONE_CONTROLLER_HOST: ${PREVIEW_CONTROLLER_HOST:-192.0.2.1}
+      KEYSTONE_DEVICE_ENABLED: ${PREVIEW_DEVICE_ENABLED:-false}
+      KEYSTONE_AIPORT_ENABLED: ${PREVIEW_AIPORT_ENABLED:-false}
+      KEYSTONE_AIPORT_HOSTNAME: keystone-analysis-preview
+      KEYSTONE_AIPORT_BIND_HOST: ${PREVIEW_AIPORT_IP:?Set a unique IP on the dedicated Preview macvlan}
+      KEYSTONE_AIPORT_ADVERTISE_IP: ${PREVIEW_AIPORT_IP:?Set a unique IP on the dedicated Preview macvlan}
+      KEYSTONE_WEB_ENABLED: "true"
+      KEYSTONE_WEB_BIND_HOST: 0.0.0.0
+      KEYSTONE_WEB_ALLOWED_CLIENTS: ${PREVIEW_WEB_ALLOWED_CLIENTS:?Set exact Dashboard caller IPs or narrow CIDRs}
+      KEYSTONE_WEB_MANAGEMENT_PASSWORD: ${PREVIEW_MANAGEMENT_PASSWORD:?Set a unique management password of at least 16 characters}
+      KEYSTONE_WEB_MANAGEMENT_TRUSTED_PROXIES: ${PREVIEW_MANAGEMENT_TRUSTED_PROXIES:-}
+      KEYSTONE_VISION_PROVIDER: disabled
+    networks:
+      protect_lan:
+        ipv4_address: ${PREVIEW_AIPORT_IP:?Set a free IP on the existing macvlan network}
+      management: {}
+
+networks:
+  protect_lan:
+    external: true
+    name: ${PREVIEW_MACVLAN_NETWORK:?Set the dedicated Preview macvlan network name}
+  management:
+    external: true
+    name: ${PREVIEW_MANAGEMENT_NETWORK:?Set the dedicated Preview management bridge name}

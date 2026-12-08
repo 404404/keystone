@@ -12,12 +12,15 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_intel_image_is_opt_in(dockerfile):
     contents = (ROOT / dockerfile).read_text()
     stages = re.findall(r"^FROM (\S+) AS (\S+)$", contents, re.MULTILINE)
-    assert stages == [
+    expected_stages = [
         ("python:3.12-slim-trixie", "runtime"),
         ("runtime", "cuda"),
         ("runtime", "intel"),
         ("runtime", "cpu"),
     ]
+    if dockerfile == "docker/Dockerfile.aio":
+        expected_stages.insert(0, ("node:24-slim", "dashboard-build"))
+    assert stages == expected_stages
 
     intel = contents.split("FROM runtime AS intel\n", 1)[1].partition("FROM runtime AS cpu")[0]
     assert "sh /tmp/install-intel.sh" in intel

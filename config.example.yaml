@@ -335,3 +335,6 @@ web:
   bind_host: 127.0.0.1              # Localhost by default; set to 0.0.0.0 or put behind a reverse proxy for LAN access
   port: 8088
   allowed_clients: []               # Optional IPs/CIDRs allowed to open the dashboard; empty allows any client
+  # Management actions stay disabled until WEB_MANAGEMENT_PASSWORD is set in the container environment.
+  # Set WEB_MANAGEMENT_TRUSTED_PROXIES only to the exact reverse proxy that terminates HTTPS.
+  management_trusted_proxies: []
