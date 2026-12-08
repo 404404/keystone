@@ -132,7 +132,7 @@ try {
   await profileDetails.getByText("Playable", { exact: true }).first().waitFor()
 
   await page.getByLabel("Dashboard management password").fill("fixture-only-password")
-  await page.getByRole("button", { name: "Sign in" }).click()
+  await page.getByRole("button", { name: "Sign in" }).first().click()
   await page.getByRole("button", { name: "Sign out" }).waitFor()
   await page.getByLabel("Analysis Profile").selectOption("fixture-profile-token")
   const profileUpdateResponse = page.waitForResponse((response) => {

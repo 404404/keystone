@@ -6,6 +6,9 @@ services:
     container_name: keystone-analysis-preview
     profiles: ["manual-preview"]
     restart: "no"
+    cpuset: ${PREVIEW_CPUSET:-0-1}
+    cpu_shares: 256
+    mem_limit: ${PREVIEW_MEMORY_LIMIT:-1g}
     cap_drop:
       - ALL
     cap_add:
