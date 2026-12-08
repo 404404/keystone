@@ -128,8 +128,8 @@ try {
   await page.getByText("Camera analysis management").waitFor()
   const profileDetails = page.locator("details").filter({ hasText: "Analysis stream · ONVIF profiles" }).first()
   await profileDetails.locator("summary").click()
-  await page.getByText("Fixture low profile").waitFor()
-  await page.getByText("Playable", { exact: true }).waitFor()
+  await profileDetails.getByText("Fixture low profile", { exact: true }).first().waitFor()
+  await profileDetails.getByText("Playable", { exact: true }).first().waitFor()
 
   await page.getByLabel("Dashboard management password").fill("fixture-only-password")
   await page.getByRole("button", { name: "Sign in" }).click()

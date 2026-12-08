@@ -4530,11 +4530,11 @@ class AiPortService:
                 None,
             )
             source_width = (
-                (selected_profile.observed or {}).get("width")
+                ((selected_profile.observed or {}).get("width") if selected_profile else None)
                 or (selected_profile.profile.width if selected_profile else cam.width)
             )
             source_height = (
-                (selected_profile.observed or {}).get("height")
+                ((selected_profile.observed or {}).get("height") if selected_profile else None)
                 or (selected_profile.profile.height if selected_profile else cam.height)
             )
             feeder = None
