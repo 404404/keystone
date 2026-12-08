@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 import urllib.parse
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 from aiohttp import web
 
@@ -16,10 +18,13 @@ from keystone.config import Config
 from keystone.onvif_substream import (
     _MAX_SOAP_RESPONSE_BYTES,
     OnvifProfile,
+    OnvifProfileStream,
     OnvifSubstream,
     _build_rtsp_url,
     _normalize_endpoint_url,
+    _parse_profiles,
     _same_stream_target,
+    discover_onvif_profiles,
     discover_onvif_substream,
     select_substream_profiles,
 )
@@ -56,6 +61,121 @@ def test_select_substream_profiles_empty_when_no_smaller_h264():
         OnvifProfile("p2", "H265", 640, 360, 10, 256),
     ]
     assert select_substream_profiles(profiles, main_width=1920) == []
+
+
+def test_parse_profile_name_audio_and_reject_dtd():
+    xml = (
+        '<Envelope><Profiles token="profile-main"><Name>Main</Name>'
+        '<VideoSourceConfiguration><SourceToken>source-a</SourceToken></VideoSourceConfiguration>'
+        '<VideoEncoderConfiguration><Encoding>H264</Encoding><Resolution><Width>1920</Width>'
+        '<Height>1080</Height></Resolution><RateControl><FrameRateLimit>25</FrameRateLimit>'
+        '<BitrateLimit>4096</BitrateLimit></RateControl></VideoEncoderConfiguration>'
+        '<AudioEncoderConfiguration/></Profiles></Envelope>'
+    )
+    (profile,) = _parse_profiles(xml)
+    assert profile.name == "Main"
+    assert profile.source_token == "source-a"
+    assert profile.has_audio
+    assert (profile.width, profile.height, profile.fps, profile.bitrate_kbps) == (1920, 1080, 25, 4096)
+
+    dtd = '<!DOCTYPE x [<!ENTITY value "expanded">]><Envelope>&value;</Envelope>'
+    assert _parse_profiles(dtd) == []
+
+
+async def test_discover_profiles_keeps_only_the_paired_physical_source():
+    async def handle_device(request: web.Request) -> web.Response:
+        body = await request.text()
+        assert "GetServices" in body
+        xml = (
+            '<Envelope><GetServicesResponse><Service>'
+            '<Namespace>http://www.onvif.org/ver10/media/wsdl</Namespace>'
+            f'<XAddr>http://127.0.0.1:{request.url.port}/onvif/media</XAddr>'
+            '</Service></GetServicesResponse></Envelope>'
+        )
+        return web.Response(text=xml)
+
+    async def handle_media(request: web.Request) -> web.Response:
+        body = await request.text()
+        if "GetProfiles" in body:
+            return web.Response(text=(
+                '<Envelope><GetProfilesResponse>'
+                '<Profiles token="paired"><Name>Paired main</Name><VideoSourceConfiguration><SourceToken>A</SourceToken></VideoSourceConfiguration>'
+                '<VideoEncoderConfiguration><Encoding>H264</Encoding><Resolution><Width>1920</Width><Height>1080</Height></Resolution></VideoEncoderConfiguration></Profiles>'
+                '<Profiles token="sub-a"><Name>Camera A sub</Name><VideoSourceConfiguration><SourceToken>A</SourceToken></VideoSourceConfiguration>'
+                '<VideoEncoderConfiguration><Encoding>H264</Encoding><Resolution><Width>640</Width><Height>360</Height></Resolution></VideoEncoderConfiguration></Profiles>'
+                '<Profiles token="other"><Name>Camera B</Name><VideoSourceConfiguration><SourceToken>B</SourceToken></VideoSourceConfiguration>'
+                '<VideoEncoderConfiguration><Encoding>H264</Encoding><Resolution><Width>640</Width><Height>360</Height></Resolution></VideoEncoderConfiguration></Profiles>'
+                '</GetProfilesResponse></Envelope>'
+            ))
+        token = next((value for value in ("paired", "sub-a", "other") if value in body), "")
+        path = {"paired": "main", "sub-a": "sub-a", "other": "camera-b"}.get(token)
+        return web.Response(text=(
+            f'<Envelope><GetStreamUriResponse><MediaUri><Uri>rtsp://127.0.0.1:554/{path}</Uri>'
+            '</MediaUri></GetStreamUriResponse></Envelope>'
+        ))
+
+    app = web.Application()
+    app.router.add_post("/onvif/device_service", handle_device)
+    app.router.add_post("/onvif/media", handle_media)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        profiles = await discover_onvif_profiles(
+            "rtsp://user:fixture-secret@127.0.0.1:554/main",
+            ports=(port,),
+        )
+    finally:
+        await runner.cleanup()
+
+    assert [p.profile.token for p in profiles] == ["paired", "sub-a"]
+    assert [p.profile.name for p in profiles] == ["Paired main", "Camera A sub"]
+    assert profiles[0].matches_paired_stream
+    assert not profiles[1].matches_paired_stream
+    assert all(p.profile.source_token == "A" for p in profiles)
+    assert "fixture-secret" not in repr(profiles)
+
+
+async def test_profile_refresh_keeps_analyzer_input_and_hides_rtsp_uri(tmp_path: Path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    stream_url = "rtsp://user:fixture-secret@127.0.0.1:554/main"
+    relay = FlvStreamRelay(ffmpeg_path="ffmpeg", device_id="CAM_PROFILE", rtsp_url=stream_url)
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url=stream_url, width=3840, height=2160, fps=15)
+    cam.relay = relay
+    analyzer = asyncio.create_task(asyncio.sleep(60))
+    cam.analyzer_task = analyzer
+    svc._cameras[cam.device_id] = cam
+    profile = OnvifProfileStream(
+        OnvifProfile("profile-low", "H264", 640, 360, 10, 512, "source-1", "Low", False),
+        "rtsp://user:fixture-secret@127.0.0.1:554/low",
+    )
+    monkeypatch.setattr("keystone.aiport.discover_onvif_profiles", AsyncMock(return_value=[profile]))
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    monkeypatch.setattr(
+        "keystone.aiport.probe_paired_relay",
+        AsyncMock(return_value={"codec": "h264", "width": 3840, "height": 2160, "fps": 14.8, "bitrateKbps": 6200.0}),
+    )
+
+    try:
+        assert await svc.refresh_onvif_profiles(cam.device_id)
+        status = svc.status()["pairedCameras"][0]
+        encoded = json.dumps(status)
+        assert "fixture-secret" not in encoded
+        assert "rtsp://" not in encoded
+        assert status["profileDiscovery"]["protectDeclared"]["width"] == 3840
+        assert status["profileDiscovery"]["observedPaired"]["width"] == 3840
+        assert status["profileDiscovery"]["profiles"][0]["observed"] is None
+        assert cam.stream_url == stream_url
+        assert cam.relay is relay
+        assert cam.analyzer_task is analyzer
+    finally:
+        analyzer.cancel()
+        await asyncio.gather(analyzer, return_exceptions=True)
 
 
 def test_url_helpers_enforce_tls_ports_params_and_credential_boundaries():

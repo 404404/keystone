@@ -2696,7 +2696,13 @@ async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch)
         if item is None:
             svc._cameras.clear()
             return b""
-        os.write(writer, item[1])  # ffmpeg writes both outputs for every sampled frame
+        payload = memoryview(item[1])
+        while payload:
+            try:
+                written = os.write(writer, payload)
+                payload = payload[written:]
+            except BlockingIOError:
+                await asyncio.sleep(0)
         return item[0]
 
     proc = SimpleNamespace(
@@ -2708,6 +2714,7 @@ async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch)
         (fd,) = kwargs["pass_fds"]
         assert f"pipe:{fd}" in args
         writer = os.dup(fd)  # the analyzer closes its own copy once ffmpeg has started
+        os.set_blocking(writer, False)
         return proc
 
     async def detect(_frame):

@@ -71,6 +71,7 @@ from .aiport_flv import (
     terminate_process,
 )
 from .aiport_package import DFinePackageDetector, PackageCameraState
+from .aiport_profile_probe import probe_paired_relay, probe_rtsp_profile, resolve_ffprobe
 from .auth import (
     AuthRateLimiter,
     hash_password_sync,
@@ -88,7 +89,7 @@ from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_video_decode
 from .launchd import AIPORT_SOCKET, activated_sockets
 from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection, PlateVoteTracker
-from .onvif_substream import discover_onvif_substream
+from .onvif_substream import OnvifProfileStream, discover_onvif_profiles, discover_onvif_substream
 from .tls import (
     PinnedTCPConnector,
     build_client_ssl_context,
@@ -262,6 +263,12 @@ class PairedCameraState:
     packages_detected: int = 0
     # Protect's own restream (ip, port, uri) for a non-AI UniFi camera paired via UiStreamControl
     ui_source: dict[str, Any] | None = None
+    profile_generation: int = 1
+    profile_discovery_status: str = "not_requested"
+    profile_last_refresh: str | None = None
+    profile_catalog: list[OnvifProfileStream] = field(default_factory=list, repr=False)
+    profile_observed_paired: dict[str, Any] | None = None
+    profile_discovery_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     def record_analyzer_lag(self, lag_ms: int, now: float) -> None:
         lags = self.analyzer_lags
@@ -861,6 +868,37 @@ class AiPortService:
                     "hwaccelBackend": cam.hwaccel_backend,
                     "packageEnabled": self.package_advertised and ("package" in cam.enabled_types),
                     "packagesDetected": cam.packages_detected,
+                    "profileDiscovery": {
+                        "status": cam.profile_discovery_status,
+                        "lastRefresh": cam.profile_last_refresh,
+                        "protectDeclared": {
+                            "encoding": None,
+                            "width": cam.width,
+                            "height": cam.height,
+                            "fps": cam.fps,
+                            "bitrateKbps": None,
+                            "audio": cam.audio,
+                        },
+                        "observedPaired": cam.profile_observed_paired,
+                        "profiles": [
+                            {
+                                "name": option.profile.name or option.profile.token,
+                                "token": option.profile.token,
+                                "encoding": option.profile.encoding,
+                                "width": option.profile.width,
+                                "height": option.profile.height,
+                                "fps": option.profile.fps or None,
+                                "bitrateKbps": option.profile.bitrate_kbps or None,
+                                "audio": option.profile.has_audio,
+                                "observed": (
+                                    cam.profile_observed_paired
+                                    if option.matches_paired_stream
+                                    else option.observed
+                                ),
+                            }
+                            for option in cam.profile_catalog
+                        ],
+                    },
                 }
                 for cam in self._cameras.values()
             ],
@@ -1946,11 +1984,10 @@ class AiPortService:
         if cam is None:
             cam = PairedCameraState(device_id=dev_id, stream_url=stream_url)
             self._cameras[dev_id] = cam
-        elif (
-            cam.stream_url != stream_url
-            or cam.audio != audio
-            or getattr(cam.relay, "avc_incompatible", False)
+        elif cam.stream_url != stream_url or cam.audio != audio or getattr(
+            cam.relay, "avc_incompatible", False
         ):
+            stream_changed = cam.stream_url != stream_url
             await self._stop_camera_pipelines(cam)
             cam.stream_url = stream_url
             self._clear_substream_state(cam)
@@ -1959,6 +1996,12 @@ class AiPortService:
             cam.latest_frame_at = 0.0
             cam.stream_requested_at = time.monotonic()
             cam.stopping_pipelines = False
+            if stream_changed:
+                cam.profile_generation += 1
+                cam.profile_discovery_status = "not_requested"
+                cam.profile_last_refresh = None
+                cam.profile_catalog.clear()
+                cam.profile_observed_paired = None
 
         cam.width = int(payload.get("width") or cam.width or 1920)
         cam.height = int(payload.get("height") or cam.height or 1080)
@@ -1994,6 +2037,89 @@ class AiPortService:
         # Schedule EventFeatureFlagsUpdated + EventAIPortStatus after OnvifStreamControl reply
         asyncio.create_task(self._emit_camera_ready(cam))
         return {"status": "started", "usedPoints": used_points}
+
+    async def refresh_onvif_profiles(self, device_id: str) -> bool:
+        """Refresh read-only ONVIF metadata for a currently paired camera."""
+        dev_id = device_id.strip().upper()
+        cam = self._cameras.get(dev_id)
+        if cam is None:
+            return False
+
+        async with cam.profile_discovery_lock:
+            if self._cameras.get(dev_id) is not cam or cam.stopping_pipelines:
+                return False
+            generation = cam.profile_generation
+            stream_url = cam.stream_url
+            cam.profile_discovery_status = "discovering"
+            ffprobe = resolve_ffprobe(self.config.ffmpeg_path)
+            try:
+                async with asyncio.timeout(18.0):
+                    catalog = await discover_onvif_profiles(stream_url)
+                    observed = (
+                        await probe_paired_relay(ffprobe, cam.relay)
+                        if ffprobe and cam.relay is not None
+                        else None
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.warning(
+                    "AI Port ONVIF profile refresh failed for %s (%s)",
+                    dev_id,
+                    type(exc).__name__,
+                )
+                catalog = []
+                observed = None
+                status = "unavailable"
+            else:
+                if ffprobe and catalog:
+                    semaphore = asyncio.Semaphore(2)
+
+                    async def probe_option(option: OnvifProfileStream) -> dict[str, Any] | None:
+                        if option.matches_paired_stream:
+                            return observed
+                        async with semaphore:
+                            return await probe_rtsp_profile(ffprobe, option.rtsp_url, timeout=5.0)
+
+                    tasks = {
+                        asyncio.create_task(probe_option(option)): option for option in catalog
+                    }
+                    try:
+                        done, _ = await asyncio.wait(tuple(tasks), timeout=24.0)
+                    finally:
+                        pending = [task for task in tasks if not task.done()]
+                        for task in pending:
+                            task.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                    measured = {
+                        tasks[task].profile.token: task.result()
+                        for task in done
+                        if not task.cancelled() and task.exception() is None
+                    }
+                    catalog = [
+                        OnvifProfileStream(
+                            option.profile,
+                            option.rtsp_url,
+                            option.matches_paired_stream,
+                            observed=measured.get(option.profile.token),
+                        )
+                        for option in catalog
+                    ]
+                complete = bool(catalog) and all(
+                    option.observed is not None
+                    or (option.matches_paired_stream and observed is not None)
+                    for option in catalog
+                )
+                status = "ready" if complete else "partial" if catalog else "no_verified_profiles"
+
+            if self._cameras.get(dev_id) is not cam or cam.profile_generation != generation:
+                return False
+            cam.profile_catalog = catalog
+            cam.profile_observed_paired = observed
+            cam.profile_discovery_status = status
+            cam.profile_last_refresh = datetime.now(UTC).isoformat()
+            return True
 
     def _uses_camera_clock(self, cam: PairedCameraState) -> bool:
         target = str(self.config.aiport.camera_clock or "").strip().upper()

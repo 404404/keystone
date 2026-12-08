@@ -545,12 +545,21 @@ class KeystoneRuntime:
             await asyncio.to_thread(
                 acceleration_diagnostics, self.config.acceleration, self.config.ffmpeg_path,
             )
+
+            async def refresh_onvif_profiles(device_id: str) -> bool:
+                if self.aiport is None:
+                    return False
+                return await self.aiport.refresh_onvif_profiles(device_id)
+
             ui_app = create_status_app(
                 self.get_status,
                 lambda: list(self.worker.recent_events) if self.worker else [],
                 self._live_activity,
                 history=self.history,
                 allowed_clients=self.config.web.allowed_clients,
+                onvif_profile_refresh=(
+                    refresh_onvif_profiles if self.config.aiport.enabled else None
+                ),
             )
             self._web_runner = web.AppRunner(ui_app, access_log=None)
             await self._web_runner.setup()

@@ -6,6 +6,7 @@ import type {
   InferenceHealth,
   FeedEvent,
   KeystoneStatus,
+  OnvifProfileDiscovery,
   PairedCamera,
   PlateRead,
   VisionLocalStatus,
@@ -1239,6 +1240,7 @@ export interface CameraView {
   frames: number
   events: number
   audioEvents: number
+  profileDiscovery?: OnvifProfileDiscovery
 }
 
 const DETECTION_ORDER: DetectionKey[] = ["person", "vehicle", "animal", "face", "licensePlate", "package"]
@@ -1304,6 +1306,7 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
         frames: num(cam.framesAnalyzed),
         events: num(cam.eventsEmitted),
         audioEvents: num(cam.audioEventsEmitted),
+        profileDiscovery: cam.profileDiscovery,
       } satisfies CameraView
     })
 }

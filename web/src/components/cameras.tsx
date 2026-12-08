@@ -1,17 +1,20 @@
 import type { LucideIcon } from "lucide-react"
-import { AudioLines, Car, Cctv, Package, PawPrint, RectangleHorizontal, ScanFace, User } from "lucide-react"
+import { useState } from "react"
+import { AudioLines, Car, Cctv, Package, PawPrint, RefreshCw, RectangleHorizontal, ScanFace, User } from "lucide-react"
 import { cn } from "cn"
 
 import { SectionHead } from "@/components/services"
 import { SoftBadge, StatusDot } from "@/components/status"
+import { Button } from "@/components/ui/button"
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { HistoryRange } from "@/lib/activity-history"
 import { RANGES } from "@/lib/activity-history"
 import type { CameraView, DetectionKey } from "@/lib/derive"
+import type { OnvifProfileDiscovery, OnvifVideoParameters } from "@/lib/types"
 import { cameraTotals } from "@/lib/derive"
-import { fmtBytes, fmtInt } from "@/lib/format"
+import { fmtBytes, fmtInt, fmtShortDateTime } from "@/lib/format"
 
 const DETECTION_META: Record<DetectionKey, { icon: LucideIcon; label: string }> = {
   person: { icon: User, label: "Person" },
@@ -91,12 +94,121 @@ function Channels({ cam }: { cam: CameraView }) {
 
 const STATE_COPY = { live: "All channels streaming", partial: "Some channels idle", idle: "Not streaming" }
 
-export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplete }: {
+function videoParameters(video?: OnvifVideoParameters | null) {
+  if (!video) return "Not observed"
+  const resolution = video.width && video.height ? `${video.width}×${video.height}` : "—"
+  const details: (string | null)[] = [(video.codec ?? video.encoding)?.toUpperCase() ?? null, resolution, video.fps ? `${video.fps} fps` : null]
+  if (video.bitrateKbps) details.push(`${fmtInt(video.bitrateKbps)} kb/s`)
+  if (typeof video.audio === "boolean") details.push(video.audio ? "audio" : "no audio")
+  return details.filter(Boolean).join(" · ")
+}
+
+const DISCOVERY_LABEL: Record<NonNullable<OnvifProfileDiscovery["status"]>, string> = {
+  not_requested: "Not refreshed",
+  discovering: "Discovering profiles…",
+  ready: "Profiles verified · paired stream observed",
+  partial: "Profiles found · some probes unavailable",
+  no_verified_profiles: "No same-source profiles verified",
+  unavailable: "Discovery unavailable",
+}
+
+function ProfileDiscovery({ camera, refresh }: {
+  camera: CameraView
+  refresh?: (deviceId: string) => Promise<void>
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const discovery = camera.profileDiscovery
+  const status = discovery?.status ?? "not_requested"
+  const label = DISCOVERY_LABEL[status] ?? "Discovery unavailable"
+
+  async function refreshProfiles() {
+    if (!refresh || busy) return
+    setBusy(true)
+    setError("")
+    try {
+      await refresh(camera.id)
+    } catch {
+      setError("Refresh failed. Check Dashboard access and camera reachability.")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <details className="mt-1.5 text-[11px]">
+      <summary className="w-fit cursor-pointer text-muted-foreground hover:text-foreground">
+        ONVIF profiles{discovery?.profiles?.length ? ` · ${discovery.profiles.length}` : ""}
+      </summary>
+      <div className="mt-2 max-w-[38rem] space-y-2 rounded-md border bg-muted/20 p-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-muted-foreground">{busy ? "Refreshing profiles…" : label}</span>
+          <Button type="button" variant="outline" size="xs" disabled={!refresh || busy} onClick={() => void refreshProfiles()}>
+            <RefreshCw className={cn("size-3", busy && "animate-spin")} />
+            Refresh profiles
+          </Button>
+        </div>
+        {discovery?.lastRefresh && (
+          <p className="text-[11px] text-muted-foreground">
+            Last refresh: {fmtShortDateTime(Date.parse(discovery.lastRefresh))}
+          </p>
+        )}
+        {error && <p className="text-destructive">{error}</p>}
+        <div className="grid gap-2 sm:grid-cols-2">
+          <div className="rounded border bg-background p-2">
+            <p className="mb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Protect declared stream</p>
+            <p>{videoParameters(discovery?.protectDeclared)}</p>
+            {!discovery?.protectDeclared?.encoding && <p className="mt-1 text-[10px] text-muted-foreground">Codec and bitrate were not supplied in the pairing message.</p>}
+          </div>
+          <div className="rounded border bg-background p-2">
+            <p className="mb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Observed paired stream</p>
+            <p>{videoParameters(discovery?.observedPaired)}</p>
+            {discovery?.observedPaired?.sampleSeconds && (
+              <p className="mt-1 text-[10px] text-muted-foreground">Measured over {discovery.observedPaired.sampleSeconds}s from the shared reader.</p>
+            )}
+          </div>
+        </div>
+        {discovery?.profiles?.length ? (
+          <div className="divide-y rounded border bg-background">
+            {discovery.profiles.map((profile) => (
+              <div key={profile.token} className="grid gap-1 p-2 sm:grid-cols-[minmax(8rem,1fr)_2fr]">
+                <div className="min-w-0">
+                  <p className="truncate font-medium">{profile.name}</p>
+                  <p className="truncate font-mono text-[10px] text-muted-foreground">{profile.token}</p>
+                </div>
+                <div>
+                  <p><span className="text-muted-foreground">Declared:</span> {videoParameters({
+                    codec: profile.encoding,
+                    width: profile.width,
+                    height: profile.height,
+                    fps: profile.fps,
+                    bitrateKbps: profile.bitrateKbps,
+                    audio: profile.audio,
+                  })}</p>
+                  <p><span className="text-muted-foreground">Observed:</span> {videoParameters(profile.observed)}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="text-muted-foreground">
+            {status === "not_requested" || status === "discovering"
+              ? "Refresh to query the paired camera's ONVIF Media service."
+              : "No profile was verified against the paired video source. Authentication, reachability, or source-token matching may have failed."}
+          </p>
+        )}
+      </div>
+    </details>
+  )
+}
+
+export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplete, refreshProfiles }: {
   cameras: CameraView[]
   aiportEnabled: boolean
   range: HistoryRange | null
   incomplete: boolean
   cameraCounts: Record<string, number> | null
+  refreshProfiles?: (deviceId: string) => Promise<void>
 }) {
   const totals = cameraTotals(cameras)
   return (
@@ -151,6 +263,7 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
                       <div className="min-w-0">
                         <p className="truncate font-medium">{cam.name}</p>
                         {cam.showId && <p className="truncate font-mono text-[11px] text-muted-foreground">{cam.id}</p>}
+                        {aiportEnabled && <ProfileDiscovery camera={cam} refresh={refreshProfiles} />}
                       </div>
                     </div>
                   </TableCell>

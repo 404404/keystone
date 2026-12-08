@@ -36,6 +36,17 @@ export default function App() {
   const [openEvent, setOpenEvent] = useState<FeedItem | null>(null)
   const openService = services.find((s) => s.id === openServiceId) ?? null
 
+  async function refreshOnvifProfiles(deviceId: string) {
+    const response = await fetch("api/onvif/profiles/refresh", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ deviceId }),
+    })
+    if (!response.ok) throw new Error(`Profile refresh returned HTTP ${response.status}`)
+    await data.refresh()
+    history.refresh()
+  }
+
   const appName = String(status.app || "Keystone")
   const consoleName = String(status.control?.consoleName ?? "").trim()
   useEffect(() => {
@@ -83,6 +94,7 @@ export default function App() {
             range={localHistory || history.fallback ? null : history.range}
             cameraCounts={history.cameraCounts}
             incomplete={history.incomplete}
+            refreshProfiles={data.connection === "live" ? refreshOnvifProfiles : undefined}
           />
           <Activity
             history={history}

@@ -16,7 +16,7 @@ import json
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from functools import lru_cache
 from html.parser import HTMLParser
 from importlib import resources
@@ -243,6 +243,7 @@ def create_status_app(
     *,
     history: HistoryStore | None = None,
     allowed_clients: Iterable[str] = (),
+    onvif_profile_refresh: Callable[[str], Awaitable[bool]] | None = None,
 ) -> web.Application:
     networks = [parse_peer_network(entry) for entry in allowed_clients]
 
@@ -255,7 +256,10 @@ def create_status_app(
             raise web.HTTPForbidden(text="This client is not allowed to open the dashboard")
         return await handler(request)
 
-    app = web.Application(middlewares=[only_allowed_clients] if networks else [])
+    app = web.Application(
+        middlewares=[only_allowed_clients] if networks else [],
+        client_max_size=16 * 1024,
+    )
 
     if history is None and events_provider is None:
         raise ValueError("A history store or events provider is required")
@@ -319,6 +323,24 @@ def create_status_app(
     async def api_activity(_request: web.Request) -> web.Response:
         return web.json_response({"activity": await _get_activity()})
 
+    async def api_onvif_profile_refresh(request: web.Request) -> web.Response:
+        if onvif_profile_refresh is None:
+            raise web.HTTPServiceUnavailable(text="ONVIF profile discovery is unavailable")
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(text="JSON required")
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise web.HTTPBadRequest(text="Invalid JSON") from exc
+        if not isinstance(body, dict) or not isinstance(body.get("deviceId"), str):
+            raise web.HTTPBadRequest(text="deviceId is required")
+        device_id = body["deviceId"].strip()
+        if not device_id or len(device_id) > 64:
+            raise web.HTTPBadRequest(text="Invalid deviceId")
+        if not await onvif_profile_refresh(device_id):
+            raise web.HTTPConflict(text="Camera pairing changed or is no longer active")
+        return web.json_response({"ok": True})
+
     async def api_history(request: web.Request) -> web.Response:
         assert history is not None
         try:
@@ -348,6 +370,8 @@ def create_status_app(
     app.router.add_get("/api/status", api_status)
     app.router.add_get("/api/events", api_events)
     app.router.add_get("/api/activity", api_activity)
+    if onvif_profile_refresh is not None:
+        app.router.add_post("/api/onvif/profiles/refresh", api_onvif_profile_refresh)
     if history is not None:
         app.router.add_get("/api/history", api_history)
     app.router.add_get("/healthz", healthz)

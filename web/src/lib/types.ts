@@ -253,6 +253,38 @@ export interface PairedCamera {
   packagesDetected?: number
   vaapiActive?: boolean
   hwaccelBackend?: "vaapi" | "videotoolbox" | null
+  profileDiscovery?: OnvifProfileDiscovery
+}
+
+export interface OnvifVideoParameters {
+  codec?: string | null
+  encoding?: string | null
+  width?: number | null
+  height?: number | null
+  fps?: number | null
+  bitrateKbps?: number | null
+  sampleSeconds?: number | null
+  audio?: boolean
+}
+
+export interface OnvifProfileOption {
+  name: string
+  token: string
+  encoding?: string
+  width?: number
+  height?: number
+  fps?: number | null
+  bitrateKbps?: number | null
+  audio?: boolean
+  observed?: OnvifVideoParameters | null
+}
+
+export interface OnvifProfileDiscovery {
+  status?: "not_requested" | "discovering" | "ready" | "partial" | "no_verified_profiles" | "unavailable"
+  lastRefresh?: string | null
+  protectDeclared?: OnvifVideoParameters
+  observedPaired?: OnvifVideoParameters | null
+  profiles?: OnvifProfileOption[]
 }
 
 export interface AiPortStatus {

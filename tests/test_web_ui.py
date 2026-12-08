@@ -528,6 +528,44 @@ async def test_status_app_serves_only_allowed_clients(allowed_clients, status) -
         assert (await client.get("/healthz")).status == 200
 
 
+async def test_onvif_profile_refresh_accepts_only_json_camera_id() -> None:
+    refreshed: list[str] = []
+
+    async def refresh_profiles(device_id: str) -> bool:
+        refreshed.append(device_id)
+        return device_id == "CAM1"
+
+    app = create_status_app(
+        lambda: {"aiport": {"pairedCameras": [{"deviceId": "CAM1", "profileDiscovery": {"profiles": []}}]}},
+        list,
+        onvif_profile_refresh=refresh_profiles,
+    )
+    async with TestClient(TestServer(app)) as client:
+        wrong_type = await client.post(
+            "/api/onvif/profiles/refresh",
+            data='{"deviceId":"CAM1"}',
+            headers={"Content-Type": "text/plain"},
+        )
+        assert wrong_type.status == 415
+
+        bad_body = await client.post("/api/onvif/profiles/refresh", json={"rtspUrl": "rtsp://user:fixture@192.0.2.10/main"})
+        assert bad_body.status == 400
+
+        ok = await client.post("/api/onvif/profiles/refresh", json={"deviceId": "CAM1"})
+        assert ok.status == 200
+        assert await ok.json() == {"ok": True}
+
+        unknown = await client.post(
+            "/api/onvif/profiles/refresh", json={"deviceId": "rtsp://user:fixture@192.0.2.10/main"}
+        )
+        assert unknown.status == 409
+        status = await client.get("/api/status")
+        payload = await status.text()
+        assert "fixture" not in payload and "rtsp://" not in payload
+
+    assert refreshed == ["CAM1", "rtsp://user:fixture@192.0.2.10/main"]
+
+
 def test_dashboard_allowed_clients_env(tmp_path, monkeypatch) -> None:
     path = tmp_path / "config.yaml"
     path.write_text("web:\n  allowed_clients: [192.0.2.9]\n")
