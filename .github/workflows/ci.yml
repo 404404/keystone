@@ -223,7 +223,7 @@ jobs:
           } > "$report/environment.txt" 2>&1
           ruff check src tests scripts/onvif_profile_verify.py > "$report/ruff.log" 2>&1
           ruff_status=$?
-          pytest -v > "$report/pytest.log" 2>&1
+          python -m pytest -v > "$report/pytest.log" 2>&1
           pytest_status=$?
           printf 'ruff=%s\npytest=%s\n' "$ruff_status" "$pytest_status" > "$report/status.txt"
           cat "$report/ruff.log"

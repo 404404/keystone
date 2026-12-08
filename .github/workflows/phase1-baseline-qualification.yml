@@ -107,8 +107,8 @@ jobs:
           }
           run_check baseline-ruff "$GITHUB_WORKSPACE/baseline" "$RUNNER_TEMP/baseline-venv" ruff check src tests
           run_check candidate-ruff "$GITHUB_WORKSPACE/candidate" "$RUNNER_TEMP/candidate-venv" ruff check src tests scripts/onvif_profile_verify.py
-          run_check baseline-full "$GITHUB_WORKSPACE/baseline" "$RUNNER_TEMP/baseline-venv" pytest -v
-          run_check candidate-full "$GITHUB_WORKSPACE/candidate" "$RUNNER_TEMP/candidate-venv" pytest -v
+          run_check baseline-full "$GITHUB_WORKSPACE/baseline" "$RUNNER_TEMP/baseline-venv" python -m pytest -v
+          run_check candidate-full "$GITHUB_WORKSPACE/candidate" "$RUNNER_TEMP/candidate-venv" python -m pytest -v
 
       - name: Re-run the two previously timing-sensitive cases for comparison
         if: always()
@@ -119,7 +119,7 @@ jobs:
           run_focus() {
             local label="$1" worktree="$2" venv="$3"
             shift 3
-            (cd "$worktree" && "$venv/bin/pytest" -v "$@") > "$report/$label.log" 2>&1
+            (cd "$worktree" && "$venv/bin/python" -m pytest -v "$@") > "$report/$label.log" 2>&1
             local status=$?
             printf '%s\t%s\n' "$label" "$status" >> "$report/status.tsv"
           }

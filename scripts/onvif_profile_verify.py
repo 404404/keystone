@@ -129,7 +129,7 @@ def _credentialed_locator() -> str:
     if parsed.scheme.lower() not in ("rtsp", "rtsps") or not parsed.hostname:
         raise ValueError("A valid rtsp:// or rtsps:// locator is required")
     try:
-        parsed.port
+        _ = parsed.port
     except ValueError as exc:
         raise ValueError("The RTSP locator has an invalid port") from exc
     if parsed.username is not None:

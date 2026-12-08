@@ -28,9 +28,9 @@ from urllib.parse import urlsplit
 from aiohttp import web
 from aiohttp.typedefs import Handler
 
+from .aiport_profile_probe import ProfileRefreshCoolingDown
 from .auth import AuthRateLimiter, hash_password_sync, normalize_ip
 from .brand import APP_NAME
-from .aiport_profile_probe import ProfileRefreshCoolingDown
 from .history import HistoryStore
 from .history_query import HistoryQuery, query_history
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE

@@ -32,8 +32,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
-from PIL import Image
 from aiohttp import web
+from PIL import Image
 from yarl import URL
 
 from .acceleration import explicit_decode_warning
@@ -2708,8 +2708,12 @@ class AiPortService:
             if restored:
                 if candidate is not None and candidate is not old_relay:
                     await candidate.stop()
-                raise ValueError("Candidate reader did not start; the previous analysis source was restored")
-            raise ValueError("Camera pairing changed before the analysis reader could become active")
+                raise ValueError(
+                    "Candidate reader did not start; the previous analysis source was restored"
+                ) from None
+            raise ValueError(
+                "Camera pairing changed before the analysis reader could become active"
+            ) from None
         if (
             self._cameras.get(device_id) is not cam
             or cam.profile_generation != generation
