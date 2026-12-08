@@ -261,7 +261,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/macos-report"
           ruff check src tests scripts/onvif_profile_verify.py > "$RUNNER_TEMP/macos-report/ruff.log" 2>&1
           ruff_status=$?
-          pytest -v > "$RUNNER_TEMP/macos-report/pytest.log" 2>&1
+          python -m pytest -v > "$RUNNER_TEMP/macos-report/pytest.log" 2>&1
           pytest_status=$?
           printf 'ruff=%s\npytest=%s\n' "$ruff_status" "$pytest_status" > "$RUNNER_TEMP/macos-report/status.txt"
           cat "$RUNNER_TEMP/macos-report/ruff.log"
