@@ -4,6 +4,19 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Optional source revision to check out (defaults to this workflow revision)
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      source_sha:
+        description: Source revision to check out when called by another workflow
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -23,6 +36,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
       - run: docker build --pull -t keystone-ha-smoke home-assistant/keystone
       - run: bash scripts/smoke-test-home-assistant-app.sh keystone-ha-smoke
 
@@ -30,6 +45,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
       - name: Check first-time setup and reruns
         shell: bash
         run: |
@@ -172,6 +189,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
 
       - uses: actions/setup-python@v5
         with:
@@ -192,7 +211,7 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Lint with ruff
-        run: ruff check src tests
+        run: ruff check src tests scripts/onvif_profile_verify.py
 
       - name: Run pytest
         run: pytest -v
@@ -202,6 +221,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -209,17 +230,27 @@ jobs:
         run: *install-ffmpeg
       - name: Install dependencies
         run: python -m pip install -e ".[dev]"
-      - run: ruff check src tests
+      - run: ruff check src tests scripts/onvif_profile_verify.py
       - run: pytest -v
 
   dashboard:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: web
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+
+      - name: Confirm the Linux lint runner exposes AVX2
+        run: |
+          lscpu
+          if ! grep -qw avx2 /proc/cpuinfo; then
+            echo "::error::The Dashboard lint binary needs a runner with AVX2; select a supported runner."
+            exit 1
+          fi
 
       - uses: actions/setup-node@v4
         with:

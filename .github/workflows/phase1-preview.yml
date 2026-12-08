@@ -1,0 +1,162 @@
+name: Phase 1 Preview Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Frozen Phase 1 commit to package
+        required: true
+        type: string
+        default: cf54613ff943c096d8d999a02c277f5fc8da673b
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phase1-preview-${{ inputs.source_sha }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    with:
+      source_sha: ${{ inputs.source_sha }}
+
+  image:
+    needs: ci
+    if: ${{ needs.ci.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out the frozen Phase 1 source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          path: source
+
+      - name: Check out the Preview Compose and deployment guide
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: preview-template
+
+      - name: Verify source revision
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$SOURCE_SHA" = cf54613ff943c096d8d999a02c277f5fc8da673b
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build linux/amd64 AIO Preview image without publishing
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: source
+          file: source/docker/Dockerfile.aio
+          target: cpu
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: keystone-preview:${{ inputs.source_sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ inputs.source_sha }}
+            org.opencontainers.image.version=preview-${{ inputs.source_sha }}
+            org.opencontainers.image.description=Keystone Phase 1 read-only ONVIF profile discovery preview
+          cache-from: type=gha,scope=keystone-preview-amd64
+          cache-to: type=gha,mode=max,scope=keystone-preview-amd64
+
+      - name: Verify image metadata, modules, config parser, entrypoint, and embedded Dashboard
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          IMAGE: keystone-preview:${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/preview"
+          docker image inspect "$IMAGE" > "$RUNNER_TEMP/preview/image-inspect.json"
+          python - "$RUNNER_TEMP/preview/image-inspect.json" "$SOURCE_SHA" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          image = json.loads(Path(sys.argv[1]).read_text())[0]
+          expected = sys.argv[2]
+          assert image["Os"] == "linux", image["Os"]
+          assert image["Architecture"] == "amd64", image["Architecture"]
+          labels = image["Config"].get("Labels") or {}
+          assert labels.get("org.opencontainers.image.revision") == expected
+          assert image["Config"].get("Entrypoint") == [
+              "tini", "--", "/app/docker/aio-entrypoint.sh"
+          ]
+          assert "/data" in (image["Config"].get("Volumes") or {})
+          print(f'image_id={image["Id"]}')
+          print(f'architecture={image["Os"]}/{image["Architecture"]}')
+          print(f'revision={labels["org.opencontainers.image.revision"]}')
+          print(f'entrypoint={image["Config"]["Entrypoint"]}')
+          PY
+
+          docker run --rm -i --network none --entrypoint python "$IMAGE" - <<'PY'
+          from pathlib import Path
+
+          from keystone.aiport_profile_probe import parse_ffprobe_video
+          from keystone.config import load_config
+          from keystone.onvif_substream import discover_onvif_profiles
+
+          config = load_config("/app/config.example.yaml", use_env=False)
+          assert config.web.port == 8088
+          assert config.aiport.enabled is False
+          assert callable(discover_onvif_profiles)
+          assert callable(parse_ffprobe_video)
+          assert Path("/app/docker/aio-entrypoint.sh").is_file()
+          assert Path("/app/src/keystone/ui/index.html").is_file()
+          print("Python imports, example config parsing, and AIO entrypoint checks passed.")
+          PY
+
+          container_id="$(docker create "$IMAGE")"
+          trap 'docker rm -f "$container_id" >/dev/null 2>&1 || true' EXIT
+          docker cp "$container_id:/app/src/keystone/ui/index.html" "$RUNNER_TEMP/preview/embedded-index.html"
+          cmp source/src/keystone/ui/index.html "$RUNNER_TEMP/preview/embedded-index.html"
+          docker rm "$container_id"
+          trap - EXIT
+
+      - name: Package image archive and deployment template
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          IMAGE: keystone-preview:${{ inputs.source_sha }}
+          OCI_DIGEST: ${{ steps.build.outputs.digest }}
+          CI_RESULT: ${{ needs.ci.result }}
+        run: |
+          set -euo pipefail
+          test -n "$OCI_DIGEST"
+          package="$RUNNER_TEMP/preview"
+          docker save --output "$package/keystone-preview-$SOURCE_SHA.tar" "$IMAGE"
+          sha256sum "$package/keystone-preview-$SOURCE_SHA.tar" > "$package/SHA256SUMS"
+          cp preview-template/deploy/preview/compose.yaml "$package/compose.yaml"
+          cp preview-template/deploy/preview/.env.example "$package/.env.example"
+          cp preview-template/deploy/preview/README.md "$package/README.md"
+          cp preview-template/scripts/onvif_profile_verify.py "$package/onvif_profile_verify.py"
+          {
+            printf 'source_sha=%s\n' "$SOURCE_SHA"
+            printf 'image_tag=%s\n' "$IMAGE"
+            printf 'oci_digest=%s\n' "$OCI_DIGEST"
+            printf 'ci_result=%s\n' "$CI_RESULT"
+            if [ "$CI_RESULT" = success ]; then
+              printf 'qualification=CI passed; static image checks passed\n'
+            else
+              printf 'qualification=UNQUALIFIED; CI result was %s; static image checks passed\n' "$CI_RESULT"
+            fi
+          } > "$package/qualification-status.txt"
+          cat "$package/qualification-status.txt" >> "$GITHUB_STEP_SUMMARY"
+          cat "$package/SHA256SUMS" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the Preview image archive (no registry push)
+        uses: actions/upload-artifact@v4
+        with:
+          name: keystone-preview-${{ inputs.source_sha }}
+          path: ${{ runner.temp }}/preview/
+          if-no-files-found: error
+          retention-days: 14

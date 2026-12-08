@@ -1,0 +1,49 @@
+name: keystone-profile-preview
+
+services:
+  keystone-profile-preview:
+    image: ${PREVIEW_IMAGE:-keystone-preview}:${PREVIEW_SOURCE_SHA:?Set PREVIEW_SOURCE_SHA to the image commit}
+    container_name: keystone-profile-preview
+    profiles: ["manual-preview"]
+    restart: "no"
+    cap_drop:
+      - ALL
+    cap_add:
+      # The AIO entrypoint starts as root, uses setpriv for PostgreSQL/Keystone,
+      # repairs volume ownership, and binds the AI Port HTTPS listener.
+      - CHOWN
+      - FOWNER
+      - KILL
+      - NET_BIND_SERVICE
+      - SETGID
+      - SETUID
+    ports:
+      - "127.0.0.1:${PREVIEW_DASHBOARD_HOST_PORT:-18088}:8088"
+    volumes:
+      - ./data:/data
+      - ./onvif_profile_verify.py:/opt/onvif_profile_verify.py:ro
+    environment:
+      KEYSTONE_CONFIG: /data/config.yaml
+      KEYSTONE_STATE_DIR: /data/state
+      KEYSTONE_CONTROLLER_HOST: ${PREVIEW_CONTROLLER_HOST:?Set the Protect controller host for this preview}
+      KEYSTONE_DEVICE_ENABLED: "false"
+      KEYSTONE_AIPORT_ENABLED: "true"
+      KEYSTONE_AIPORT_HOSTNAME: keystone-profile-preview
+      KEYSTONE_AIPORT_BIND_HOST: ${PREVIEW_AIPORT_IP:?Set a free IP on the existing macvlan network}
+      KEYSTONE_AIPORT_ADVERTISE_IP: ${PREVIEW_AIPORT_IP:?Set a free IP on the existing macvlan network}
+      KEYSTONE_WEB_ENABLED: "true"
+      KEYSTONE_WEB_BIND_HOST: 0.0.0.0
+      KEYSTONE_WEB_ALLOWED_CLIENTS: ${PREVIEW_WEB_ALLOWED_CLIENTS:?Set an exact Dashboard caller IP or narrow CIDR}
+      KEYSTONE_VISION_PROVIDER: disabled
+    networks:
+      protect_lan:
+        ipv4_address: ${PREVIEW_AIPORT_IP:?Set a free IP on the existing macvlan network}
+      management: {}
+
+networks:
+  protect_lan:
+    external: true
+    name: ${PREVIEW_MACVLAN_NETWORK:?Set the existing camera-facing macvlan network name}
+  management:
+    external: true
+    name: ${PREVIEW_MANAGEMENT_NETWORK:?Set the existing management bridge network name}

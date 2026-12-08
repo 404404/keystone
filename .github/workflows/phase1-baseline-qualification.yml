@@ -1,0 +1,132 @@
+name: Phase 1 Baseline Qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Frozen Phase 1 candidate commit
+        required: true
+        type: string
+        default: cf54613ff943c096d8d999a02c277f5fc8da673b
+      baseline_sha:
+        description: Unmodified upstream main commit used as the Phase 1 parent
+        required: true
+        type: string
+        default: 6ebdb322f4e32b20f77bed5a690a3884baf63698
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out the frozen Phase 1 candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          path: candidate
+          fetch-depth: 0
+
+      - name: Check out the unmodified upstream baseline
+        uses: actions/checkout@v4
+        with:
+          repository: seeARMS/keystone
+          ref: ${{ inputs.baseline_sha }}
+          path: baseline
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Record comparison environment
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          BASELINE_SHA: ${{ inputs.baseline_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/qualification"
+          {
+            printf 'candidate=%s\n' "$CANDIDATE_SHA"
+            printf 'baseline=%s\n' "$BASELINE_SHA"
+            printf 'runner=%s/%s\n' "$RUNNER_OS" "$RUNNER_ARCH"
+            uname -a
+            python --version
+            lscpu
+          } > "$RUNNER_TEMP/qualification/environment.txt"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git -C baseline rev-parse HEAD)" = "$BASELINE_SHA"
+          git -C candidate merge-base --is-ancestor "$BASELINE_SHA" "$CANDIDATE_SHA"
+          test "$(git -C candidate rev-list --count "$BASELINE_SHA..$CANDIDATE_SHA")" = 1
+
+      - name: Install pinned FFmpeg
+        run: |
+          python -m pip install imageio-ffmpeg==0.8.1
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -s "$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" "$RUNNER_TEMP/bin/ffmpeg"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/ffmpeg" -hide_banner -version
+          "$RUNNER_TEMP/bin/ffmpeg" -hide_banner -version 2>&1 | sed -n '1p' >> "$RUNNER_TEMP/qualification/environment.txt"
+
+      - name: Install each revision in an isolated environment
+        run: |
+          python -m venv "$RUNNER_TEMP/baseline-venv"
+          python -m venv "$RUNNER_TEMP/candidate-venv"
+          "$RUNNER_TEMP/baseline-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/baseline-venv/bin/pip" install -e "$GITHUB_WORKSPACE/baseline[dev]"
+          "$RUNNER_TEMP/candidate-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/candidate-venv/bin/pip" install -e "$GITHUB_WORKSPACE/candidate[dev]"
+
+      - name: Run full suites and isolate the two reported FFmpeg timer cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/qualification"
+          : > "$report/status.tsv"
+
+          run_pytest() {
+            local label="$1" worktree="$2" venv="$3"
+            shift 3
+            set +e
+            (cd "$worktree" && "$venv/bin/pytest" -v "$@") > "$report/$label.log" 2>&1
+            local status=$?
+            cat "$report/$label.log"
+            set -e
+            printf '%s\t%s\n' "$label" "$status" >> "$report/status.tsv"
+          }
+
+          run_pytest baseline-full "$GITHUB_WORKSPACE/baseline" "$RUNNER_TEMP/baseline-venv"
+          run_pytest candidate-full "$GITHUB_WORKSPACE/candidate" "$RUNNER_TEMP/candidate-venv"
+
+          run_pytest baseline-focused "$GITHUB_WORKSPACE/baseline" "$RUNNER_TEMP/baseline-venv" \
+            'tests/test_aiport.py::test_flv_relay_reencodes_h265_with_vaapi[transcode-disabled]' \
+            'tests/test_aiport_audio.py::test_flv_relay_skips_audio_retry_within_cooldown'
+          run_pytest candidate-focused "$GITHUB_WORKSPACE/candidate" "$RUNNER_TEMP/candidate-venv" \
+            'tests/test_aiport.py::test_flv_relay_reencodes_h265_with_vaapi[transcode-disabled]' \
+            'tests/test_aiport_audio.py::test_flv_relay_skips_audio_retry_within_cooldown'
+
+          {
+            printf 'Comparison results (pytest exit codes; 0 means that run passed):\n'
+            cat "$report/status.tsv"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload comparison logs and environment
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase1-baseline-qualification-${{ inputs.candidate_sha }}
+          path: ${{ runner.temp }}/qualification/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Fail if any comparison run failed
+        if: always()
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/qualification/status.tsv"
+          test -s "$report"
+          if awk -F '\t' '$2 != 0 { failed=1 } END { exit !failed }' "$report"; then
+            echo "::error::At least one baseline, candidate, or focused pytest run failed. See the uploaded logs."
+            exit 1
+          fi
