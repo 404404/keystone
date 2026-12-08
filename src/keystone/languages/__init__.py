@@ -5,8 +5,9 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from functools import cache
 
-from . import de, nl
+from . import de, fr, nl
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,8 @@ class SearchLanguage:
     temporal_aliases: Callable[[str], Iterator[tuple[int, int, str]]]
     strip_command: Callable[[str], str]
     translate_visual: Callable[[str], str]
+    # Extra lowercase words, or elisions ending in an apostrophe, that join a proper name.
+    name_joiners: tuple[str, ...] = ()
 
 
 LANGUAGES = {
@@ -45,10 +48,22 @@ LANGUAGES = {
         de.strip_command,
         de.translate_visual,
     ),
+    "fr": SearchLanguage(
+        fr.NAME,
+        fr.detect_visual,
+        fr.detect_temporal,
+        fr.is_visual_term,
+        fr.has_negation,
+        fr.is_proper_name,
+        fr.temporal_aliases,
+        fr.strip_command,
+        fr.translate_visual,
+        name_joiners=fr.NAME_JOINERS,
+    ),
 }
 LANGUAGE_CODES = frozenset({"en", *LANGUAGES})
 
-# Common separated Dutch registration forms contain both letters and digits.
+# Common separated Dutch and French (SIV) registration forms contain both letters and digits.
 _PLATE = (
     r"(?<![\w-])(?=[a-z0-9-]*[a-z])(?=[a-z0-9-]*[0-9])"
     r"[a-z0-9]{1,3}-[a-z0-9]{1,3}-[a-z0-9]{1,3}(?![\w-])"
@@ -56,10 +71,20 @@ _PLATE = (
 _QUOTED = r""""[^"\n]+"|“[^”\n]+”|(?<!\w)'[^'\n]+'(?!\w)|‘[^’\n]+’"""
 
 _TITLE_WORD = r"[A-ZÀ-ÖØ-Þ][\w’'-]*"
-_NAME_JOINER = r"(?:van|de|der|den|het|ten|of|the|and)"
-_TITLE_NAME = re.compile(
-    rf"(?<![\w-]){_TITLE_WORD}(?:[^\S\n]+(?:{_NAME_JOINER}[^\S\n]+)*{_TITLE_WORD})+(?![\w-])"
-)
+_NAME_JOINERS = ("van", "de", "der", "den", "het", "ten", "of", "the", "and")
+# Inside a title name, only a joiner starts without a capital.
+_JOINER = re.compile(r"\s(?![A-ZÀ-ÖØ-Þ])\w+?(?:\s+|['’])")
+
+
+@cache
+def _title_name(extra: tuple[str, ...]) -> re.Pattern[str]:
+    words = dict.fromkeys((*_NAME_JOINERS, *(j for j in extra if not j.endswith("'"))))
+    joiner = rf"(?:{'|'.join(words)})[^\S\n]+"
+    elisions = [re.escape(j[:-1]) + "['’]" for j in extra if j.endswith("'")]
+    if elisions:
+        # An elided joiner attaches to the next word: "Place d'Youville".
+        joiner += "|" + "|".join(elisions)
+    return re.compile(rf"(?<![\w-]){_TITLE_WORD}(?:[^\S\n]+(?:{joiner})*{_TITLE_WORD})+(?![\w-])")
 
 
 def _protected_pattern(names: tuple[str, ...]) -> re.Pattern[str]:
@@ -80,11 +105,19 @@ def protected_spans(
     by_position = iter(literals)
     literal = next(by_position, None)
     titles = []
-    for title in _TITLE_NAME.finditer(query):
+    pattern = _title_name(language.name_joiners)
+    title = pattern.search(query)
+    while title is not None:
+        resume = title.end()
         while literal is not None and literal.end() <= title.start():
             literal = next(by_position, None)
-        if (literal is None or title.end() <= literal.start()) and language.is_proper_name(title):
-            titles.append(title)
+        if literal is None or title.end() <= literal.start():
+            if language.is_proper_name(title):
+                titles.append(title)
+            elif language.name_joiners and (joiner := _JOINER.search(title[0])):
+                # A description can lead to a name after a joiner: "Voiture de Jean Tremblay".
+                resume = title.start() + joiner.end()
+        title = pattern.search(query, resume)
     yield from sorted([*literals, *titles], key=lambda match: match.start())
 
 

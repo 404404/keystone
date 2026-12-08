@@ -224,10 +224,11 @@ embeddings:
   retroactive_batch_delay_ms: 0     # Pause after each retroactive event (e.g. 200 on low-power hosts)
   max_objects_per_event: 8
 
-# Find Anything query language. Set language: nl or de and translation.enabled: true for offline Dutch or German.
+# Find Anything query language. Set language: nl, de or fr and translation.enabled: true for offline
+# Dutch, German or French.
 search:
-  language: en                # en | nl | de | auto
-  auto_default_language: en   # en | nl | de, used when auto has no clear match
+  language: en                # en | nl | de | fr | auto
+  auto_default_language: en   # en | nl | de | fr, used when auto has no clear match
   translation:
     enabled: false
     backend: dictionary       # none | dictionary | ollama
