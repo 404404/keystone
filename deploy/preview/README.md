@@ -14,20 +14,20 @@ The GHCR Publisher is triggered only by a `preview-<full-commit-sha>` tag. It ve
 
 The Publisher artifact is named `keystone-preview-release-<commit>` and contains `qualification.json` and `SHA256SUMS`. Verify it with `sha256sum -c SHA256SUMS`. The manifest records the immutable image tag, digest, branch CI run ID, baseline qualification run ID and Publisher run ID. The branch CI artifacts include full test logs and environments, the generated Dashboard bundle, a synthetic browser screenshot and the local AIO image qualification record.
 
-To request a future publication, the repository owner must first authorize pushing the exact reviewed feature branch and then authorize the release tag. The manual tag command is:
+After explicit repository-owner authorization for a release and successful completion of all qualification gates, the release tag may be pushed as:
 
 ~~~sh
 git tag "preview-$(git rev-parse HEAD)" "$(git rev-parse HEAD)"
 git push origin "refs/tags/preview-$(git rev-parse HEAD)"
 ~~~
 
-Do not run that command before the owner has authorized the public push and GHCR publication.
+The Publisher validates the exact source SHA against branch CI, baseline qualification and its own reusable checks before it pushes any image.
 
 ## Prepare a manual DSM deployment
 
 1. Create a new empty Preview directory and copy `compose.yaml`, `.env.example` and this README into it. Set `.env` permissions to `0600`.
 2. Set `PREVIEW_IMAGE` to the exact qualified immutable reference, for example `ghcr.io/404404/keystone@sha256:<digest-from-qualification.json>`. Do not use the floating `preview` tag for deployment.
-3. Set a dedicated Preview data path, the existing `macvlan_net` name with a separately reserved Preview IP, a new management bridge name, and the exact Dashboard caller IP/CIDR. The read-only check on this host found no Docker network using `172.29.109.0/29`; verify that subnet against the host routes before creating the bridge. Verify the macvlan IP against DHCP reservations and LAN neighbors before assigning it. Do not point these entries at production data or production management networks.
+3. Set a dedicated Preview data path, a macvlan network name with a separately reserved Preview IP, a new management bridge name, and the exact Dashboard caller IP/CIDR. Check the management bridge subnet against Docker networks and host routes before creating it. Verify the macvlan IP against DHCP reservations and LAN neighbors before assigning it. Do not point these entries at production data or production management networks.
 4. Set a unique management password of at least 16 characters. Management writes require HTTPS. If a reverse proxy terminates HTTPS, set `PREVIEW_MANAGEMENT_TRUSTED_PROXIES` to that exact proxy address and configure it to send `X-Forwarded-Proto: https`. The Dashboard caller allowlist is not authentication.
 5. Keep `PREVIEW_DEVICE_ENABLED=false` and `PREVIEW_AIPORT_ENABLED=false` for offline inspection. The read-only Dashboard is bound to loopback by default. Do not alter the host's existing networks or reverse proxy as part of this procedure.
 6. Keep `PREVIEW_CPUSET=0-1` and `PREVIEW_MEMORY_LIMIT=1g` for the initial Preview. The service is pinned to the first two CPU cores with a 1 GiB memory cap and low CPU scheduling weight. Check that the DSM host exposes CPU IDs 0 and 1 before starting; change the mask only after reviewing host capacity.
