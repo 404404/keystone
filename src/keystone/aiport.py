@@ -3055,6 +3055,7 @@ class AiPortService:
             not cam.analysis_blocked
             and cam.analysis_status == "active"
             and cam.latest_frame_at > 0
+            and (relay is None or relay.running)
         )
         reader_running = bool(
             (relay and relay.running)
