@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useState, type FormEvent } from "react"
 
 import { Activity } from "@/components/activity"
 import { Cameras } from "@/components/cameras"
@@ -8,6 +8,8 @@ import { ServiceSheet, Services } from "@/components/services"
 import { SiteFooter } from "@/components/site-footer"
 import { SiteHeader } from "@/components/site-header"
 import { TooltipProvider } from "@/components/ui/tooltip"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import { useActivityHistory } from "@/hooks/use-activity-history"
 import { useKeystoneData } from "@/hooks/use-keystone-data"
 import { useNow, useTheme } from "@/hooks/use-theme"
@@ -34,15 +36,83 @@ export default function App() {
 
   const [openServiceId, setOpenServiceId] = useState<ServiceId | null>(null)
   const [openEvent, setOpenEvent] = useState<FeedItem | null>(null)
+  const [managementConfigured, setManagementConfigured] = useState(false)
+  const [managementAuthenticated, setManagementAuthenticated] = useState(false)
+  const [managementCsrf, setManagementCsrf] = useState("")
+  const [managementPassword, setManagementPassword] = useState("")
+  const [managementError, setManagementError] = useState("")
   const openService = services.find((s) => s.id === openServiceId) ?? null
+
+  useEffect(() => {
+    void fetch("api/management/session", { cache: "no-store" })
+      .then(async (response) => response.ok ? response.json() as Promise<{ configured?: boolean; authenticated?: boolean; csrfToken?: string }> : null)
+      .then((session) => {
+        if (!session) return
+        setManagementConfigured(Boolean(session.configured))
+        setManagementAuthenticated(Boolean(session.authenticated))
+        setManagementCsrf(session.csrfToken ?? "")
+      })
+      .catch(() => setManagementError("Management status is unavailable."))
+  }, [])
+
+  async function loginManagement(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setManagementError("")
+    try {
+      const response = await fetch("api/management/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: managementPassword }),
+        cache: "no-store",
+      })
+      if (!response.ok) throw new Error("login failed")
+      const session = await response.json() as { csrfToken: string }
+      setManagementPassword("")
+      setManagementCsrf(session.csrfToken)
+      setManagementAuthenticated(true)
+    } catch {
+      setManagementError("Sign in failed. Confirm HTTPS access and the management password.")
+    }
+  }
+
+  async function logoutManagement() {
+    try {
+      await fetch("api/management/session", {
+        method: "DELETE",
+        headers: { "X-CSRF-Token": managementCsrf },
+        cache: "no-store",
+      })
+    } finally {
+      setManagementAuthenticated(false)
+      setManagementCsrf("")
+    }
+  }
 
   async function refreshOnvifProfiles(deviceId: string) {
     const response = await fetch("api/onvif/profiles/refresh", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": managementCsrf },
       body: JSON.stringify({ deviceId }),
+      cache: "no-store",
     })
     if (!response.ok) throw new Error(`Profile refresh returned HTTP ${response.status}`)
+    await data.refresh()
+    history.refresh()
+  }
+
+  async function updateAnalysisProfile(request: {
+    deviceId: string
+    profileToken: string | null
+    detectFps: number | null
+    maxWidth: number | null
+  }) {
+    const response = await fetch("api/analysis/profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": managementCsrf },
+      body: JSON.stringify(request),
+      cache: "no-store",
+    })
+    if (!response.ok) throw new Error(`Analysis profile returned HTTP ${response.status}`)
     await data.refresh()
     history.refresh()
   }
@@ -87,6 +157,27 @@ export default function App() {
             now={now}
             onOpenService={(s) => setOpenServiceId(s.id)}
           />
+          <section className="rounded-lg border bg-card p-4" aria-label="Dashboard management access">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-semibold">Camera analysis management</h2>
+                <p className="text-xs text-muted-foreground">
+                  {managementConfigured
+                    ? managementAuthenticated ? "Authenticated session · expires after eight hours" : "Profile refresh and analysis settings require an authenticated HTTPS session."
+                    : "Management actions are disabled until WEB_MANAGEMENT_PASSWORD is configured."}
+                </p>
+              </div>
+              {managementAuthenticated ? (
+                <Button type="button" variant="outline" size="sm" onClick={() => void logoutManagement()}>Sign out</Button>
+              ) : managementConfigured ? (
+                <form className="flex w-full max-w-md items-center gap-2" onSubmit={(event) => void loginManagement(event)}>
+                  <Input type="password" autoComplete="current-password" aria-label="Dashboard management password" value={managementPassword} onChange={(event) => setManagementPassword(event.target.value)} placeholder="Management password" />
+                  <Button type="submit" size="sm" disabled={!managementPassword}>Sign in</Button>
+                </form>
+              ) : null}
+            </div>
+            {managementError && <p className="mt-2 text-xs text-destructive">{managementError}</p>}
+          </section>
           <Services services={services} onOpen={(s) => setOpenServiceId(s.id)} />
           <Cameras
             cameras={cameras}
@@ -94,7 +185,9 @@ export default function App() {
             range={localHistory || history.fallback ? null : history.range}
             cameraCounts={history.cameraCounts}
             incomplete={history.incomplete}
-            refreshProfiles={data.connection === "live" ? refreshOnvifProfiles : undefined}
+            refreshProfiles={data.connection === "live" && managementAuthenticated ? refreshOnvifProfiles : undefined}
+            updateProfile={data.connection === "live" && managementAuthenticated ? updateAnalysisProfile : undefined}
+            authenticated={managementAuthenticated}
           />
           <Activity
             history={history}

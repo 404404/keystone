@@ -22,11 +22,15 @@ if SOURCE_ROOT.is_dir():
     sys.path.insert(0, str(SOURCE_ROOT))
 
 from keystone import onvif_substream  # noqa: E402
-from keystone.aiport_profile_probe import probe_rtsp_profile, resolve_ffprobe  # noqa: E402
-from keystone.onvif_substream import OnvifProfileStream, discover_onvif_profiles  # noqa: E402
+from keystone.aiport_profile_probe import resolve_ffprobe, verify_rtsp_profile_transport  # noqa: E402
+from keystone.onvif_substream import (  # noqa: E402
+    OnvifProfileStream,
+    discover_onvif_profiles,
+    profile_view_compatibility,
+)
 
 _SOAP_ACTION_RE = re.compile(
-    r"<(?:[\w.-]+:)?(GetServices|GetCapabilities|GetProfiles|GetStreamUri)\b"
+    r"<(?:[\w.-]+:)?(GetServices|GetCapabilities|GetProfiles|GetStreamUri|GetDeviceInformation)\b"
 )
 
 
@@ -51,14 +55,30 @@ def discovery_status(
 
 
 def profile_report(
-    option: OnvifProfileStream, observed: dict[str, Any] | None
+    option: OnvifProfileStream,
+    transports: dict[str, dict[str, Any]],
+    *,
+    paired_reference: OnvifProfileStream | None,
 ) -> dict[str, Any]:
     profile = option.profile
+    observed = next(
+        (result.get("observed") for result in transports.values() if result.get("status") == "playable"),
+        None,
+    )
+    playable = any(result.get("status") == "playable" for result in transports.values())
     return {
         "name": profile.name or profile.token,
         "profileToken": profile.token,
         "sourceToken": profile.source_token or None,
+        "sourceConfigToken": profile.source_config_token or None,
         "pairedUriMatch": option.matches_paired_stream,
+        "sourceMatched": bool(profile.source_token),
+        "viewCompatible": (
+            profile_view_compatibility(profile, paired_reference.profile)
+            if paired_reference is not None
+            else None
+        ),
+        "status": "playable" if playable else "not_observed",
         "declared": {
             "encoding": profile.encoding,
             "width": profile.width,
@@ -68,6 +88,36 @@ def profile_report(
             "audio": profile.has_audio,
         },
         "observed": observed,
+        "transports": transports,
+    }
+
+
+def _safe_device_identity(xml_text: str) -> dict[str, str] | None:
+    root = onvif_substream._parse_xml(xml_text)
+    if root is None:
+        return None
+    fields: dict[str, str] = {}
+    for element in root.iter():
+        name = onvif_substream._local_name(element.tag)
+        if name not in {"Manufacturer", "Model", "FirmwareVersion"} or not element.text:
+            continue
+        value = " ".join(element.text.split())[:128]
+        if value:
+            fields[name] = value
+    if not fields:
+        return None
+    model_hint = fields.get("Model", "").casefold()
+    if any(term in model_hint for term in ("nvr", "dvr", "recorder")):
+        classification = "recorder_model_hint"
+    elif any(term in model_hint for term in ("camera", "ipc", "ip cam")):
+        classification = "camera_model_hint"
+    else:
+        classification = "unknown_from_device_information"
+    return {
+        "manufacturer": fields.get("Manufacturer", "unknown"),
+        "model": fields.get("Model", "unknown"),
+        "firmwareVersion": fields.get("FirmwareVersion", "unknown"),
+        "classification": classification,
     }
 
 
@@ -109,7 +159,7 @@ async def _verify(locator: str, label: str) -> dict[str, Any]:
             soap_calls.append({"action": action, "error": type(exc).__name__})
             raise
         soap_calls.append({"action": action, "httpStatus": result[0]})
-        if action == "GetServices" and result[0] == 200:
+        if action in {"GetServices", "GetCapabilities"} and result[0] in (200, 400, 401, 403, 500):
             device_url = url
         return result
 
@@ -151,21 +201,51 @@ async def _verify(locator: str, label: str) -> dict[str, Any]:
         except Exception as exc:
             soap_calls.append({"action": "GetCapabilities", "error": type(exc).__name__})
 
-    observations: list[dict[str, Any] | None] = [None] * len(profiles)
+    endpoint_identity = None
+    if device_url:
+        parsed = urlsplit(locator)
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with asyncio.timeout(6):
+                    info_status, info_xml, _ = await onvif_substream._authenticated_soap(
+                        session,
+                        device_url,
+                        '<GetDeviceInformation xmlns="http://www.onvif.org/ver10/device/wsdl"/>',
+                        device_url=device_url,
+                        username=unquote(parsed.username or ""),
+                        password=unquote(parsed.password or ""),
+                        timeout=3.0,
+                        nonce_counts={},
+                        wsse_created=None,
+                    )
+            soap_calls.append({"action": "GetDeviceInformation", "httpStatus": info_status})
+            if info_status == 200:
+                endpoint_identity = _safe_device_identity(info_xml)
+        except Exception as exc:
+            soap_calls.append({"action": "GetDeviceInformation", "error": type(exc).__name__})
+
+    paired_options = [option for option in profiles if option.matches_paired_stream]
+    paired_reference = paired_options[0] if len(paired_options) == 1 else None
+    transport_results: list[dict[str, dict[str, Any]]] = [{} for _ in profiles]
     ffprobe = resolve_ffprobe(shutil.which("ffmpeg") or "/usr/bin/ffmpeg")
     if ffprobe and profiles:
+        ffmpeg = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
         semaphore = asyncio.Semaphore(2)
 
-        async def probe(index: int, option: OnvifProfileStream) -> None:
+        async def probe(index: int, option: OnvifProfileStream, transport: str) -> None:
             async with semaphore:
-                observations[index] = await probe_rtsp_profile(
-                    ffprobe, option.rtsp_url, timeout=5.0
+                transport_results[index][transport] = await verify_rtsp_profile_transport(
+                    ffprobe, ffmpeg, option.rtsp_url, transport=transport, timeout=20.0
                 )
 
         try:
-            async with asyncio.timeout(64):
+            async with asyncio.timeout(20 * len(profiles) + 30):
                 await asyncio.gather(
-                    *(probe(index, option) for index, option in enumerate(profiles))
+                    *(
+                        probe(index, option, transport)
+                        for index, option in enumerate(profiles)
+                        for transport in ("tcp", "udp")
+                    )
                 )
         except TimeoutError:
             pass
@@ -176,13 +256,23 @@ async def _verify(locator: str, label: str) -> dict[str, Any]:
         result_status = discovery_status(profiles, soap_calls)
     if profiles and not ffprobe:
         result_status = "profiles_found_ffprobe_unavailable"
+    playable_profiles = sum(
+        any(result.get("status") == "playable" for result in transports.values())
+        for transports in transport_results
+    )
+    if playable_profiles:
+        result_status = "playable_profiles"
+    elif profiles and ffprobe:
+        result_status = "profiles_found_not_playable"
     return {
         "label": label,
         "checkedAt": datetime.now(UTC).isoformat(),
         "status": result_status,
+        "endpointIdentity": endpoint_identity,
+        "playableProfiles": playable_profiles,
         "soapCalls": soap_calls,
         "profiles": [
-            profile_report(option, observations[index])
+            profile_report(option, transport_results[index], paired_reference=paired_reference)
             for index, option in enumerate(profiles)
         ],
         "securityNote": (

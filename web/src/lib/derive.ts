@@ -1,6 +1,7 @@
 import { fmtAge, fmtBytes, fmtInt, fmtLatency, num } from "@/lib/format"
 import type {
   AccelerationStatus,
+  AnalysisStreamStatus,
   AiPortStatus,
   DetectorInfo,
   InferenceHealth,
@@ -1241,6 +1242,7 @@ export interface CameraView {
   events: number
   audioEvents: number
   profileDiscovery?: OnvifProfileDiscovery
+  analysisStream?: AnalysisStreamStatus
 }
 
 const DETECTION_ORDER: DetectionKey[] = ["person", "vehicle", "animal", "face", "licensePlate", "package"]
@@ -1307,6 +1309,7 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
         events: num(cam.eventsEmitted),
         audioEvents: num(cam.audioEventsEmitted),
         profileDiscovery: cam.profileDiscovery,
+        analysisStream: cam.analysisStream,
       } satisfies CameraView
     })
 }

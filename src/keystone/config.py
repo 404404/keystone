@@ -367,6 +367,8 @@ class WebConfig:
     bind_host: str = "127.0.0.1"
     port: int = 8088
     allowed_clients: list[str] = field(default_factory=list)  # Empty allows any client
+    management_password: str = field(default="", repr=False)  # Configure via secret environment variable
+    management_trusted_proxies: list[str] = field(default_factory=list)
 
 
 MIN_ANALYZE_WIDTH = 320
@@ -570,11 +572,19 @@ class Config:
             raise ValueError(f"controller.trusted_peers: {exc}") from exc
 
     def validate_web(self) -> None:
-        """Normalize web.allowed_clients (raises ValueError on invalid entries)."""
+        """Normalize dashboard peer and explicitly trusted reverse-proxy networks."""
+        if self.web.management_password and len(self.web.management_password) < 16:
+            raise ValueError("web.management_password must contain at least 16 characters")
         try:
             self.web.allowed_clients = normalize_trusted_peers(self.web.allowed_clients)
         except ValueError as exc:
             raise ValueError(f"web.allowed_clients: {exc}") from exc
+        try:
+            self.web.management_trusted_proxies = normalize_trusted_peers(
+                self.web.management_trusted_proxies
+            )
+        except ValueError as exc:
+            raise ValueError(f"web.management_trusted_proxies: {exc}") from exc
 
     def validate_stt(self) -> None:
         """Normalize stt.* settings (raises ValueError on invalid values)."""
@@ -1418,6 +1428,8 @@ def load_config(
         ("WEB_BIND_HOST", cfg.web, "bind_host", str),
         ("WEB_PORT", cfg.web, "port", int),
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
+        ("WEB_MANAGEMENT_PASSWORD", cfg.web, "management_password", str),
+        ("WEB_MANAGEMENT_TRUSTED_PROXIES", cfg.web, "management_trusted_proxies", str),
     ]
     # Dotted paths of every nested section, so an option such as search.translation.enabled
     # can be reported; a top-level-only map raised KeyError for those at startup.

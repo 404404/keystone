@@ -14,6 +14,7 @@ import hashlib
 import html
 import json
 import re
+import secrets
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Iterable
@@ -22,12 +23,14 @@ from html.parser import HTMLParser
 from importlib import resources
 from ipaddress import ip_address
 from typing import Any
+from urllib.parse import urlsplit
 
 from aiohttp import web
 from aiohttp.typedefs import Handler
 
-from .auth import normalize_ip
+from .auth import AuthRateLimiter, hash_password_sync, normalize_ip
 from .brand import APP_NAME
+from .aiport_profile_probe import ProfileRefreshCoolingDown
 from .history import HistoryStore
 from .history_query import HistoryQuery, query_history
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
@@ -244,8 +247,15 @@ def create_status_app(
     history: HistoryStore | None = None,
     allowed_clients: Iterable[str] = (),
     onvif_profile_refresh: Callable[[str], Awaitable[bool]] | None = None,
+    analysis_profile_update: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    management_password: str = "",
+    management_trusted_proxies: Iterable[str] = (),
 ) -> web.Application:
     networks = [parse_peer_network(entry) for entry in allowed_clients]
+    trusted_proxies = [parse_peer_network(entry) for entry in management_trusted_proxies]
+    management_credential = hash_password_sync("dashboard", management_password) if management_password else None
+    management_limiter = AuthRateLimiter()
+    management_sessions: dict[str, tuple[str, float]] = {}
 
     @web.middleware
     async def only_allowed_clients(request: web.Request, handler: Handler) -> web.StreamResponse:
@@ -323,23 +333,206 @@ def create_status_app(
     async def api_activity(_request: web.Request) -> web.Response:
         return web.json_response({"activity": await _get_activity()})
 
-    async def api_onvif_profile_refresh(request: web.Request) -> web.Response:
-        if onvif_profile_refresh is None:
-            raise web.HTTPServiceUnavailable(text="ONVIF profile discovery is unavailable")
+    def _same_origin(request: web.Request) -> bool:
+        origin = request.headers.get("Origin")
+        parsed_origin = urlsplit(origin) if origin else None
+        return bool(
+            parsed_origin is not None
+            and parsed_origin.scheme in {"http", "https"}
+            and parsed_origin.netloc.lower() == request.host.lower()
+            and parsed_origin.username is None
+            and parsed_origin.password is None
+            and parsed_origin.path in {"", "/"}
+            and not parsed_origin.query
+            and not parsed_origin.fragment
+            and request.headers.get("Sec-Fetch-Site", "same-origin").lower() == "same-origin"
+        )
+
+    def _is_secure_management_request(request: web.Request) -> bool:
+        if request.secure:
+            return True
+        remote = normalize_ip(request.remote)
+        if remote is None or not any(ip_address(remote) in network for network in trusted_proxies):
+            return False
+        forwarded_proto = request.headers.get("X-Forwarded-Proto", "").strip().lower()
+        return forwarded_proto == "https"
+
+    def _session(request: web.Request) -> tuple[str, str] | None:
+        sid = request.cookies.get("keystone_management")
+        if not sid:
+            return None
+        session = management_sessions.get(sid)
+        if session is None:
+            return None
+        csrf, expires_at = session
+        if expires_at <= time.monotonic():
+            management_sessions.pop(sid, None)
+            return None
+        return sid, csrf
+
+    def _require_management(request: web.Request) -> tuple[str, str]:
+        if not management_credential:
+            raise web.HTTPServiceUnavailable(text="Dashboard management is not configured")
+        if not _is_secure_management_request(request):
+            raise web.HTTPUpgradeRequired(text="HTTPS is required for management actions")
+        if not _same_origin(request):
+            raise web.HTTPForbidden(text="Same-origin request required")
+        session = _session(request)
+        if session is None:
+            raise web.HTTPUnauthorized(text="Management authentication required")
+        if not secrets.compare_digest(request.headers.get("X-CSRF-Token", ""), session[1]):
+            raise web.HTTPForbidden(text="CSRF verification failed")
+        return session
+
+    async def api_management_login(request: web.Request) -> web.Response:
+        if not management_credential:
+            raise web.HTTPServiceUnavailable(text="Dashboard management is not configured")
+        if not _is_secure_management_request(request):
+            raise web.HTTPUpgradeRequired(text="HTTPS is required for management actions")
+        if not _same_origin(request):
+            raise web.HTTPForbidden(text="Same-origin request required")
         if request.content_type != "application/json":
             raise web.HTTPUnsupportedMediaType(text="JSON required")
+        if request.content_length is not None and request.content_length > 1024:
+            raise web.HTTPRequestEntityTooLarge(max_size=1024, actual_size=request.content_length)
         try:
             body = await request.json()
         except (json.JSONDecodeError, ValueError) as exc:
             raise web.HTTPBadRequest(text="Invalid JSON") from exc
-        if not isinstance(body, dict) or not isinstance(body.get("deviceId"), str):
+        if not isinstance(body, dict) or set(body) != {"password"} or not isinstance(body["password"], str):
+            raise web.HTTPBadRequest(text="password is required")
+        matched, retry_after = await management_limiter.verify_password(
+            request.remote,
+            "dashboard",
+            body["password"],
+            stored_cred=management_credential,
+            adopted=True,
+            config_username="",
+            config_password="",
+        )
+        if retry_after:
+            raise web.HTTPTooManyRequests(
+                text="Authentication is temporarily rate limited",
+                headers={"Retry-After": str(max(1, int(retry_after)))},
+            )
+        if not matched:
+            raise web.HTTPUnauthorized(text="Invalid management password")
+        sid = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(32)
+        # Bound the in-memory session table. No session material is persisted or logged.
+        now = time.monotonic()
+        for key, (_, expiry) in list(management_sessions.items()):
+            if expiry <= now:
+                management_sessions.pop(key, None)
+        if len(management_sessions) >= 256:
+            oldest = min(management_sessions, key=lambda key: management_sessions[key][1])
+            management_sessions.pop(oldest, None)
+        management_sessions[sid] = (csrf, now + 8 * 60 * 60)
+        response = web.json_response({"authenticated": True, "csrfToken": csrf})
+        response.headers["Cache-Control"] = "no-store"
+        response.set_cookie(
+            "keystone_management",
+            sid,
+            httponly=True,
+            secure=True,
+            samesite="Strict",
+            path="/",
+            max_age=8 * 60 * 60,
+        )
+        return response
+
+    async def api_management_session(request: web.Request) -> web.Response:
+        session = _session(request)
+        if session is None:
+            return web.json_response(
+                {"configured": bool(management_credential), "authenticated": False},
+                headers={"Cache-Control": "no-store"},
+            )
+        return web.json_response(
+            {"configured": bool(management_credential), "authenticated": True, "csrfToken": session[1]},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def api_management_logout(request: web.Request) -> web.Response:
+        sid, _ = _require_management(request)
+        management_sessions.pop(sid, None)
+        response = web.json_response({"authenticated": False})
+        response.headers["Cache-Control"] = "no-store"
+        response.del_cookie("keystone_management", path="/")
+        return response
+
+    async def api_onvif_profile_refresh(request: web.Request) -> web.Response:
+        if onvif_profile_refresh is None:
+            raise web.HTTPServiceUnavailable(text="ONVIF profile discovery is unavailable")
+        _require_management(request)
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(text="JSON required")
+        if request.content_length is not None and request.content_length > 1024:
+            raise web.HTTPRequestEntityTooLarge(max_size=1024, actual_size=request.content_length)
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise web.HTTPBadRequest(text="Invalid JSON") from exc
+        if (
+            not isinstance(body, dict)
+            or set(body) != {"deviceId"}
+            or not isinstance(body.get("deviceId"), str)
+        ):
             raise web.HTTPBadRequest(text="deviceId is required")
         device_id = body["deviceId"].strip()
         if not device_id or len(device_id) > 64:
             raise web.HTTPBadRequest(text="Invalid deviceId")
-        if not await onvif_profile_refresh(device_id):
+        try:
+            refreshed = await onvif_profile_refresh(device_id)
+        except ProfileRefreshCoolingDown as exc:
+            raise web.HTTPTooManyRequests(
+                text="Profile refresh is cooling down",
+                headers={"Retry-After": str(max(1, int(exc.retry_after)))},
+            ) from exc
+        if not refreshed:
             raise web.HTTPConflict(text="Camera pairing changed or is no longer active")
         return web.json_response({"ok": True})
+
+    async def api_analysis_profile_update(request: web.Request) -> web.Response:
+        if analysis_profile_update is None:
+            raise web.HTTPServiceUnavailable(text="Analysis profile selection is unavailable")
+        _require_management(request)
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(text="JSON required")
+        if request.content_length is not None and request.content_length > 2048:
+            raise web.HTTPRequestEntityTooLarge(max_size=2048, actual_size=request.content_length)
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise web.HTTPBadRequest(text="Invalid JSON") from exc
+        allowed = {"deviceId", "profileToken", "detectFps", "maxWidth"}
+        if not isinstance(body, dict) or set(body) - allowed or "deviceId" not in body:
+            raise web.HTTPBadRequest(text="Invalid analysis profile request")
+        if not isinstance(body["deviceId"], str) or not body["deviceId"].strip():
+            raise web.HTTPBadRequest(text="Invalid deviceId")
+        profile_token = body.get("profileToken")
+        if profile_token is not None and (not isinstance(profile_token, str) or not profile_token or len(profile_token) > 128):
+            raise web.HTTPBadRequest(text="Invalid profileToken")
+        detect_fps = body.get("detectFps")
+        max_width = body.get("maxWidth")
+        if detect_fps is not None and (isinstance(detect_fps, bool) or not isinstance(detect_fps, (int, float)) or not 0.1 <= detect_fps <= 30):
+            raise web.HTTPBadRequest(text="detectFps must be between 0.1 and 30")
+        if max_width is not None and (isinstance(max_width, bool) or not isinstance(max_width, int) or max_width < 320 or max_width > 7680 or max_width % 2):
+            raise web.HTTPBadRequest(text="maxWidth must be an even integer from 320 to 7680")
+        try:
+            result = await analysis_profile_update(
+                {
+                    "deviceId": body["deviceId"].strip(),
+                    "profileToken": profile_token,
+                    "detectFps": detect_fps,
+                    "maxWidth": max_width,
+                }
+            )
+        except ValueError as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
+        if not result.get("ok"):
+            raise web.HTTPConflict(text="Analysis profile was not changed")
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def api_history(request: web.Request) -> web.Response:
         assert history is not None
@@ -370,8 +563,14 @@ def create_status_app(
     app.router.add_get("/api/status", api_status)
     app.router.add_get("/api/events", api_events)
     app.router.add_get("/api/activity", api_activity)
+    app.router.add_get("/api/management/session", api_management_session)
+    if management_credential:
+        app.router.add_post("/api/management/session", api_management_login)
+        app.router.add_delete("/api/management/session", api_management_logout)
     if onvif_profile_refresh is not None:
         app.router.add_post("/api/onvif/profiles/refresh", api_onvif_profile_refresh)
+    if analysis_profile_update is not None:
+        app.router.add_post("/api/analysis/profile", api_analysis_profile_update)
     if history is not None:
         app.router.add_get("/api/history", api_history)
     app.router.add_get("/healthz", healthz)

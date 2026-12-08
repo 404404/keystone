@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import hashlib
 import hmac
 import json
 import logging
@@ -17,6 +18,7 @@ import re
 import secrets
 import ssl
 import sys
+import tempfile
 import time
 import uuid
 import zlib
@@ -24,11 +26,13 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
+from PIL import Image
 from aiohttp import web
 from yarl import URL
 
@@ -71,7 +75,12 @@ from .aiport_flv import (
     terminate_process,
 )
 from .aiport_package import DFinePackageDetector, PackageCameraState
-from .aiport_profile_probe import probe_paired_relay, probe_rtsp_profile, resolve_ffprobe
+from .aiport_profile_probe import (
+    ProfileRefreshCoolingDown,
+    probe_paired_relay,
+    resolve_ffprobe,
+    verify_rtsp_profile_transport,
+)
 from .auth import (
     AuthRateLimiter,
     hash_password_sync,
@@ -89,7 +98,12 @@ from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_video_decode
 from .launchd import AIPORT_SOCKET, activated_sockets
 from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection, PlateVoteTracker
-from .onvif_substream import OnvifProfileStream, discover_onvif_profiles, discover_onvif_substream
+from .onvif_substream import (
+    OnvifProfileStream,
+    discover_onvif_profiles,
+    discover_onvif_substream,
+    profile_view_compatibility,
+)
 from .tls import (
     PinnedTCPConnector,
     build_client_ssl_context,
@@ -240,6 +254,11 @@ class PairedCameraState:
     stopping_pipelines: bool = False
     events_emitted: int = 0
     frames_analyzed: int = 0
+    detections_processed: int = 0
+    analysis_output_resolution: tuple[int, int] | None = None
+    analysis_output_measured_at: str | None = None
+    counter_epoch: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    paired_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     analyzer_timeline_ms: float = 0.0
     analyzer_disconnected_at: float | None = None
     # (monotonic time, ms) a relay-fed frame waited to be analyzed, keeping only the samples that
@@ -269,6 +288,30 @@ class PairedCameraState:
     profile_catalog: list[OnvifProfileStream] = field(default_factory=list, repr=False)
     profile_observed_paired: dict[str, Any] | None = None
     profile_discovery_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    profile_last_attempt_mono: float = 0.0
+    profile_refresh_task: asyncio.Task[Any] | None = field(default=None, repr=False)
+    analysis_mode: str = "follow_protect"
+    analysis_profile_token: str | None = None
+    analysis_source_token: str | None = None
+    analysis_source_config_token: str | None = None
+    analysis_relay: FlvStreamRelay | None = None
+    analysis_candidate_relay: FlvStreamRelay | None = field(default=None, repr=False)
+    analysis_fallback_relay: FlvStreamRelay | None = field(default=None, repr=False)
+    analysis_status: str = "active"
+    analysis_failure: str | None = None
+    analysis_switch_failure: str | None = None
+    analysis_blocked: bool = False
+    analysis_detect_fps: float | None = None
+    analysis_max_width: int | None = None
+    analysis_generation: int = 0
+    analysis_switch_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    analysis_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    analysis_ready_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    analysis_restore_task: asyncio.Task[Any] | None = field(default=None, repr=False)
+    analysis_reader_restarts: int = 0
+    analysis_fallback_count: int = 0
+    analysis_last_switch: str | None = None
+    analysis_frame_times: deque[float] = field(default_factory=deque, repr=False)
 
     def record_analyzer_lag(self, lag_ms: int, now: float) -> None:
         lags = self.analyzer_lags
@@ -289,6 +332,7 @@ _SUBSTREAM_CHANNELS = ("video2", "video3")
 # A quality=max snapshot uses the analyzer's frames only while they are this recent.
 LIVE_FRAME_MAX_AGE_S = 10.0
 ANALYZER_STALL_SECONDS = 180
+ANALYSIS_SWITCH_READY_TIMEOUT_S = 15.0
 # The dashboard reports the longest analysis delay of this window.
 ANALYZER_LAG_WINDOW_S = 300.0
 ANALYZER_OVERFLOW_WARN_INTERVAL_S = 600.0
@@ -659,6 +703,13 @@ class AiPortService:
         self._started_at = time.monotonic()
         self._lock = asyncio.Lock()
         self._cameras_lock = asyncio.Lock()
+        self._profile_refresh_semaphore = asyncio.Semaphore(2)
+        self._profile_probe_semaphore = asyncio.Semaphore(2)
+        self._profile_global_rate_lock = asyncio.Lock()
+        self._profile_global_last_attempt_mono = 0.0
+        self._analysis_profile_path = self.state_dir / "analysis_profiles.json"
+        self._analysis_profiles = self._load_analysis_profiles()
+        self._analysis_profile_lock = asyncio.Lock()
         self._active_detections = 0
         self._detection_idle = asyncio.Event()
         self._detection_idle.set()
@@ -884,6 +935,21 @@ class AiPortService:
                             {
                                 "name": option.profile.name or option.profile.token,
                                 "token": option.profile.token,
+                                "discovered": True,
+                                "sourceMatched": bool(option.profile.source_token),
+                                "playable": (option.playback or {}).get("status") == "playable",
+                                "status": self._profile_public_status(option),
+                                "playback": option.playback,
+                                "viewCompatible": option.view_compatible,
+                                "selected": (
+                                    cam.analysis_mode == "profile"
+                                    and cam.analysis_profile_token == option.profile.token
+                                ),
+                                "active": (
+                                    cam.analysis_mode == "profile"
+                                    and cam.analysis_profile_token == option.profile.token
+                                    and cam.analysis_status == "active"
+                                ),
                                 "encoding": option.profile.encoding,
                                 "width": option.profile.width,
                                 "height": option.profile.height,
@@ -899,6 +965,7 @@ class AiPortService:
                             for option in cam.profile_catalog
                         ],
                     },
+                    "analysisStream": self._analysis_stream_status(cam, now),
                 }
                 for cam in self._cameras.values()
             ],
@@ -1981,9 +2048,12 @@ class AiPortService:
 
         audio = bool(payload.get("audio", True))
         cam = self._cameras.get(dev_id)
+        restore_saved_profile = False
         if cam is None:
             cam = PairedCameraState(device_id=dev_id, stream_url=stream_url)
             self._cameras[dev_id] = cam
+            self._prepare_saved_analysis_profile(cam)
+            restore_saved_profile = cam.analysis_blocked
         elif cam.stream_url != stream_url or cam.audio != audio or getattr(
             cam.relay, "avc_incompatible", False
         ):
@@ -1998,10 +2068,16 @@ class AiPortService:
             cam.stopping_pipelines = False
             if stream_changed:
                 cam.profile_generation += 1
+                cam.paired_at = datetime.now(UTC).isoformat()
                 cam.profile_discovery_status = "not_requested"
                 cam.profile_last_refresh = None
                 cam.profile_catalog.clear()
                 cam.profile_observed_paired = None
+                cam.analysis_output_resolution = None
+                cam.analysis_output_measured_at = None
+                cam.analysis_frame_times.clear()
+            self._prepare_saved_analysis_profile(cam)
+            restore_saved_profile = cam.analysis_blocked
 
         cam.width = int(payload.get("width") or cam.width or 1920)
         cam.height = int(payload.get("height") or cam.height or 1080)
@@ -2022,6 +2098,13 @@ class AiPortService:
                 name=f"keystone-substream-{dev_id}",
             )
         self._ensure_analyzer(cam)
+        if restore_saved_profile and (
+            cam.analysis_restore_task is None or cam.analysis_restore_task.done()
+        ):
+            cam.analysis_restore_task = asyncio.create_task(
+                self._restore_saved_analysis_profile(cam),
+                name=f"keystone-analysis-restore-{dev_id}",
+            )
         await self._sync_audio_vad(cam)
         used_points = len(self._cameras) * 3
         LOG.info(
@@ -2038,7 +2121,7 @@ class AiPortService:
         asyncio.create_task(self._emit_camera_ready(cam))
         return {"status": "started", "usedPoints": used_points}
 
-    async def refresh_onvif_profiles(self, device_id: str) -> bool:
+    async def refresh_onvif_profiles(self, device_id: str, *, if_missing: bool = False) -> bool:
         """Refresh read-only ONVIF metadata for a currently paired camera."""
         dev_id = device_id.strip().upper()
         cam = self._cameras.get(dev_id)
@@ -2048,18 +2131,101 @@ class AiPortService:
         async with cam.profile_discovery_lock:
             if self._cameras.get(dev_id) is not cam or cam.stopping_pipelines:
                 return False
+            if if_missing and cam.profile_catalog and cam.profile_discovery_status in {"ready", "partial"}:
+                return True
+            now = time.monotonic()
+            retry_after = 30.0 - (now - cam.profile_last_attempt_mono)
+            if cam.profile_last_attempt_mono and retry_after > 0:
+                raise ProfileRefreshCoolingDown(retry_after)
+            async with self._profile_global_rate_lock:
+                global_retry_after = 2.0 - (now - self._profile_global_last_attempt_mono)
+                if self._profile_global_last_attempt_mono and global_retry_after > 0:
+                    raise ProfileRefreshCoolingDown(global_retry_after)
+                self._profile_global_last_attempt_mono = now
+            cam.profile_last_attempt_mono = now
+            refresh_task = asyncio.current_task()
+            cam.profile_refresh_task = refresh_task
             generation = cam.profile_generation
             stream_url = cam.stream_url
             cam.profile_discovery_status = "discovering"
             ffprobe = resolve_ffprobe(self.config.ffmpeg_path)
+            catalog: list[OnvifProfileStream] = []
+            observed: dict[str, Any] | None = None
+            status = "unavailable"
             try:
-                async with asyncio.timeout(18.0):
-                    catalog = await discover_onvif_profiles(stream_url)
-                    observed = (
-                        await probe_paired_relay(ffprobe, cam.relay)
-                        if ffprobe and cam.relay is not None
-                        else None
-                    )
+                async with self._profile_refresh_semaphore:
+                    async with asyncio.timeout(60.0):
+                        catalog = await discover_onvif_profiles(stream_url)
+                        observed = (
+                            await probe_paired_relay(ffprobe, cam.relay)
+                            if ffprobe and cam.relay is not None
+                            else None
+                        )
+                        paired_options = [
+                            option for option in catalog if option.matches_paired_stream
+                        ]
+                        paired_reference = paired_options[0] if len(paired_options) == 1 else None
+
+                        async def inspect_profile(
+                            option: OnvifProfileStream,
+                        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+                            if option.matches_paired_stream:
+                                is_active = bool(cam.relay and cam.relay.running and cam.frames_analyzed)
+                                playback = {
+                                    "status": "playable" if is_active else "not_observed",
+                                    "transport": "shared_paired_relay",
+                                    "verification": "active_analyzer" if is_active else "not_seen_yet",
+                                    "mediaPackets": None,
+                                    "keyFrameObserved": is_active,
+                                    "decodedFrames": cam.frames_analyzed if is_active else 0,
+                                }
+                                return observed, playback
+                            if ffprobe is None:
+                                return None, {"status": "not_observed", "reason": "ffprobe_unavailable"}
+                            async with self._profile_probe_semaphore:
+                                playback = await verify_rtsp_profile_transport(
+                                    ffprobe,
+                                    self.config.ffmpeg_path,
+                                    option.rtsp_url,
+                                    transport="tcp",
+                                    timeout=20.0,
+                                )
+                            return playback.get("observed"), playback
+
+                        tasks = {
+                            asyncio.create_task(inspect_profile(option)): option
+                            for option in catalog
+                        }
+                        try:
+                            done, pending = await asyncio.wait(tuple(tasks), timeout=48.0)
+                        finally:
+                            pending = [task for task in tasks if not task.done()]
+                            for task in pending:
+                                task.cancel()
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
+                        measured = {}
+                        for task in done:
+                            if task.cancelled() or task.exception() is not None:
+                                continue
+                            option = tasks[task]
+                            observed_profile, playback = task.result()
+                            measured[option.profile.token] = (observed_profile, playback)
+                        catalog = [
+                            self._measured_profile_option(
+                                option,
+                                measured.get(option.profile.token, (None, None)),
+                                paired_reference,
+                                observed,
+                            )
+                            for option in catalog
+                        ]
+                complete = bool(catalog) and all(
+                    option.playback is not None
+                    and option.playback.get("status") != "not_observed"
+                    for option in catalog
+                )
+                status = "ready" if complete else "partial" if catalog else "no_verified_profiles"
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -2068,50 +2234,10 @@ class AiPortService:
                     dev_id,
                     type(exc).__name__,
                 )
-                catalog = []
-                observed = None
                 status = "unavailable"
-            else:
-                if ffprobe and catalog:
-                    semaphore = asyncio.Semaphore(2)
-
-                    async def probe_option(option: OnvifProfileStream) -> dict[str, Any] | None:
-                        if option.matches_paired_stream:
-                            return observed
-                        async with semaphore:
-                            return await probe_rtsp_profile(ffprobe, option.rtsp_url, timeout=5.0)
-
-                    tasks = {
-                        asyncio.create_task(probe_option(option)): option for option in catalog
-                    }
-                    try:
-                        done, _ = await asyncio.wait(tuple(tasks), timeout=24.0)
-                    finally:
-                        pending = [task for task in tasks if not task.done()]
-                        for task in pending:
-                            task.cancel()
-                        if pending:
-                            await asyncio.gather(*pending, return_exceptions=True)
-                    measured = {
-                        tasks[task].profile.token: task.result()
-                        for task in done
-                        if not task.cancelled() and task.exception() is None
-                    }
-                    catalog = [
-                        OnvifProfileStream(
-                            option.profile,
-                            option.rtsp_url,
-                            option.matches_paired_stream,
-                            observed=measured.get(option.profile.token),
-                        )
-                        for option in catalog
-                    ]
-                complete = bool(catalog) and all(
-                    option.observed is not None
-                    or (option.matches_paired_stream and observed is not None)
-                    for option in catalog
-                )
-                status = "ready" if complete else "partial" if catalog else "no_verified_profiles"
+            finally:
+                if cam.profile_refresh_task is refresh_task:
+                    cam.profile_refresh_task = None
 
             if self._cameras.get(dev_id) is not cam or cam.profile_generation != generation:
                 return False
@@ -2119,6 +2245,548 @@ class AiPortService:
             cam.profile_observed_paired = observed
             cam.profile_discovery_status = status
             cam.profile_last_refresh = datetime.now(UTC).isoformat()
+            return True
+
+    @staticmethod
+    def _measured_profile_option(
+        option: OnvifProfileStream,
+        measurement: tuple[dict[str, Any] | None, dict[str, Any] | None],
+        paired_reference: OnvifProfileStream | None,
+        paired_observed: dict[str, Any] | None,
+    ) -> OnvifProfileStream:
+        observed, playback = measurement
+        compatible = (
+            profile_view_compatibility(option.profile, paired_reference.profile)
+            if paired_reference is not None
+            else None
+        )
+        if compatible is True and not option.matches_paired_stream:
+            try:
+                paired_width = int((paired_observed or {})["width"])
+                paired_height = int((paired_observed or {})["height"])
+                candidate_width = int((observed or {})["width"])
+                candidate_height = int((observed or {})["height"])
+            except (KeyError, TypeError, ValueError):
+                compatible = None
+            else:
+                compatible = (
+                    candidate_width * paired_height == paired_width * candidate_height
+                )
+        return OnvifProfileStream(
+            option.profile,
+            option.rtsp_url,
+            option.matches_paired_stream,
+            observed=observed,
+            playback=playback,
+            view_compatible=compatible,
+        )
+
+    @staticmethod
+    def _profile_public_status(option: OnvifProfileStream) -> str:
+        if option.playback is None:
+            return "discovered"
+        playback_status = option.playback.get("status")
+        if playback_status in {"not_observed", "failed", "incompatible"}:
+            return str(playback_status)
+        if playback_status != "playable":
+            return "incompatible"
+        if option.view_compatible is False:
+            return "incompatible"
+        if option.view_compatible is not True:
+            return "source_matched"
+        return "playable"
+
+    def _load_analysis_profiles(self) -> dict[str, dict[str, Any]]:
+        try:
+            raw = json.loads(self._analysis_profile_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, json.JSONDecodeError):
+            LOG.warning("Ignoring unreadable analysis profile settings")
+            return {}
+        if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("cameras"), dict):
+            LOG.warning("Ignoring unsupported analysis profile settings")
+            return {}
+        valid: dict[str, dict[str, Any]] = {}
+        for device_id, entry in raw["cameras"].items():
+            if not isinstance(device_id, str) or not re.fullmatch(r"[0-9A-F]{12}", device_id):
+                continue
+            if not isinstance(entry, dict):
+                continue
+            profile_token = entry.get("profileToken")
+            source_token = entry.get("sourceToken")
+            source_config_token = entry.get("sourceConfigToken")
+            fps = entry.get("detectFps")
+            width = entry.get("maxWidth")
+            if profile_token is not None and (not isinstance(profile_token, str) or not profile_token or len(profile_token) > 128):
+                continue
+            if profile_token is not None and (not isinstance(source_token, str) or not source_token):
+                continue
+            if source_config_token is not None and not isinstance(source_config_token, str):
+                continue
+            if fps is not None and (isinstance(fps, bool) or not isinstance(fps, (float, int)) or not 0.1 <= fps <= 30):
+                continue
+            if width is not None and (isinstance(width, bool) or not isinstance(width, int) or width < 320 or width > 7680 or width % 2):
+                continue
+            valid[device_id] = {
+                "profileToken": profile_token,
+                "sourceToken": source_token,
+                "sourceConfigToken": source_config_token,
+                "detectFps": float(fps) if fps is not None else None,
+                "maxWidth": width,
+            }
+        return valid
+
+    def _write_analysis_profiles(self, settings: dict[str, dict[str, Any]]) -> None:
+        self._analysis_profile_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps({"version": 1, "cameras": settings}, sort_keys=True, indent=2)
+        fd, temp_path = tempfile.mkstemp(
+            prefix=".analysis-profiles-", suffix=".tmp", dir=self._analysis_profile_path.parent
+        )
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, self._analysis_profile_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temp_path)
+            raise
+
+    async def _save_analysis_profile_setting(
+        self,
+        device_id: str,
+        *,
+        profile_token: str | None,
+        source_token: str | None,
+        source_config_token: str | None,
+        detect_fps: float | None,
+        max_width: int | None,
+    ) -> None:
+        async with self._analysis_profile_lock:
+            updated = dict(self._analysis_profiles)
+            if profile_token is None and detect_fps is None and max_width is None:
+                updated.pop(device_id, None)
+            else:
+                updated[device_id] = {
+                    "profileToken": profile_token,
+                    "sourceToken": source_token,
+                    "sourceConfigToken": source_config_token,
+                    "detectFps": detect_fps,
+                    "maxWidth": max_width,
+                }
+            # Keep the disk write and in-memory update in one non-yielding section so
+            # cancellation cannot persist a setting while leaving the old reader active.
+            self._write_analysis_profiles(updated)
+            self._analysis_profiles = updated
+
+    def _create_analysis_relay(self, cam: PairedCameraState, rtsp_url: str) -> FlvStreamRelay:
+        relay_box: list[FlvStreamRelay] = []
+
+        def local_consumers_wanted() -> bool:
+            return bool(
+                relay_box
+                and (
+                    cam.analysis_relay is relay_box[0]
+                    or cam.analysis_candidate_relay is relay_box[0]
+                    or cam.analysis_fallback_relay is relay_box[0]
+                )
+                and cam.analyzer_task is not None
+                and not cam.analyzer_task.done()
+            )
+
+        relay = FlvStreamRelay(
+            ffmpeg_path=self.config.ffmpeg_path,
+            device_id=cam.device_id,
+            rtsp_url=rtsp_url,
+            include_audio=False,
+            audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
+            client_ssl_context=self._client_ssl,
+            expected_fingerprint=self.expected_fingerprint,
+            clock_offset_ms=lambda: self._clock_offset_ms,
+            camera_clock=False,
+            local_consumers_wanted=local_consumers_wanted,
+        )
+        relay_box.append(relay)
+        return relay
+
+    def _prepare_saved_analysis_profile(self, cam: PairedCameraState) -> None:
+        saved = self._analysis_profiles.get(cam.device_id, {})
+        cam.analysis_detect_fps = saved.get("detectFps")
+        cam.analysis_max_width = saved.get("maxWidth")
+        profile_token = saved.get("profileToken")
+        cam.analysis_profile_token = profile_token
+        cam.analysis_source_token = saved.get("sourceToken")
+        cam.analysis_source_config_token = saved.get("sourceConfigToken")
+        if profile_token:
+            # A persisted selection never starts until this pairing revalidates its source token.
+            cam.analysis_mode = "profile"
+            cam.analysis_blocked = True
+            cam.analysis_status = "revalidating"
+            cam.analysis_failure = None
+        else:
+            cam.analysis_mode = "follow_protect"
+            cam.analysis_blocked = False
+            cam.analysis_status = "active"
+
+    async def _restore_saved_analysis_profile(self, cam: PairedCameraState) -> None:
+        device_id = cam.device_id
+        generation = cam.profile_generation
+        expected = self._analysis_profiles.get(device_id, {})
+        token = expected.get("profileToken")
+        if not token:
+            return
+        try:
+            refreshed = await self.refresh_onvif_profiles(device_id, if_missing=True)
+            if not refreshed or self._cameras.get(device_id) is not cam or cam.profile_generation != generation:
+                return
+            option = next(
+                (item for item in cam.profile_catalog if item.profile.token == token), None
+            )
+            if (
+                option is None
+                or option.profile.source_token != expected.get("sourceToken")
+                or option.profile.source_config_token != expected.get("sourceConfigToken")
+                or option.playback is None
+                or option.playback.get("status") != "playable"
+                or option.view_compatible is not True
+            ):
+                cam.analysis_status = "failed"
+                cam.analysis_failure = "saved_profile_failed_revalidation"
+                cam.analysis_blocked = True
+                return
+            await self.update_analysis_profile(
+                {
+                    "deviceId": device_id,
+                    "profileToken": token,
+                    "detectFps": expected.get("detectFps"),
+                    "maxWidth": expected.get("maxWidth"),
+                }
+            )
+        except asyncio.CancelledError:
+            raise
+        except (ProfileRefreshCoolingDown, ValueError, OSError):
+            cam.analysis_status = "failed"
+            cam.analysis_failure = "saved_profile_restore_failed"
+            cam.analysis_blocked = True
+
+    async def update_analysis_profile(self, request: dict[str, Any]) -> dict[str, Any]:
+        device_id = normalize_camera_id(str(request.get("deviceId") or ""))
+        cam = self._cameras.get(device_id)
+        if cam is None or cam.stopping_pipelines:
+            raise ValueError("Camera is not paired")
+        async with cam.analysis_update_lock:
+            if self._cameras.get(device_id) is not cam or cam.stopping_pipelines:
+                raise ValueError("Camera pairing changed before the analysis setting could be applied")
+            return await self._update_analysis_profile_locked(cam, request)
+
+    async def _update_analysis_profile_locked(
+        self, cam: PairedCameraState, request: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Validate, persist, then atomically change one camera's analysis reader."""
+        device_id = cam.device_id
+        profile_token = request.get("profileToken")
+        option: OnvifProfileStream | None = None
+        if profile_token is not None:
+            option = next(
+                (item for item in cam.profile_catalog if item.profile.token == profile_token), None
+            )
+            if option is None:
+                raise ValueError("Profile must be rediscovered for the current pairing")
+            paired_sources = {
+                item.profile.source_token
+                for item in cam.profile_catalog
+                if item.matches_paired_stream and item.profile.source_token
+            }
+            if not paired_sources or option.profile.source_token not in paired_sources:
+                raise ValueError("Profile source is not bound to the paired camera")
+            if option.playback is None or option.playback.get("status") != "playable":
+                raise ValueError("Profile has not passed playback verification")
+            if option.view_compatible is not True:
+                raise ValueError("Profile view cannot be mapped to the paired stream")
+
+        detect_fps = (
+            request.get("detectFps")
+            if "detectFps" in request
+            else cam.analysis_detect_fps
+        )
+        max_width = (
+            request.get("maxWidth")
+            if "maxWidth" in request
+            else cam.analysis_max_width
+        )
+        candidate: FlvStreamRelay | None = None
+        candidate_is_paired = option is None or option.matches_paired_stream
+        generation = cam.profile_generation
+        async with cam.analysis_switch_lock:
+            cam.analysis_generation += 1
+            switch_generation = cam.analysis_generation
+        previous_state = {
+            "mode": cam.analysis_mode,
+            "profile_token": cam.analysis_profile_token,
+            "source_token": cam.analysis_source_token,
+            "source_config_token": cam.analysis_source_config_token,
+            "detect_fps": cam.analysis_detect_fps,
+            "max_width": cam.analysis_max_width,
+            "blocked": cam.analysis_blocked,
+            "relay": cam.analysis_relay,
+        }
+        if option is not None and not candidate_is_paired:
+            candidate = self._create_analysis_relay(cam, option.rtsp_url)
+            ffprobe = resolve_ffprobe(self.config.ffmpeg_path)
+            if ffprobe is None:
+                raise ValueError("FFprobe is unavailable; candidate reader was not activated")
+            try:
+                async with cam.analysis_switch_lock:
+                    if cam.analysis_generation != switch_generation:
+                        raise ValueError("Analysis profile change was superseded")
+                    cam.analysis_candidate_relay = candidate
+                candidate.start()
+                observed = await probe_paired_relay(ffprobe, candidate, timeout=8.0)
+                paired_observed = cam.profile_observed_paired
+                if (
+                    observed is None
+                    or not observed.get("decodedFrames")
+                    or not paired_observed
+                ):
+                    raise ValueError("Candidate reader did not produce a verified decoded video frame")
+                try:
+                    candidate_width = int(observed["width"])
+                    candidate_height = int(observed["height"])
+                    paired_width = int(paired_observed["width"])
+                    paired_height = int(paired_observed["height"])
+                except (KeyError, TypeError, ValueError):
+                    raise ValueError("Candidate or paired stream dimensions were not observed") from None
+                if min(candidate_width, candidate_height, paired_width, paired_height) <= 0:
+                    raise ValueError("Candidate or paired stream dimensions were invalid")
+                if candidate_width * paired_height != paired_width * candidate_height:
+                    raise ValueError("Candidate reader aspect ratio changed after profile discovery")
+            except asyncio.CancelledError:
+                if cam.analysis_candidate_relay is candidate:
+                    cam.analysis_candidate_relay = None
+                await candidate.stop()
+                raise
+            except Exception as exc:
+                if cam.analysis_candidate_relay is candidate:
+                    cam.analysis_candidate_relay = None
+                await candidate.stop()
+                cam.analysis_fallback_count += 1
+                cam.analysis_failure = "candidate_reader_validation_failed"
+                cam.analysis_switch_failure = "candidate_reader_validation_failed"
+                if isinstance(exc, ValueError):
+                    raise
+                raise ValueError("Candidate reader validation failed") from None
+
+        old_relay: FlvStreamRelay | None = None
+        committed = False
+        try:
+            async with cam.analysis_switch_lock:
+                if cam.analysis_generation != switch_generation:
+                    cam.analysis_fallback_count += 1
+                    cam.analysis_failure = "analysis_switch_superseded"
+                    raise ValueError("Analysis profile change was superseded")
+                if (
+                    self._cameras.get(device_id) is not cam
+                    or cam.profile_generation != generation
+                    or cam.stopping_pipelines
+                    or cam.profile_discovery_status == "discovering"
+                    or (
+                        option is not None
+                        and not any(item is option for item in cam.profile_catalog)
+                    )
+                ):
+                    raise ValueError("Camera pairing or ONVIF profile catalog changed during validation")
+                await self._save_analysis_profile_setting(
+                    device_id,
+                    profile_token=profile_token,
+                    source_token=option.profile.source_token if option else None,
+                    source_config_token=option.profile.source_config_token if option else None,
+                    detect_fps=float(detect_fps) if detect_fps is not None else None,
+                    max_width=max_width,
+                )
+                old_relay = cam.analysis_relay
+                cam.analysis_candidate_relay = None
+                cam.analysis_fallback_relay = (
+                    old_relay if old_relay is not None and old_relay is not candidate else None
+                )
+                if old_relay is not None:
+                    cam.analysis_reader_restarts += old_relay.restarts
+                cam.analysis_mode = "profile" if option else "follow_protect"
+                cam.analysis_profile_token = option.profile.token if option else None
+                cam.analysis_source_token = option.profile.source_token if option else None
+                cam.analysis_source_config_token = option.profile.source_config_token if option else None
+                cam.analysis_relay = candidate
+                cam.analysis_detect_fps = float(detect_fps) if detect_fps is not None else None
+                cam.analysis_max_width = max_width
+                cam.analysis_blocked = False
+                cam.analysis_failure = None
+                cam.analysis_switch_failure = None
+                cam.analysis_status = "starting" if option else "active"
+                cam.analysis_ready_event.clear()
+                cam.analysis_last_switch = datetime.now(UTC).isoformat()
+                committed = True
+                cam.latest_frame = b""
+                cam.latest_frame_at = 0.0
+                cam.analysis_frame_times.clear()
+                cam.analysis_output_resolution = None
+                cam.analysis_output_measured_at = None
+                if cam.tracker is not None:
+                    cam.tracker.reset_geometry(keep_event_history=True)
+                current = cam.analyzer_task
+                cam.analyzer_task = None
+                if current is not None and current is not asyncio.current_task() and not current.done():
+                    current.cancel()
+                self._ensure_analyzer(cam)
+                if current is not None and current is not asyncio.current_task() and not current.done():
+                    await join_cancelled_task(current)
+        except BaseException:
+            if committed:
+                rollback_task = asyncio.create_task(
+                    self._rollback_analysis_profile_activation(
+                        cam,
+                        previous_state,
+                        generation=generation,
+                        switch_generation=switch_generation,
+                    )
+                )
+                try:
+                    restored = await asyncio.shield(rollback_task)
+                except asyncio.CancelledError:
+                    await asyncio.gather(rollback_task, return_exceptions=True)
+                    restored = True
+                if restored and candidate is not None and candidate is not old_relay:
+                    stop_task = asyncio.create_task(candidate.stop())
+                    try:
+                        await asyncio.shield(stop_task)
+                    except asyncio.CancelledError:
+                        await asyncio.gather(stop_task, return_exceptions=True)
+            else:
+                if cam.analysis_candidate_relay is candidate:
+                    cam.analysis_candidate_relay = None
+                if candidate is not None and candidate is not cam.analysis_relay:
+                    await candidate.stop()
+            raise
+        try:
+            await asyncio.wait_for(
+                cam.analysis_ready_event.wait(), timeout=ANALYSIS_SWITCH_READY_TIMEOUT_S
+            )
+        except asyncio.CancelledError:
+            rollback_task = asyncio.create_task(
+                self._rollback_analysis_profile_activation(
+                    cam,
+                    previous_state,
+                    generation=generation,
+                    switch_generation=switch_generation,
+                )
+            )
+            try:
+                restored = await asyncio.shield(rollback_task)
+            except asyncio.CancelledError:
+                await asyncio.gather(rollback_task, return_exceptions=True)
+                restored = True
+            if restored and candidate is not None and candidate is not old_relay:
+                stop_task = asyncio.create_task(candidate.stop())
+                try:
+                    await asyncio.shield(stop_task)
+                except asyncio.CancelledError:
+                    await asyncio.gather(stop_task, return_exceptions=True)
+            raise
+        except TimeoutError:
+            try:
+                restored = await self._rollback_analysis_profile_activation(
+                    cam,
+                    previous_state,
+                    generation=generation,
+                    switch_generation=switch_generation,
+                )
+            except OSError:
+                cam.analysis_failure = "analysis_profile_rollback_persistence_failed"
+                cam.analysis_switch_failure = "analysis_profile_rollback_persistence_failed"
+                raise ValueError("Candidate reader failed and the previous selection could not be persisted") from None
+            if restored:
+                if candidate is not None and candidate is not old_relay:
+                    await candidate.stop()
+                raise ValueError("Candidate reader did not start; the previous analysis source was restored")
+            raise ValueError("Camera pairing changed before the analysis reader could become active")
+        if (
+            self._cameras.get(device_id) is not cam
+            or cam.profile_generation != generation
+            or cam.stopping_pipelines
+        ):
+            raise ValueError("Camera pairing changed before the analysis reader became active")
+        async with cam.analysis_switch_lock:
+            if cam.analysis_generation != switch_generation:
+                raise ValueError("Analysis profile change was superseded")
+            cam.analysis_candidate_relay = None
+            cam.analysis_fallback_relay = None
+            cam.analysis_switch_failure = None
+        if old_relay is not None and old_relay is not candidate:
+            stop_task = asyncio.create_task(old_relay.stop())
+            try:
+                await asyncio.shield(stop_task)
+            except asyncio.CancelledError:
+                await asyncio.gather(stop_task, return_exceptions=True)
+                raise
+        return {
+            "ok": True,
+            "mode": cam.analysis_mode,
+            "profileToken": cam.analysis_profile_token,
+            "status": cam.analysis_status,
+        }
+
+    async def _rollback_analysis_profile_activation(
+        self,
+        cam: PairedCameraState,
+        previous: dict[str, Any],
+        *,
+        generation: int,
+        switch_generation: int,
+    ) -> bool:
+        async with cam.analysis_switch_lock:
+            if (
+                self._cameras.get(cam.device_id) is not cam
+                or cam.profile_generation != generation
+                or cam.analysis_generation != switch_generation
+                or cam.stopping_pipelines
+            ):
+                return False
+            await self._save_analysis_profile_setting(
+                cam.device_id,
+                profile_token=previous["profile_token"],
+                source_token=previous["source_token"],
+                source_config_token=previous["source_config_token"],
+                detect_fps=previous["detect_fps"],
+                max_width=previous["max_width"],
+            )
+            cam.analysis_mode = previous["mode"]
+            cam.analysis_profile_token = previous["profile_token"]
+            cam.analysis_source_token = previous["source_token"]
+            cam.analysis_source_config_token = previous["source_config_token"]
+            cam.analysis_detect_fps = previous["detect_fps"]
+            cam.analysis_max_width = previous["max_width"]
+            cam.analysis_blocked = previous["blocked"]
+            cam.analysis_relay = previous["relay"]
+            cam.analysis_candidate_relay = None
+            cam.analysis_fallback_relay = None
+            cam.analysis_status = "revalidating" if cam.analysis_blocked else "reconnecting"
+            cam.analysis_failure = "candidate_activation_failed"
+            cam.analysis_switch_failure = "candidate_activation_failed"
+            cam.analysis_ready_event.clear()
+            cam.latest_frame = b""
+            cam.latest_frame_at = 0.0
+            cam.analysis_frame_times.clear()
+            cam.analysis_output_resolution = None
+            cam.analysis_output_measured_at = None
+            cam.analysis_fallback_count += 1
+            current = cam.analyzer_task
+            cam.analyzer_task = None
+            if current is not None and current is not asyncio.current_task() and not current.done():
+                current.cancel()
+            self._ensure_analyzer(cam)
+            if current is not None and current is not asyncio.current_task() and not current.done():
+                await join_cancelled_task(current)
             return True
 
     def _uses_camera_clock(self, cam: PairedCameraState) -> bool:
@@ -2348,6 +3016,209 @@ class AiPortService:
         if isinstance(relay, FlvStreamRelay) and not relay.avc_incompatible:
             return relay
         return None
+
+    @classmethod
+    def _local_analysis_flv_relay(cls, cam: PairedCameraState) -> FlvStreamRelay | None:
+        if cam.analysis_mode == "profile":
+            relay = cam.analysis_relay
+            if relay is not None:
+                return relay if not relay.avc_incompatible else None
+        return cls._local_flv_relay(cam)
+
+    @staticmethod
+    def _analysis_stream_url(cam: PairedCameraState) -> str:
+        if cam.analysis_mode == "profile" and cam.analysis_relay is not None:
+            return cam.analysis_relay.rtsp_url
+        if cam.analysis_mode == "profile" and cam.analysis_profile_token:
+            option = next(
+                (item for item in cam.profile_catalog if item.profile.token == cam.analysis_profile_token),
+                None,
+            )
+            if option is not None:
+                return option.rtsp_url
+        return cam.stream_url
+
+    def _analysis_stream_status(self, cam: PairedCameraState, now: float) -> dict[str, Any]:
+        selected = next(
+            (
+                item for item in cam.profile_catalog
+                if cam.analysis_mode == "profile" and item.profile.token == cam.analysis_profile_token
+            ),
+            None,
+        )
+        relay = None if cam.analysis_blocked else self._local_analysis_flv_relay(cam)
+        analysis_active = bool(
+            not cam.analysis_blocked
+            and cam.analysis_status == "active"
+            and cam.latest_frame_at > 0
+        )
+        reader_running = bool(
+            (relay and relay.running)
+            or (relay is None and analysis_active)
+        )
+        frame_times = cam.analysis_frame_times
+        while frame_times and now - frame_times[0] > 60:
+            frame_times.popleft()
+        observed_fps = (
+            round((len(frame_times) - 1) / (frame_times[-1] - frame_times[0]), 2)
+            if len(frame_times) > 1 and frame_times[-1] > frame_times[0]
+            else None
+        )
+        observed = selected.observed if selected else cam.profile_observed_paired
+        declared = (
+            {
+                "encoding": selected.profile.encoding,
+                "width": selected.profile.width,
+                "height": selected.profile.height,
+                "fps": selected.profile.fps or None,
+                "bitrateKbps": selected.profile.bitrate_kbps or None,
+            }
+            if selected
+            else {
+                "encoding": None,
+                "width": cam.width,
+                "height": cam.height,
+                "fps": cam.fps,
+                "bitrateKbps": None,
+            }
+        )
+        mismatch_fields: dict[str, bool] = {}
+        if selected is not None:
+            mismatch_declared = {
+                "codec": selected.profile.encoding,
+                "width": selected.profile.width,
+                "height": selected.profile.height,
+                "fps": selected.profile.fps,
+                "bitrateKbps": selected.profile.bitrate_kbps,
+            }
+        else:
+            mismatch_declared = {
+                "codec": None,
+                "width": cam.width,
+                "height": cam.height,
+                "fps": cam.fps,
+                "bitrateKbps": None,
+            }
+        if observed is not None:
+            for key, declared_value in mismatch_declared.items():
+                observed_value = observed.get(key)
+                if declared_value is None or observed_value is None:
+                    continue
+                if key == "codec":
+                    mismatch_fields[key] = (
+                        str(declared_value).casefold().replace(".", "")
+                        != str(observed_value).casefold().replace(".", "")
+                    )
+                elif key == "fps":
+                    mismatch_fields[key] = abs(float(declared_value) - float(observed_value)) > 0.5
+                else:
+                    mismatch_fields[key] = declared_value != observed_value
+        profiles = [
+            {
+                "profileId": self._analysis_profile_id(cam, option),
+                "name": option.profile.name or option.profile.token,
+                "status": self._profile_public_status(option),
+                "discovered": True,
+                "sourceMatched": bool(option.profile.source_token),
+                "playable": (option.playback or {}).get("status") == "playable",
+                "viewCompatible": option.view_compatible,
+                "selected": cam.analysis_mode == "profile"
+                and cam.analysis_profile_token == option.profile.token,
+                "active": analysis_active
+                and cam.analysis_mode == "profile"
+                and cam.analysis_profile_token == option.profile.token,
+                "declared": {
+                    "encoding": option.profile.encoding,
+                    "width": option.profile.width,
+                    "height": option.profile.height,
+                    "fps": option.profile.fps or None,
+                    "bitrateKbps": option.profile.bitrate_kbps or None,
+                    "audio": option.profile.has_audio,
+                },
+                "observed": option.observed,
+                "observedAt": cam.profile_last_refresh,
+                "playback": option.playback,
+            }
+            for option in cam.profile_catalog
+        ]
+        profile_id = self._analysis_profile_id(cam, selected) if selected else None
+        output_width, output_height = cam.analysis_output_resolution or (None, None)
+        return {
+            "schemaVersion": 1,
+            "deviceId": cam.device_id,
+            "pairingGeneration": cam.profile_generation,
+            "counterEpoch": cam.counter_epoch,
+            "mode": cam.analysis_mode,
+            "activeAnalysisStream": (
+                "onvif_profile" if cam.analysis_mode == "profile" else "protect_paired"
+            ) if analysis_active else None,
+            "selectedAnalysisProfile": profile_id or "follow_protect_paired_stream",
+            "activeAnalysisProfile": (
+                profile_id if analysis_active and cam.analysis_mode == "profile" else None
+            ),
+            "selectedProfileToken": cam.analysis_profile_token,
+            "activeProfileToken": (
+                cam.analysis_profile_token
+                if analysis_active and cam.analysis_mode == "profile"
+                else None
+            ),
+            "status": cam.analysis_status,
+            "failure": cam.analysis_failure,
+            "switchFailure": cam.analysis_switch_failure,
+            "readerRunning": reader_running,
+            "readerRestarts": cam.analysis_reader_restarts + (relay.restarts if relay else 0),
+            "fallbackCount": cam.analysis_fallback_count,
+            "lastSwitch": cam.analysis_last_switch,
+            "declared": declared,
+            "observed": observed,
+            "observedAt": cam.profile_last_refresh,
+            "protectDeclared": {
+                "encoding": None,
+                "width": cam.width,
+                "height": cam.height,
+                "fps": cam.fps,
+                "bitrateKbps": None,
+                "audio": cam.audio,
+            },
+            "observedPairedStream": cam.profile_observed_paired,
+            "profileDiscoveryStatus": cam.profile_discovery_status,
+            "profileDiscoveryTimestamp": cam.profile_last_refresh,
+            "availableProfiles": profiles,
+            "inputResolution": {
+                "width": (observed or {}).get("width"),
+                "height": (observed or {}).get("height"),
+            },
+            "analysisResolution": {"width": output_width, "height": output_height},
+            "analysisResolutionMeasuredAt": cam.analysis_output_measured_at,
+            "analysisMaxWidth": cam.analysis_max_width or self.config.aiport.analyze_max_width,
+            "analysisFpsTarget": cam.analysis_detect_fps or self.config.aiport.detect_fps,
+            "analysisFpsObserved": observed_fps,
+            "analysisFpsWindowSeconds": 60,
+            "decoderBackend": cam.hwaccel_backend,
+            "inferenceProvider": getattr(self.detector, "active_provider", "unknown"),
+            "modelReady": bool(getattr(self.detector, "ready", False)),
+            "analysisLagMs": cam.recent_analyzer_lag_ms(now),
+            "frameCount": cam.frames_analyzed,
+            "detectionCount": cam.detections_processed,
+            "eventCount": cam.events_emitted,
+            "streamMismatch": any(mismatch_fields.values()) if mismatch_fields else None,
+            "streamMismatchFields": mismatch_fields or None,
+        }
+
+    @staticmethod
+    def _analysis_profile_id(
+        cam: PairedCameraState, option: OnvifProfileStream | None
+    ) -> str | None:
+        source_token = (
+            option.profile.source_token if option is not None else cam.analysis_source_token
+        )
+        profile_token = (
+            option.profile.token if option is not None else cam.analysis_profile_token
+        )
+        if not source_token or not profile_token:
+            return None
+        key = f"{cam.device_id}\0{source_token}\0{profile_token}"
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
 
     @staticmethod
     def _warn_analyzer_overflow(cam: PairedCameraState) -> None:
@@ -2700,8 +3571,11 @@ class AiPortService:
 
     async def _capture_source_snapshot(self, cam: PairedCameraState) -> bytes | None:
         proc = None
+        source_url = self._analysis_stream_url(cam)
         try:
-            relay = self._local_flv_relay(cam)
+            if cam.analysis_blocked:
+                return None
+            relay = self._local_analysis_flv_relay(cam)
             keyframe = (
                 await relay.snapshot_keyframe_flv(max_age=LIVE_FRAME_MAX_AGE_S)
                 if relay is not None
@@ -2709,7 +3583,7 @@ class AiPortService:
             )
             input_args = (
                 ["-f", "flv", "-i", "pipe:0"] if keyframe is not None
-                else ["-rtsp_transport", "tcp", "-i", cam.stream_url]
+                else ["-rtsp_transport", "tcp", "-i", source_url]
             )
             proc = await asyncio.create_subprocess_exec(
                 self.config.ffmpeg_path, "-nostdin", "-loglevel", "error",
@@ -2732,7 +3606,7 @@ class AiPortService:
             await terminate_process(proc)
         LOG.warning(
             "AI Port on-demand snapshot for %s failed (%s)",
-            cam.device_id, redact_stream_urls(failure, stream_url=cam.stream_url),
+            cam.device_id, redact_stream_urls(failure, stream_url=source_url),
         )
         return None
 
@@ -3249,6 +4123,19 @@ class AiPortService:
 
     async def _stop_camera_pipelines(self, cam: PairedCameraState) -> None:
         cam.stopping_pipelines = True
+        async with cam.analysis_switch_lock:
+            cam.analysis_generation += 1
+        pending_tasks = {
+            task
+            for task in (cam.profile_refresh_task, cam.analysis_restore_task)
+            if task is not None and task is not asyncio.current_task() and not task.done()
+        }
+        for pending_task in pending_tasks:
+            pending_task.cancel()
+        for pending_task in pending_tasks:
+            await join_cancelled_task(pending_task)
+        cam.profile_refresh_task = None
+        cam.analysis_restore_task = None
         await self._stop_audio_vad(cam)
         task = cam.analyzer_task
         cam.analyzer_task = None
@@ -3270,6 +4157,20 @@ class AiPortService:
             fb_task.cancel()
             await join_cancelled_task(fb_task)
         await self._stop_substream_relay(cam)
+        analysis_relays = {
+            id(relay): relay
+            for relay in (
+                cam.analysis_relay,
+                cam.analysis_candidate_relay,
+                cam.analysis_fallback_relay,
+            )
+            if relay is not None
+        }
+        for relay in analysis_relays.values():
+            await relay.stop()
+        cam.analysis_relay = None
+        cam.analysis_candidate_relay = None
+        cam.analysis_fallback_relay = None
         if cam.relay is not None:
             await cam.relay.stop()
             cam.relay = None
@@ -3599,18 +4500,39 @@ class AiPortService:
         camera_clock_backoff = 1.0
         read_clock_epoch = object()
         read_clock_offset_ms = None
-        detect_fps = self.config.aiport.detect_fps
-        analyze_width = self.config.aiport.analyze_max_width
+        detect_fps = cam.analysis_detect_fps or self.config.aiport.detect_fps
+        analyze_width = cam.analysis_max_width or self.config.aiport.analyze_max_width
         snapshot_width = self.config.aiport.snapshot_max_width
         if snapshot_width <= analyze_width:
             snapshot_width = 0
 
         while self._cameras.get(cam.device_id) is cam:
+            if cam.analysis_blocked:
+                cam.analysis_status = "failed" if cam.analysis_failure else "revalidating"
+                await asyncio.sleep(0.5)
+                continue
             proc: asyncio.subprocess.Process | None = None
             snapshot_frames: AnalyzerSnapshotFrames | None = None
             hwaccel, vaapi_device = await self._analyzer_hwaccel(cam)
-            relay = self._local_flv_relay(cam)
+            relay = self._local_analysis_flv_relay(cam)
             local = relay.subscribe_local() if relay is not None else None
+            analysis_url = self._analysis_stream_url(cam)
+            selected_profile = next(
+                (
+                    item for item in cam.profile_catalog
+                    if cam.analysis_mode == "profile"
+                    and item.profile.token == cam.analysis_profile_token
+                ),
+                None,
+            )
+            source_width = (
+                (selected_profile.observed or {}).get("width")
+                or (selected_profile.profile.width if selected_profile else cam.width)
+            )
+            source_height = (
+                (selected_profile.observed or {}).get("height")
+                or (selected_profile.profile.height if selected_profile else cam.height)
+            )
             feeder = None
             frames_this_run = 0
             stderr_task = None
@@ -3628,7 +4550,7 @@ class AiPortService:
                     snapshot_frames = cam.snapshot_frames = AnalyzerSnapshotFrames()
                 args = build_analyzer_ffmpeg_args(
                     ffmpeg_path=self.config.ffmpeg_path,
-                    stream_url=cam.stream_url,
+                    stream_url=analysis_url,
                     detect_fps=detect_fps,
                     analyze_max_width=analyze_width,
                     vaapi_device=vaapi_device,
@@ -3636,8 +4558,8 @@ class AiPortService:
                     videotoolbox_format=videotoolbox_format,
                     snapshot_max_width=snapshot_width,
                     snapshot_fd=snapshot_frames.write_fd if snapshot_frames else None,
-                    stream_width=cam.width,
-                    stream_height=cam.height,
+                    stream_width=int(source_width),
+                    stream_height=int(source_height),
                     stdin_flv=local is not None,
                 )
                 if use_camera_clock and time.monotonic() >= camera_clock_retry_at:
@@ -3701,10 +4623,22 @@ class AiPortService:
                                 camera_clock_retry_at = 0.0
                                 camera_clock_backoff = 1.0
                         frames_this_run += 1
+                        cam.analysis_status = "active"
+                        cam.analysis_failure = None
+                        cam.analysis_ready_event.set()
+                        if cam.analysis_output_resolution is None:
+                            try:
+                                with Image.open(BytesIO(frame)) as image:
+                                    cam.analysis_output_resolution = (image.width, image.height)
+                                    cam.analysis_output_measured_at = datetime.now(UTC).isoformat()
+                            except (OSError, ValueError):
+                                pass
+                        cam.analysis_frame_times.append(now_mono := time.monotonic())
+                        while cam.analysis_frame_times and now_mono - cam.analysis_frame_times[0] > 60:
+                            cam.analysis_frame_times.popleft()
                         if snapshot_frames is not None:
                             snapshot_frames.advance(frames_this_run)
                         backoff = 1.0
-                        now_mono = time.monotonic()
                         cam.latest_frame = frame
                         cam.latest_frame_at = now_mono
                         cam.frames_analyzed += 1
@@ -3821,6 +4755,8 @@ class AiPortService:
                                             all_dets.append(det)
                                             await self._record_plate(cam, plate)
 
+                                cam.detections_processed += len(all_dets)
+
                                 # Tracks keep their best frame for snapshots; crop those from more pixels.
                                 if snapshot_frames is not None and all_dets:
                                     snapshot_frame = await snapshot_frames.frame(frames_this_run) or frame
@@ -3895,6 +4831,11 @@ class AiPortService:
 
             if self._cameras.get(cam.device_id) is not cam:
                 break
+            if frames_this_run == 0:
+                cam.analysis_status = "reconnecting"
+                cam.analysis_failure = "reader_disconnected"
+            if relay is not None:
+                cam.analysis_reader_restarts = max(cam.analysis_reader_restarts, relay.restarts)
             # The relay fed this hardware decoder, which produced no frame: it fell behind until
             # its queue overflowed, or it timed out while live video kept arriving. Either way the
             # network is fine. A cached GOP alone does not count: the camera's video may have stalled.

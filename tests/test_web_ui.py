@@ -539,24 +539,77 @@ async def test_onvif_profile_refresh_accepts_only_json_camera_id() -> None:
         lambda: {"aiport": {"pairedCameras": [{"deviceId": "CAM1", "profileDiscovery": {"profiles": []}}]}},
         list,
         onvif_profile_refresh=refresh_profiles,
+        management_password="fixture-dashboard-password",
+        management_trusted_proxies=["127.0.0.1/32"],
     )
     async with TestClient(TestServer(app)) as client:
+        origin = f"https://{client.make_url('/').raw_authority}"
+        origin_headers = {
+            "Origin": origin,
+            "X-Forwarded-Proto": "https",
+        }
+        unauthenticated = await client.post(
+            "/api/onvif/profiles/refresh",
+            json={"deviceId": "CAM1"},
+            headers=origin_headers,
+        )
+        assert unauthenticated.status == 401
+        login = await client.post(
+            "/api/management/session",
+            json={"password": "fixture-dashboard-password"},
+            headers=origin_headers,
+        )
+        assert login.status == 200
+        login_body = await login.json()
+        csrf_headers = {
+            **origin_headers,
+            "X-CSRF-Token": login_body["csrfToken"],
+        }
+        session_cookies = {"keystone_management": login.cookies["keystone_management"].value}
+        bad_csrf = await client.post(
+            "/api/onvif/profiles/refresh",
+            json={"deviceId": "CAM1"},
+            headers={**csrf_headers, "X-CSRF-Token": "wrong"},
+            cookies=session_cookies,
+        )
+        assert bad_csrf.status == 403
+        cross_origin = await client.post(
+            "/api/onvif/profiles/refresh",
+            json={"deviceId": "CAM1"},
+            headers={**csrf_headers, "Origin": "https://attacker.invalid"},
+            cookies=session_cookies,
+        )
+        assert cross_origin.status == 403
         wrong_type = await client.post(
             "/api/onvif/profiles/refresh",
             data='{"deviceId":"CAM1"}',
-            headers={"Content-Type": "text/plain"},
+            headers={**csrf_headers, "Content-Type": "text/plain"},
+            cookies=session_cookies,
         )
         assert wrong_type.status == 415
 
-        bad_body = await client.post("/api/onvif/profiles/refresh", json={"rtspUrl": "rtsp://user:fixture@192.0.2.10/main"})
+        bad_body = await client.post(
+            "/api/onvif/profiles/refresh",
+            json={"rtspUrl": "rtsp://user:fixture@192.0.2.10/main"},
+            headers=csrf_headers,
+            cookies=session_cookies,
+        )
         assert bad_body.status == 400
 
-        ok = await client.post("/api/onvif/profiles/refresh", json={"deviceId": "CAM1"})
+        ok = await client.post(
+            "/api/onvif/profiles/refresh",
+            json={"deviceId": "CAM1"},
+            headers=csrf_headers,
+            cookies=session_cookies,
+        )
         assert ok.status == 200
         assert await ok.json() == {"ok": True}
 
         unknown = await client.post(
-            "/api/onvif/profiles/refresh", json={"deviceId": "rtsp://user:fixture@192.0.2.10/main"}
+            "/api/onvif/profiles/refresh",
+            json={"deviceId": "rtsp://user:fixture@192.0.2.10/main"},
+            headers=csrf_headers,
+            cookies=session_cookies,
         )
         assert unknown.status == 409
         status = await client.get("/api/status")
@@ -574,4 +627,19 @@ def test_dashboard_allowed_clients_env(tmp_path, monkeypatch) -> None:
 
     monkeypatch.setenv("KEYSTONE_WEB_ALLOWED_CLIENTS", "hassio")
     with pytest.raises(ValueError, match=r"web\.allowed_clients: invalid entry"):
+        load_config(path)
+
+
+def test_dashboard_management_requires_separate_password_and_explicit_proxy(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text("web:\n  management_trusted_proxies: []\n")
+    monkeypatch.setenv("KEYSTONE_WEB_MANAGEMENT_PASSWORD", "fixture-management-password")
+    monkeypatch.setenv("KEYSTONE_WEB_MANAGEMENT_TRUSTED_PROXIES", "127.0.0.1")
+    config = load_config(path)
+    assert config.web.management_password == "fixture-management-password"
+    assert config.web.management_trusted_proxies == ["127.0.0.1/32"]
+    assert "fixture-management-password" not in repr(config.web)
+
+    monkeypatch.setenv("KEYSTONE_WEB_MANAGEMENT_PASSWORD", "short")
+    with pytest.raises(ValueError, match=r"web\.management_password must contain at least 16 characters"):
         load_config(path)

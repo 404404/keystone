@@ -254,6 +254,7 @@ export interface PairedCamera {
   vaapiActive?: boolean
   hwaccelBackend?: "vaapi" | "videotoolbox" | null
   profileDiscovery?: OnvifProfileDiscovery
+  analysisStream?: AnalysisStreamStatus
 }
 
 export interface OnvifVideoParameters {
@@ -270,6 +271,21 @@ export interface OnvifVideoParameters {
 export interface OnvifProfileOption {
   name: string
   token: string
+  discovered?: boolean
+  sourceMatched?: boolean
+  playable?: boolean
+  status?: "discovered" | "not_observed" | "incompatible" | "source_matched" | "playable" | "failed"
+  viewCompatible?: boolean | null
+  selected?: boolean
+  active?: boolean
+  playback?: {
+    status?: string
+    transport?: string
+    mediaPackets?: number | null
+    keyFrameObserved?: boolean
+    decodedFrames?: number
+    reason?: string
+  } | null
   encoding?: string
   width?: number
   height?: number
@@ -277,6 +293,64 @@ export interface OnvifProfileOption {
   bitrateKbps?: number | null
   audio?: boolean
   observed?: OnvifVideoParameters | null
+}
+
+export interface AnalysisStreamStatus {
+  schemaVersion?: number
+  deviceId?: string
+  pairingGeneration?: number
+  counterEpoch?: string
+  mode?: "follow_protect" | "profile"
+  activeAnalysisStream?: "protect_paired" | "onvif_profile" | null
+  selectedAnalysisProfile?: string | null
+  activeAnalysisProfile?: string | null
+  selectedProfileToken?: string | null
+  activeProfileToken?: string | null
+  status?: string
+  failure?: string | null
+  switchFailure?: string | null
+  readerRunning?: boolean
+  readerRestarts?: number
+  fallbackCount?: number
+  lastSwitch?: string | null
+  protectDeclared?: OnvifVideoParameters
+  observedPairedStream?: OnvifVideoParameters | null
+  profileDiscoveryStatus?: string
+  profileDiscoveryTimestamp?: string | null
+  availableProfiles?: Array<{
+    profileId?: string | null
+    name?: string
+    status?: string
+    discovered?: boolean
+    sourceMatched?: boolean
+    playable?: boolean
+    viewCompatible?: boolean | null
+    selected?: boolean
+    active?: boolean
+    declared?: OnvifVideoParameters
+    observed?: OnvifVideoParameters | null
+    observedAt?: string | null
+    playback?: OnvifProfileOption["playback"]
+  }>
+  declared?: OnvifVideoParameters
+  observed?: OnvifVideoParameters | null
+  observedAt?: string | null
+  inputResolution?: { width?: number | null; height?: number | null }
+  analysisResolution?: { width?: number | null; height?: number | null }
+  analysisResolutionMeasuredAt?: string | null
+  analysisMaxWidth?: number | null
+  analysisFpsTarget?: number | null
+  analysisFpsObserved?: number | null
+  analysisFpsWindowSeconds?: number
+  decoderBackend?: string | null
+  inferenceProvider?: string | null
+  modelReady?: boolean
+  analysisLagMs?: number
+  frameCount?: number
+  detectionCount?: number
+  eventCount?: number
+  streamMismatch?: boolean | null
+  streamMismatchFields?: Record<string, boolean> | null
 }
 
 export interface OnvifProfileDiscovery {

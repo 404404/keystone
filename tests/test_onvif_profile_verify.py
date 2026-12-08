@@ -24,7 +24,17 @@ def test_profile_report_omits_rtsp_locator_and_keeps_declared_and_observed_separ
     )
     report = profile_report(
         option,
-        {"codec": "h264", "width": 2560, "height": 1440, "fps": 19.8},
+        {
+            "tcp": {
+                "status": "playable",
+                "observed": {"codec": "h264", "width": 2560, "height": 1440, "fps": 19.8},
+                "mediaPackets": 10,
+                "keyFrameObserved": True,
+                "decodedFrames": 1,
+            },
+            "udp": {"status": "not_observed", "mediaPackets": 0, "keyFrameObserved": False, "decodedFrames": 0},
+        },
+        paired_reference=option,
     )
     encoded = json.dumps(report)
     assert "camera-user" not in encoded
@@ -32,6 +42,8 @@ def test_profile_report_omits_rtsp_locator_and_keeps_declared_and_observed_separ
     assert "rtsp://" not in encoded
     assert report["declared"]["bitrateKbps"] == 4096
     assert report["observed"]["fps"] == 19.8
+    assert report["status"] == "playable"
+    assert report["transports"]["tcp"]["keyFrameObserved"] is True
 
 
 def test_discovery_status_distinguishes_auth_rejection_from_unverified_source():
