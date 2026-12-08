@@ -479,11 +479,11 @@ def _build_rtsp_url(raw_uri: str, main_parsed: urllib.parse.ParseResult) -> str 
     effective_sub_port = parsed_port or _default_port_for_scheme(scheme)
     if effective_sub_port != effective_main_port:
         return None
-    effective_port = effective_main_port
-
     host = main_parsed.hostname
     host_fmt = f"[{host}]" if ":" in host else host
-    port_part = f":{effective_port}" if effective_port else ""
+    # Preserve Protect's paired URI form while comparing with the effective default port.
+    # This keeps omission of RTSP's default 554 stable on the Protect relay path.
+    port_part = f":{main_port}" if main_port is not None else ""
 
     if main_parsed.username is not None and main_scheme == scheme:
         # Keep credentials from Protect's paired URI only; never accept credentials from ONVIF.

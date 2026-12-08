@@ -102,6 +102,7 @@ async def test_probe_rtsp_profile_returns_bounded_video_measurements(monkeypatch
         "fps": 10.0,
         "bitrateKbps": 80.0,
         "sampleSeconds": 0.1,
+        "decodedFrames": None,
     }
 
 
