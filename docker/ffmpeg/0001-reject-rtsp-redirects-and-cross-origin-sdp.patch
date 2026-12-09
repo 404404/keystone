@@ -10,19 +10,35 @@ this patch provides a second, protocol-level boundary inside libavformat.
 
 --- a/libavformat/rtsp.c
 +++ b/libavformat/rtsp.c
-@@ -1749,3 +1749,3 @@
--static int rtsp_url_same_origin(const char *url1, const char *url2)
-+int ff_rtsp_url_same_origin(const char *url1, const char *url2)
- {
-     char proto1[128], proto2[128];
-@@ -1798,3 +1798,2 @@ int ff_rtsp_connect(AVFormatContext *s)
+@@ -1798,3 +1798,3 @@ int ff_rtsp_connect(AVFormatContext *s)
      int lower_transport_mask = 0;
 -    int redirects = 0;
++    int i;
      int default_port = RTSP_DEFAULT_PORT;
-@@ -1820,2 +1819,1 @@ int ff_rtsp_connect(AVFormatContext *s)
+@@ -1820,2 +1820,1 @@ int ff_rtsp_connect(AVFormatContext *s)
 -redirect:
      memset(&reply1, 0, sizeof(reply1));
-@@ -2071,27 +2071,7 @@ int ff_rtsp_connect(AVFormatContext *s)
+@@ -1845,4 +1844,18 @@ int ff_rtsp_connect(AVFormatContext *s)
+     if (err)
+         goto fail;
++    if (s->iformat) {
++        if (!rtsp_url_same_origin(s->url, rt->control_uri)) {
++            av_log(s, AV_LOG_ERROR, "Cross-origin SDP control URI rejected\n");
++            err = AVERROR(EACCES);
++            goto fail;
++        }
++        for (i = 0; i < rt->nb_rtsp_streams; i++) {
++            RTSPStream *rtsp_st = rt->rtsp_streams[i];
++            if (!rtsp_url_same_origin(s->url, rtsp_st->control_url)) {
++                av_log(s, AV_LOG_ERROR, "Cross-origin SDP media control URI rejected\n");
++                err = AVERROR(EACCES);
++                goto fail;
++            }
++        }
++    }
+     do {
+         int lower_transport = ff_log2_tab[lower_transport_mask &
+@@ -2071,27 +2084,7 @@ int ff_rtsp_connect(AVFormatContext *s)
      ff_rtsp_close_connections(s);
      if (reply->status_code >=300 && reply->status_code < 400 && s->iformat) {
 -        char *new_url;
@@ -52,34 +68,3 @@ this patch provides a second, protocol-level boundary inside libavformat.
      }
   fail2:
      ff_network_close();
---- a/libavformat/rtsp.h
-+++ b/libavformat/rtsp.h
-@@ -576,4 +576,5 @@ void ff_rtsp_close_streams(AVFormatContext *s);
- void ff_rtsp_close_connections(AVFormatContext *s);
- int ff_rtsp_connect(AVFormatContext *s);
-+int ff_rtsp_url_same_origin(const char *url1, const char *url2);
- int ff_rtsp_make_setup_request(AVFormatContext *s, const char *host, int port,
-                               int lower_transport, const char *real_challenge);
---- a/libavformat/rtspdec.c
-+++ b/libavformat/rtspdec.c
-@@ -610,4 +610,4 @@ int ff_rtsp_setup_input_streams(AVFormatContext *s, RTSPMessageHeader *reply)
-     RTSPState *rt = s->priv_data;
-     char cmd[MAX_URL_SIZE];
-     unsigned char *content = NULL;
--    int ret;
-+    int ret, i;
-@@ -644,3 +644,14 @@
-     av_freep(&content);
-     if (ret < 0)
-         return ret;
-+    if (!ff_rtsp_url_same_origin(s->url, rt->control_uri)) {
-+        av_log(s, AV_LOG_ERROR, "Cross-origin SDP control URI rejected\n");
-+        return AVERROR(EACCES);
-+    }
-+    for (i = 0; i < rt->nb_rtsp_streams; i++) {
-+        RTSPStream *rtsp_st = rt->rtsp_streams[i];
-+        if (!ff_rtsp_url_same_origin(s->url, rtsp_st->control_url)) {
-+            av_log(s, AV_LOG_ERROR, "Cross-origin SDP media control URI rejected\n");
-+            return AVERROR(EACCES);
-+        }
-+    }
