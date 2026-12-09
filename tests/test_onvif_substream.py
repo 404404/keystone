@@ -15,6 +15,7 @@ from aiohttp import web
 from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_flv import FlvStreamRelay, build_flv_tag
 from keystone.config import Config
+from keystone.ffmpeg_security import ProfileMediaSecurityError
 from keystone.onvif_substream import (
     _MAX_SOAP_RESPONSE_BYTES,
     OnvifProfile,
@@ -266,6 +267,55 @@ async def test_analysis_profile_selection_persists_binding_without_changing_prot
     assert "profile-main" in setting and "source-camera" in setting
     assert "fixture-secret" not in setting and "rtsp://" not in setting
     assert svc._analysis_profile_path.stat().st_mode & 0o777 == 0o600
+
+
+async def test_analysis_profile_is_not_enabled_when_media_security_check_fails(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    stream_url = "rtsp://fixture-user:fixture-secret@127.0.0.1:554/main"
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url=stream_url)
+    cam.profile_catalog = [
+        OnvifProfileStream(
+            OnvifProfile("profile-main", "H264", 1920, 1080, 25, 4096, "source-camera"),
+            stream_url,
+            matches_paired_stream=True,
+            playback={"status": "playable", "decodedFrames": 1},
+            view_compatible=True,
+        ),
+        OnvifProfileStream(
+            OnvifProfile("profile-low", "H264", 1280, 720, 15, 1024, "source-camera"),
+            "rtsp://fixture-user:fixture-secret@127.0.0.1:554/sub",
+            playback={"status": "playable", "decodedFrames": 1},
+            view_compatible=True,
+        ),
+    ]
+    svc._cameras[cam.device_id] = cam
+
+    def reject_unverified_media_tools(*_args, **_kwargs):
+        raise ProfileMediaSecurityError("synthetic fixture failure")
+
+    def unexpected_reader(*_args, **_kwargs):
+        raise AssertionError("unverified independent reader was created")
+
+    monkeypatch.setattr("keystone.aiport.verify_profile_media_tools", reject_unverified_media_tools)
+    monkeypatch.setattr(svc, "_create_analysis_relay", unexpected_reader)
+
+    try:
+        await svc.update_analysis_profile(
+            {"deviceId": cam.device_id, "profileToken": "profile-low"}
+        )
+    except ValueError as exc:
+        assert "failed security verification" in str(exc)
+    else:
+        raise AssertionError("independent profile was enabled without verified media tools")
+
+    assert cam.analysis_mode == "follow_protect"
+    assert cam.analysis_profile_token is None
+    assert cam.stream_url == stream_url
+    assert cam.analysis_relay is None
+    assert not svc._analysis_profile_path.exists()
 
 
 async def test_unplayable_analysis_candidate_keeps_previous_source_and_does_not_persist(tmp_path, monkeypatch):

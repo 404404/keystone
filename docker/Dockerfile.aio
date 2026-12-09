@@ -8,13 +8,119 @@ COPY web/ ./
 COPY src/ /build/src/
 RUN npm run build
 
+FROM python:3.12-slim-trixie AS ffmpeg-build
+ARG FFMPEG_SOURCE_VERSION=7:7.1.6-0+deb13u1
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates devscripts dpkg-dev gnupg patch \
+    && rm -rf /var/lib/apt/lists/*
+RUN cat >/etc/apt/sources.list.d/keystone-src.sources <<'EOF'
+Types: deb-src
+URIs: http://deb.debian.org/debian
+Suites: trixie trixie-updates
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+
+Types: deb-src
+URIs: http://security.debian.org/debian-security
+Suites: trixie-security
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+EOF
+RUN apt-get update \
+    && apt-get build-dep -y "ffmpeg=${FFMPEG_SOURCE_VERSION}" \
+    && apt-get source "ffmpeg=${FFMPEG_SOURCE_VERSION}" \
+    && rm -rf /var/lib/apt/lists/*
+COPY docker/ffmpeg/0001-reject-rtsp-redirects-and-cross-origin-sdp.patch /build/keystone-rtsp-hardening.patch
+RUN set -eux; \
+    source_dir="/build/ffmpeg-7.1.6"; \
+    test -d "$source_dir/debian"; \
+    patch --fuzz=0 --forward -d "$source_dir" -p1 < /build/keystone-rtsp-hardening.patch; \
+    cd "$source_dir"; \
+    DEBEMAIL=builds@keystone.invalid DEBFULLNAME='Keystone AIO build' \
+      dch --newversion "${FFMPEG_SOURCE_VERSION}+keystone1" \
+        --distribution trixie --force-distribution \
+        'Reject RTSP redirects and cross-origin SDP controls.'; \
+    DEB_BUILD_OPTIONS='noddebs parallel=2' dpkg-buildpackage -B -uc -us -j2; \
+    mkdir -p /out/packages /out/source /out/metadata; \
+    cp /build/*.deb /out/packages/; \
+    cp /build/ffmpeg_7.1.6*.dsc /build/ffmpeg_7.1.6*.orig.tar.* \
+      /build/ffmpeg_7.1.6*.debian.tar.* /out/source/; \
+    apt-get install -y --no-install-recommends \
+      /out/packages/ffmpeg_*.deb \
+      /out/packages/libavcodec61_*.deb \
+      /out/packages/libavdevice61_*.deb \
+      /out/packages/libavfilter10_*.deb \
+      /out/packages/libavformat61_*.deb \
+      /out/packages/libavutil59_*.deb \
+      /out/packages/libpostproc58_*.deb \
+      /out/packages/libswresample5_*.deb \
+      /out/packages/libswscale8_*.deb; \
+    dpkg-query -W -f='${binary:Package}=${Version}\n' | sort > /out/metadata/build-dependencies.txt; \
+    cp "$source_dir/debian/copyright" "$source_dir/debian/changelog" \
+      /out/source/; \
+    cp /build/keystone-rtsp-hardening.patch /out/source/
+RUN python3 - <<'PY'
+import glob
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+def output(*args):
+    return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT).strip()
+
+ffmpeg = Path(output("sh", "-c", "command -v ffmpeg")).resolve(strict=True)
+ffprobe = Path(output("sh", "-c", "command -v ffprobe")).resolve(strict=True)
+libavformat_line = next(
+    line for line in output("ldconfig", "-p").splitlines()
+    if "libavformat.so.61 " in line
+)
+libavformat = Path(libavformat_line.split("=>", 1)[1].strip()).resolve(strict=True)
+source_files = [Path(name) for name in glob.glob("/out/source/ffmpeg_7.1.6*")]
+manifest = {
+    "schema": 1,
+    "source_package": "ffmpeg",
+    "source_version": "7:7.1.6-0+deb13u1",
+    "built_package_version": "7:7.1.6-0+deb13u1+keystone1",
+    "source_files_sha256": {path.name: sha256(path) for path in source_files},
+    "patch_sha256": sha256(Path("/out/source/keystone-rtsp-hardening.patch")),
+    "patch_policy": ["reject_all_rtsp_redirects", "reject_cross_origin_sdp_control"],
+    "rtsp_redirect_policy": "reject",
+    "build_config": output("ffmpeg", "-hide_banner", "-buildconf"),
+    "ffmpeg_version": output("ffmpeg", "-hide_banner", "-version").splitlines()[0],
+    "ffprobe_version": output("ffprobe", "-hide_banner", "-version").splitlines()[0],
+    "ffmpeg_path": str(ffmpeg),
+    "ffprobe_path": str(ffprobe),
+    "libavformat_path": str(libavformat),
+    "runtime_sha256": {
+        "ffmpeg": sha256(ffmpeg),
+        "ffprobe": sha256(ffprobe),
+        "libavformat": sha256(libavformat),
+    },
+    "security_assessment": {
+        "CVE-2026-107698": "Debian source package fixed; Keystone rejects all RTSP redirects",
+        "CVE-2026-107696": "Debian Trixie package remains affected; Keystone redirect rejection prevents the vulnerable follow loop",
+    },
+}
+Path("/out/metadata/ffmpeg-build.json").write_text(
+    json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+)
+PY
+
 FROM python:3.12-slim-trixie AS runtime
 
 # The entrypoint creates the database cluster in /data, not the package at build time.
 RUN mkdir -p /etc/postgresql-common/createcluster.d \
     && echo "create_main_cluster = false" >/etc/postgresql-common/createcluster.d/keystone.conf \
     && apt-get update && apt-get install -y --no-install-recommends \
-        ffmpeg \
         mesa-va-drivers \
         ca-certificates \
         libcap2-bin \
@@ -27,10 +133,73 @@ RUN mkdir -p /etc/postgresql-common/createcluster.d \
     && useradd --system --uid 10001 --gid keystone --home-dir /data/state --no-create-home --shell /usr/sbin/nologin keystone \
     && setcap 'cap_net_bind_service=+ep' "$(readlink -f "$(command -v python3)")"
 
+COPY --from=ffmpeg-build /out/packages/ /tmp/ffmpeg-packages/
+COPY --from=ffmpeg-build /out/metadata/ffmpeg-build.json /usr/share/keystone/ffmpeg-build.json
+COPY --from=ffmpeg-build /out/metadata/build-dependencies.txt /usr/share/doc/keystone/ffmpeg-build-dependencies.txt
+COPY --from=ffmpeg-build /out/source/ /usr/share/doc/keystone/ffmpeg-source/
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        /tmp/ffmpeg-packages/ffmpeg_*.deb \
+        /tmp/ffmpeg-packages/libavcodec61_*.deb \
+        /tmp/ffmpeg-packages/libavdevice61_*.deb \
+        /tmp/ffmpeg-packages/libavfilter10_*.deb \
+        /tmp/ffmpeg-packages/libavformat61_*.deb \
+        /tmp/ffmpeg-packages/libavutil59_*.deb \
+        /tmp/ffmpeg-packages/libpostproc58_*.deb \
+        /tmp/ffmpeg-packages/libswresample5_*.deb \
+        /tmp/ffmpeg-packages/libswscale8_*.deb \
+    && rm -rf /tmp/ffmpeg-packages /var/lib/apt/lists/*
+RUN python3 - <<'PY'
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+manifest_path = Path("/usr/share/keystone/ffmpeg-build.json")
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+libraries = {}
+for executable in (Path("/usr/bin/ffmpeg"), Path("/usr/bin/ffprobe")):
+    result = subprocess.run(
+        ["ldd", str(executable)], check=True, capture_output=True, text=True
+    )
+    for line in result.stdout.splitlines():
+        if "not found" in line:
+            raise SystemExit("Unresolved FFmpeg runtime dependency")
+        if "=>" in line:
+            target = line.split("=>", 1)[1].strip().split(" ", 1)[0]
+        elif line.lstrip().startswith("/"):
+            target = line.split("(", 1)[0].strip()
+        else:
+            continue
+        path = Path(target).resolve(strict=True)
+        libraries[str(path)] = sha256(path)
+
+ffmpeg = Path("/usr/bin/ffmpeg").resolve(strict=True)
+ffprobe = Path("/usr/bin/ffprobe").resolve(strict=True)
+libavformat = Path(str(manifest["libavformat_path"])).resolve(strict=True)
+manifest["ffmpeg_path"] = str(ffmpeg)
+manifest["ffprobe_path"] = str(ffprobe)
+manifest["libavformat_path"] = str(libavformat)
+manifest["runtime_sha256"] = {
+    "ffmpeg": sha256(ffmpeg),
+    "ffprobe": sha256(ffprobe),
+    "libavformat": sha256(libavformat),
+}
+manifest["runtime_libraries_sha256"] = dict(sorted(libraries.items()))
+manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+PY
+
 WORKDIR /app
 COPY pyproject.toml LICENSE NOTICE README.md config.example.yaml ./
 COPY src/ ./src/
-COPY scripts/onvif_profile_verify.py ./scripts/
+COPY scripts/onvif_profile_verify.py scripts/rtsp_safety_smoke.py ./scripts/
 COPY --from=dashboard-build /build/src/keystone/ui/ ./src/keystone/ui/
 COPY docker/init-protect-db.sql docker/aio-entrypoint.sh ./docker/
 

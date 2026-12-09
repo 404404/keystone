@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""Isolated protocol-level RTSP safety qualification for the built AIO image."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import socket
+import socketserver
+import struct
+import subprocess
+import threading
+import time
+
+from keystone.aiport_flv import FlvStreamRelay
+from keystone.aiport_profile_probe import probe_paired_relay, verify_rtsp_profile_transport
+from keystone.ffmpeg_security import profile_media_environment, verify_profile_media_tools
+
+_FIXTURE_USER = "synthetic-user"
+_FIXTURE_PASSWORD = "synthetic-password"
+_KEYFRAME_COUNT = 5
+_FRAME_NALS: list[bytes] = []
+
+
+def _frame_nals(ffmpeg: str) -> list[bytes]:
+    result = subprocess.run(
+        [
+            ffmpeg,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=64x64:r=1",
+            "-frames:v",
+            "1",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-x264-params",
+            "keyint=1:repeat-headers=1",
+            "-f",
+            "h264",
+            "pipe:1",
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+        env=profile_media_environment(),
+    ).stdout
+    starts: list[tuple[int, int]] = []
+    index = 0
+    while index < len(result) - 3:
+        if result[index : index + 4] == b"\x00\x00\x00\x01":
+            starts.append((index, 4))
+            index += 4
+        elif result[index : index + 3] == b"\x00\x00\x01":
+            starts.append((index, 3))
+            index += 3
+        else:
+            index += 1
+    nals = [
+        result[start + size : starts[pos + 1][0] if pos + 1 < len(starts) else len(result)]
+        for pos, (start, size) in enumerate(starts)
+    ]
+    nals = [nal.rstrip(b"\x00") for nal in nals if nal]
+    if not any(nal[0] & 0x1F == 7 for nal in nals):
+        raise RuntimeError("synthetic encoder did not produce an SPS")
+    if not any(nal[0] & 0x1F == 8 for nal in nals):
+        raise RuntimeError("synthetic encoder did not produce a PPS")
+    if not any(nal[0] & 0x1F == 5 for nal in nals):
+        raise RuntimeError("synthetic encoder did not produce an IDR frame")
+    return nals
+
+
+def _rtp_payloads(nal: bytes) -> list[bytes]:
+    if len(nal) <= 1100:
+        return [nal]
+    nal_header = nal[0]
+    indicator = (nal_header & 0xE0) | 28
+    nal_type = nal_header & 0x1F
+    payloads = []
+    body = nal[1:]
+    for offset in range(0, len(body), 1098):
+        fragment = body[offset : offset + 1098]
+        start = 0x80 if offset == 0 else 0
+        end = 0x40 if offset + len(fragment) >= len(body) else 0
+        payloads.append(bytes((indicator, start | end | nal_type)) + fragment)
+    return payloads
+
+
+def _rtp_packets(nals: list[bytes]) -> list[bytes]:
+    packets: list[bytes] = []
+    sequence = 1
+    for frame_index in range(_KEYFRAME_COUNT):
+        frame_payloads = [payload for nal in nals for payload in _rtp_payloads(nal)]
+        for index, payload in enumerate(frame_payloads):
+            marker = 0x80 if index == len(frame_payloads) - 1 else 0
+            rtp_header = struct.pack(
+                "!BBHII", 0x80, marker | 96, sequence, frame_index * 90000, 0x4B53544E
+            )
+            rtp = rtp_header + payload
+            packets.append(b"$\x00" + struct.pack("!H", len(rtp)) + rtp)
+            sequence = (sequence + 1) & 0xFFFF
+    return packets
+
+
+class _CanaryHandler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        canary: _Canary = self.server.fixture  # type: ignore[attr-defined]
+        canary.tcp_connections += 1
+        self.request.settimeout(0.4)
+        with contextlib.suppress(TimeoutError, OSError):
+            request = self.request.recv(8192)
+            if request:
+                canary.tcp_requests += 1
+                canary.credentials_seen |= b"Authorization:" in request
+
+
+class _Canary(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _CanaryHandler)
+        self.fixture = self
+        self.tcp_connections = 0
+        self.tcp_requests = 0
+        self.credentials_seen = False
+        self.port = int(self.server_address[1])
+        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.udp.bind(("127.0.0.1", self.port))
+        self.udp.settimeout(0.1)
+        self.udp_packets = 0
+        self._udp_stop = threading.Event()
+        self._tcp_thread = threading.Thread(target=self.serve_forever, daemon=True)
+        self._udp_thread = threading.Thread(target=self._read_udp, daemon=True)
+        self._tcp_thread.start()
+        self._udp_thread.start()
+
+    def _read_udp(self) -> None:
+        while not self._udp_stop.is_set():
+            try:
+                self.udp.recvfrom(65535)
+                self.udp_packets += 1
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+
+    def close(self) -> None:
+        self._udp_stop.set()
+        self.shutdown()
+        self.server_close()
+        self.udp.close()
+        self._tcp_thread.join(timeout=1)
+        self._udp_thread.join(timeout=1)
+
+    def assert_unused(self) -> None:
+        if self.tcp_connections or self.tcp_requests or self.udp_packets or self.credentials_seen:
+            raise AssertionError("RTSP safety canary received an unexpected network action")
+
+
+class _RTSPHandler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        fixture: _RTSPFixture = self.server.fixture  # type: ignore[attr-defined]
+        fixture.connections += 1
+        self.request.settimeout(2.0)
+        buffer = bytearray()
+        authenticated = False
+        while True:
+            while b"\r\n\r\n" not in buffer:
+                try:
+                    chunk = self.request.recv(8192)
+                except (TimeoutError, OSError):
+                    return
+                if not chunk:
+                    return
+                buffer.extend(chunk)
+                if len(buffer) > 65536:
+                    return
+            end = buffer.index(b"\r\n\r\n") + 4
+            raw, remainder = bytes(buffer[:end]), buffer[end:]
+            buffer = bytearray(remainder)
+            lines = raw.decode("latin-1").split("\r\n")
+            request_line = lines[0].split(" ", 2)
+            if len(request_line) != 3:
+                return
+            method, uri, _ = request_line
+            headers = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    key, value = line.split(":", 1)
+                    headers[key.lower().strip()] = value.strip()
+            fixture.requests += 1
+
+            if fixture.require_auth and not authenticated:
+                auth = headers.get("authorization", "")
+                if not auth.startswith("Digest ") or f'username="{_FIXTURE_USER}"' not in auth:
+                    self._reply(headers, 401, "Unauthorized", extra=(
+                        'WWW-Authenticate: Digest realm="keystone-local-fixture", '
+                        'nonce="local-fixture-nonce", qop="auth"\r\n'
+                    ))
+                    continue
+                authenticated = True
+
+            if fixture.mode in {"redirect", "loop"}:
+                target = fixture.redirect_target if fixture.mode == "redirect" else fixture.url
+                fixture.redirect_responses += 1
+                self._reply(headers, 302, "Moved Temporarily", extra=f"Location: {target}\r\n")
+                return
+
+            if method == "OPTIONS":
+                self._reply(headers, 200, "OK", extra="Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n")
+            elif method == "DESCRIBE":
+                if fixture.mode == "sdp-control":
+                    control = f"rtsp://127.0.0.1:{fixture.canary.port}/foreign/control"
+                    media_port = fixture.canary.port
+                else:
+                    control = "trackID=0"
+                    media_port = 9
+                sdp = (
+                    "v=0\r\n"
+                    "o=- 0 0 IN IP4 127.0.0.1\r\n"
+                    "s=Keystone isolated RTSP fixture\r\n"
+                    "c=IN IP4 127.0.0.1\r\n"
+                    "t=0 0\r\n"
+                    f"m=video {media_port} RTP/AVP 96\r\n"
+                    "a=rtpmap:96 H264/90000\r\n"
+                    f"a=fmtp:96 packetization-mode=1;sprop-parameter-sets={fixture.sprop}\r\n"
+                    f"a=control:{control}\r\n"
+                ).encode()
+                self._reply(
+                    headers,
+                    200,
+                    "OK",
+                    body=sdp,
+                    extra=f"Content-Base: {fixture.base_url}/\r\nContent-Type: application/sdp\r\n",
+                )
+            elif method == "SETUP":
+                transport = headers.get("transport", "RTP/AVP/TCP;unicast;interleaved=0-1")
+                if "TCP" not in transport.upper():
+                    fixture.non_tcp_setup = True
+                self._reply(
+                    headers,
+                    200,
+                    "OK",
+                    extra=(
+                        f"Transport: {transport}\r\n"
+                        "Session: keystone-local-fixture\r\n"
+                    ),
+                )
+            elif method == "PLAY":
+                self._reply(headers, 200, "OK", extra="Session: keystone-local-fixture\r\n")
+                if fixture.mode == "normal":
+                    try:
+                        for packet in fixture.packets:
+                            self.request.sendall(packet)
+                            time.sleep(0.01)
+                    except OSError:
+                        pass
+                return
+            elif method == "TEARDOWN":
+                self._reply(headers, 200, "OK")
+                return
+            else:
+                self._reply(headers, 501, "Not Implemented")
+
+    def _reply(
+        self,
+        headers: dict[str, str],
+        code: int,
+        phrase: str,
+        *,
+        body: bytes = b"",
+        extra: str = "",
+    ) -> None:
+        cseq = headers.get("cseq", "1")
+        response = (
+            f"RTSP/1.0 {code} {phrase}\r\nCSeq: {cseq}\r\n"
+            f"{extra}Content-Length: {len(body)}\r\n\r\n"
+        ).encode("latin-1") + body
+        self.request.sendall(response)
+
+
+class _RTSPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class _RTSPFixture:
+    def __init__(self, mode: str, nals: list[bytes], canary: _Canary) -> None:
+        self.mode = mode
+        self.canary = canary
+        self.require_auth = True
+        self.requests = 0
+        self.connections = 0
+        self.redirect_responses = 0
+        self.non_tcp_setup = False
+        self.packets = _rtp_packets(nals)
+        sps = next(nal for nal in nals if nal[0] & 0x1F == 7)
+        pps = next(nal for nal in nals if nal[0] & 0x1F == 8)
+        self.sprop = f"{base64.b64encode(sps).decode()},{base64.b64encode(pps).decode()}"
+        self.server = _RTSPServer(("127.0.0.1", 0), _RTSPHandler)
+        self.server.fixture = self  # type: ignore[attr-defined]
+        self.port = int(self.server.server_address[1])
+        self.base_url = f"rtsp://127.0.0.1:{self.port}/fixture"
+        self.url = f"rtsp://{_FIXTURE_USER}:{_FIXTURE_PASSWORD}@127.0.0.1:{self.port}/fixture"
+        self.redirect_target = f"rtsp://127.0.0.1:{canary.port}/redirect-target"
+        self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self._thread.join(timeout=1)
+
+
+def _direct_ffmpeg_redirect_test(ffmpeg: str, url: str) -> None:
+    command = [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "rtsp,tcp,tls",
+        "-rtsp_transport",
+        "tcp",
+        "-rw_timeout",
+        "2000000",
+        "-i",
+        url,
+        "-frames:v",
+        "1",
+        "-f",
+        "null",
+        "-",
+    ]
+    result = subprocess.run(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=4,
+        env=profile_media_environment(),
+        check=False,
+    )
+    if result.returncode == 0:
+        raise AssertionError("FFmpeg accepted an RTSP redirect")
+
+
+async def _assert_redirect_blocked(ffmpeg: str, ffprobe: str, *, loop: bool = False) -> None:
+    canary = _Canary()
+    fixture = _RTSPFixture("loop" if loop else "redirect", _FRAME_NALS, canary)
+    try:
+        started = time.monotonic()
+        connections_before = fixture.connections
+        redirects_before = fixture.redirect_responses
+        report = await verify_rtsp_profile_transport(
+            ffprobe, ffmpeg, fixture.url, transport="tcp", timeout=4.0
+        )
+        elapsed = time.monotonic() - started
+        if report.get("status") != "incompatible" or not report.get("redirectRejected"):
+            raise AssertionError("FFprobe did not reject an RTSP redirect")
+        if elapsed > 3.5:
+            raise AssertionError("RTSP redirect loop did not terminate within the safety budget")
+        if fixture.connections - connections_before != 1:
+            raise AssertionError("FFprobe opened more than one RTSP session for one redirect")
+        if fixture.redirect_responses - redirects_before != 1:
+            raise AssertionError("FFprobe did not stop at the first RTSP redirect")
+        canary.assert_unused()
+
+        connections_before = fixture.connections
+        redirects_before = fixture.redirect_responses
+        _direct_ffmpeg_redirect_test(ffmpeg, fixture.url)
+        if fixture.connections - connections_before != 1:
+            raise AssertionError("FFmpeg opened more than one RTSP session for one redirect")
+        if fixture.redirect_responses - redirects_before != 1:
+            raise AssertionError("FFmpeg did not stop at the first RTSP redirect")
+        canary.assert_unused()
+
+        relay = FlvStreamRelay(
+            ffmpeg_path=ffmpeg,
+            device_id="SYNTHETIC-RTSP-SAFETY",
+            rtsp_url=fixture.url,
+            include_audio=False,
+            hardened_profile=True,
+            max_consecutive_failures=1,
+            local_consumers_wanted=lambda: True,
+        )
+        relay.start()
+        try:
+            deadline = asyncio.get_running_loop().time() + 3.0
+            while not relay.unavailable and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.02)
+            if not relay.unavailable:
+                raise AssertionError("continuous analyzer reader did not fail closed on redirect")
+        finally:
+            await relay.stop()
+        if fixture.connections - connections_before != 1:
+            raise AssertionError("continuous analyzer reader retried after the rejected redirect")
+        if fixture.redirect_responses - redirects_before != 1:
+            raise AssertionError("continuous analyzer reader did not stop at the first redirect")
+        canary.assert_unused()
+    finally:
+        fixture.close()
+        canary.close()
+
+
+async def _assert_sdp_target_blocked(ffmpeg: str, ffprobe: str) -> None:
+    canary = _Canary()
+    fixture = _RTSPFixture("sdp-control", _FRAME_NALS, canary)
+    try:
+        report = await verify_rtsp_profile_transport(
+            ffprobe, ffmpeg, fixture.url, transport="tcp", timeout=4.0
+        )
+        if report.get("status") != "incompatible" or not report.get("redirectRejected"):
+            raise AssertionError("cross-origin SDP control target was not rejected")
+        if fixture.requests < 2:
+            raise AssertionError("source did not complete RTSP OPTIONS and DESCRIBE")
+        if fixture.non_tcp_setup:
+            raise AssertionError("RTSP client attempted a non-TCP media transport")
+        canary.assert_unused()
+    finally:
+        fixture.close()
+        canary.close()
+
+
+async def _assert_same_source_playable(ffmpeg: str, ffprobe: str) -> None:
+    canary = _Canary()
+    fixture = _RTSPFixture("normal", _FRAME_NALS, canary)
+    try:
+        report = await verify_rtsp_profile_transport(
+            ffprobe, ffmpeg, fixture.url, transport="tcp", timeout=10.0
+        )
+        if (
+            report.get("status") != "playable"
+            or not report.get("rtspNegotiated")
+            or not report.get("mediaPackets")
+            or not report.get("keyFrameObserved")
+            or report.get("decodedFrames", 0) < 1
+        ):
+            raise AssertionError("same-source synthetic RTSP stream did not decode")
+        if fixture.non_tcp_setup:
+            raise AssertionError("RTSP client attempted a non-TCP media transport")
+        if not fixture.requests:
+            raise AssertionError("RTSP client made no source request")
+        canary.assert_unused()
+
+        relay = FlvStreamRelay(
+            ffmpeg_path=ffmpeg,
+            device_id="SYNTHETIC-RTSP-PLAYABLE",
+            rtsp_url=fixture.url,
+            include_audio=False,
+            hardened_profile=True,
+            max_consecutive_failures=1,
+            local_consumers_wanted=lambda: True,
+        )
+        relay.start()
+        try:
+            observed = await probe_paired_relay(ffprobe, relay, timeout=7.0)
+            if not observed or not observed.get("decodedFrames"):
+                raise AssertionError("independent analyzer relay did not decode the same-source stream")
+        finally:
+            await relay.stop()
+        canary.assert_unused()
+    finally:
+        fixture.close()
+        canary.close()
+
+
+async def main() -> None:
+    manifest = verify_profile_media_tools("/usr/bin/ffmpeg", ffprobe_path="/usr/bin/ffprobe")
+    if manifest.get("rtsp_redirect_policy") != "reject":
+        raise AssertionError("AIO FFmpeg manifest does not require redirect rejection")
+    global _FRAME_NALS
+    _FRAME_NALS = _frame_nals("/usr/bin/ffmpeg")
+    await _assert_same_source_playable("/usr/bin/ffmpeg", "/usr/bin/ffprobe")
+    await _assert_redirect_blocked("/usr/bin/ffmpeg", "/usr/bin/ffprobe")
+    await _assert_redirect_blocked("/usr/bin/ffmpeg", "/usr/bin/ffprobe", loop=True)
+    await _assert_sdp_target_blocked("/usr/bin/ffmpeg", "/usr/bin/ffprobe")
+    print("RTSP_SAFETY_REGRESSION_OK", flush=True)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -13,11 +13,23 @@ from pathlib import Path
 from typing import Any
 
 from .aiport_flv import FlvStreamRelay
+from .ffmpeg_security import (
+    ProfileMediaSecurityError,
+    profile_media_environment,
+    validate_profile_rtsp_url,
+    verify_profile_media_tools,
+)
 
 _MAX_PROBE_OUTPUT_BYTES = 256 * 1024
 _MAX_PROBE_STDERR_BYTES = 64 * 1024
 _PROBE_INTERVAL_SECONDS = 2
-_REDIRECT_RE = re.compile(rb"\bStatus\s+3\d\d:\s+Redirecting to\s+")
+# This only classifies diagnostics. The AIO's patched libavformat rejects the
+# response before following it; stderr inspection is not a security control.
+_REDIRECT_RE = re.compile(
+    rb"\bStatus\s+3\d\d:\s+Redirecting to\s+|"
+    rb"RTSP redirects are disabled by Keystone|"
+    rb"Cross-origin SDP (?:media )?control URI rejected"
+)
 
 
 class ProfileRefreshCoolingDown(Exception):
@@ -144,6 +156,7 @@ async def _run_probe_command(
     args: list[str],
     *,
     timeout: float,
+    env: dict[str, str] | None = None,
 ) -> tuple[int | None, bytes, bool, str]:
     """Run one bounded media command; never return or log stderr/RTSP diagnostics."""
     process: asyncio.subprocess.Process | None = None
@@ -157,6 +170,7 @@ async def _run_probe_command(
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **({"env": env} if env is not None else {}),
             start_new_session=os.name == "posix",
         )
         assert process.stdout is not None and process.stderr is not None
@@ -285,6 +299,10 @@ async def probe_rtsp_profile(
     """Sample one profile over TCP and reject RTSP redirects without logging diagnostics."""
     if not 0 < timeout <= 20:
         raise ValueError("RTSP probe timeout must be between 0 and 20 seconds")
+    validate_profile_rtsp_url(rtsp_url)
+    verify_profile_media_tools(
+        str(Path(ffprobe_path).with_name("ffmpeg")), ffprobe_path=ffprobe_path
+    )
     return await _probe_rtsp_metadata(
         ffprobe_path, rtsp_url, transport="tcp", timeout=timeout
     )
@@ -297,12 +315,15 @@ async def _probe_rtsp_metadata(
     transport: str,
     timeout: float,
 ) -> dict[str, Any] | None:
+    if transport != "tcp":
+        raise ValueError("Independent profile probes require RTSP over TCP")
+    validate_profile_rtsp_url(rtsp_url)
     args = [
         "-hide_banner",
         "-v",
         "info",
         "-protocol_whitelist",
-        "rtsp,tcp,udp,crypto",
+        "rtsp,tcp,tls",
         "-max_alloc",
         "67108864",
         "-threads",
@@ -328,7 +349,7 @@ async def _probe_rtsp_metadata(
         rtsp_url,
     ]
     returncode, output, redirected, status = await _run_probe_command(
-        ffprobe_path, args, timeout=timeout
+        ffprobe_path, args, timeout=timeout, env=profile_media_environment()
     )
     if status != "completed" or redirected or returncode != 0:
         return None
@@ -348,10 +369,25 @@ async def verify_rtsp_profile_transport(
     FFmpeg diagnostics are consumed only in memory. Any redirect is rejected, and the report
     contains no URL, host, credential, stderr or authentication response.
     """
-    if transport not in {"tcp", "udp"}:
-        raise ValueError("RTSP transport must be tcp or udp")
+    if transport != "tcp":
+        raise ValueError("Independent profile verification requires RTSP over TCP")
     if not 0 < timeout <= 20:
         raise ValueError("RTSP probe timeout must be between 0 and 20 seconds")
+    try:
+        validate_profile_rtsp_url(rtsp_url)
+        verify_profile_media_tools(ffmpeg_path, ffprobe_path=ffprobe_path)
+    except ProfileMediaSecurityError:
+        return {
+            "transport": transport,
+            "status": "failed",
+            "rtspNegotiated": False,
+            "mediaPackets": 0,
+            "keyFrameObserved": False,
+            "decodedFrames": 0,
+            "observed": None,
+            "redirectRejected": False,
+            "reason": "media_tool_or_source_unverified",
+        }
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     probe_timeout = max(1.0, timeout * 0.6)
@@ -360,7 +396,7 @@ async def verify_rtsp_profile_transport(
         "-v",
         "info",
         "-protocol_whitelist",
-        "rtsp,tcp,udp,crypto",
+        "rtsp,tcp,tls",
         "-max_alloc",
         "67108864",
         "-threads",
@@ -387,7 +423,7 @@ async def verify_rtsp_profile_transport(
         rtsp_url,
     ]
     returncode, output, redirected, probe_status = await _run_probe_command(
-        ffprobe_path, args, timeout=probe_timeout
+        ffprobe_path, args, timeout=probe_timeout, env=profile_media_environment()
     )
     result: dict[str, Any] = {
         "transport": transport,
@@ -450,7 +486,7 @@ async def verify_rtsp_profile_transport(
         "-v",
         "info",
         "-protocol_whitelist",
-        "rtsp,tcp,udp,crypto",
+        "rtsp,tcp,tls",
         "-max_alloc",
         "67108864",
         "-rtsp_transport",
@@ -473,7 +509,7 @@ async def verify_rtsp_profile_transport(
         "-",
     ]
     decode_code, progress, decode_redirect, decode_status = await _run_probe_command(
-        ffmpeg_path, decode_args, timeout=decode_timeout
+        ffmpeg_path, decode_args, timeout=decode_timeout, env=profile_media_environment()
     )
     result["redirectRejected"] = result["redirectRejected"] or decode_redirect
     if decode_redirect:

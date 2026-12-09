@@ -31,8 +31,7 @@ def test_profile_report_omits_rtsp_locator_and_keeps_declared_and_observed_separ
                 "mediaPackets": 10,
                 "keyFrameObserved": True,
                 "decodedFrames": 1,
-            },
-            "udp": {"status": "not_observed", "mediaPackets": 0, "keyFrameObserved": False, "decodedFrames": 0},
+            }
         },
         paired_reference=option,
     )

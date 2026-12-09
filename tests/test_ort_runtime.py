@@ -1431,6 +1431,39 @@ def test_analyzer_ffmpeg_caps_decoder_filter_and_encoder_threads(extra):
         assert outputs[start - 2 : start] == ["-threads", "1"]
 
 
+def test_direct_analysis_profile_reader_uses_tcp_only_without_changing_default_args():
+    common = {
+        "ffmpeg_path": "/usr/bin/ffmpeg",
+        "stream_url": "rtsp://192.0.2.10/stream",
+        "detect_fps": 1.0,
+        "analyze_max_width": 960,
+    }
+
+    default_args = build_analyzer_ffmpeg_args(**common)
+    profile_args = build_analyzer_ffmpeg_args(**common, restrict_rtsp_input=True)
+
+    assert "-protocol_whitelist" not in default_args
+    assert profile_args[profile_args.index("-rtsp_transport") + 1] == "tcp"
+    whitelist = profile_args.index("-protocol_whitelist")
+    assert profile_args[whitelist + 1] == "rtsp,tcp,tls"
+    assert profile_args.index("-protocol_whitelist") < profile_args.index("-i")
+
+
+def test_direct_analysis_profile_protocol_options_are_omitted_for_local_flv_pipe():
+    args = build_analyzer_ffmpeg_args(
+        ffmpeg_path="/usr/bin/ffmpeg",
+        stream_url="rtsp://192.0.2.10/stream",
+        detect_fps=1.0,
+        analyze_max_width=960,
+        stdin_flv=True,
+        restrict_rtsp_input=True,
+    )
+
+    assert "-rtsp_transport" not in args
+    assert "-protocol_whitelist" not in args
+    assert args[args.index("-i") + 1] == "pipe:0"
+
+
 @pytest.mark.parametrize(
     ("width", "height", "threads"),
     [(1280, 720, "2"), (1920, 1080, "2"), (1920, 1088, "2"), (2560, 1440, "4"), (3840, 2160, "4")],

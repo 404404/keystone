@@ -17,6 +17,7 @@ from typing import BinaryIO
 from urllib.parse import parse_qs, urlsplit
 
 from .aiport_camera_clock import CameraClock
+from .ffmpeg_security import profile_media_environment
 from .tls import cert_fingerprint_sha256, normalize_fingerprint
 
 LOG = logging.getLogger(__name__)
@@ -489,11 +490,13 @@ class FlvStreamRelay:
         clock_offset_ms: Callable[[], int] | None = None,
         camera_clock: bool = False,
         local_consumers_wanted: Callable[[], bool] | None = None,
+        hardened_profile: bool = False,
         vaapi_transcode: VaapiTranscode | None = None,
         max_consecutive_failures: int = 0,
         on_unavailable: Callable[[], None] | None = None,
     ) -> None:
         self.ffmpeg_path = ffmpeg_path
+        self._hardened_profile = hardened_profile
         self._vaapi_transcode = vaapi_transcode
         self.transcoding = False
         self._transcode_verified = False  # True once a re-encoded stream has reached Protect
@@ -1251,6 +1254,7 @@ class FlvStreamRelay:
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **({"env": profile_media_environment()} if self._hardened_profile else {}),
             **({"pass_fds": (probe_write.fileno(),)} if probe_write is not None else {}),
         )
         self._proc = proc

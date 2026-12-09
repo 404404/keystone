@@ -90,6 +90,9 @@ async def test_probe_rtsp_profile_returns_bounded_video_measurements(monkeypatch
         return FakeProcess()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
+    monkeypatch.setattr(
+        "keystone.aiport_profile_probe.verify_profile_media_tools", lambda *_args, **_kwargs: {}
+    )
     observed = await probe_rtsp_profile(
         "/usr/bin/ffprobe",
         "rtsp://user:secret@192.0.2.10/profile2",
@@ -124,11 +127,14 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
         return 0, b"frame=1\nprogress=end\n", False, "completed"
 
     monkeypatch.setattr("keystone.aiport_profile_probe._run_probe_command", run)
+    monkeypatch.setattr(
+        "keystone.aiport_profile_probe.verify_profile_media_tools", lambda *_args, **_kwargs: {}
+    )
     report = await verify_rtsp_profile_transport(
         "/usr/bin/ffprobe",
         "/usr/bin/ffmpeg",
         "rtsp://fixture-user:fixture-password@192.0.2.10/sub",
-        transport="udp",
+        transport="tcp",
         timeout=20,
     )
 
@@ -140,7 +146,7 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
     assert report["mediaPackets"] == 2
     assert report["keyFrameObserved"] is True
     assert report["decodedFrames"] == 1
-    assert seen[0][0] == seen[1][0] == "udp"
+    assert seen[0][0] == seen[1][0] == "tcp"
     assert all(0 < timeout <= 20 for _, timeout in seen)
 
 
@@ -149,6 +155,9 @@ async def test_transport_verification_rejects_redirect_and_overlong_budget(monke
         return 1, b"", True, "redirect_rejected"
 
     monkeypatch.setattr("keystone.aiport_profile_probe._run_probe_command", redirected)
+    monkeypatch.setattr(
+        "keystone.aiport_profile_probe.verify_profile_media_tools", lambda *_args, **_kwargs: {}
+    )
     report = await verify_rtsp_profile_transport(
         "/usr/bin/ffprobe", "/usr/bin/ffmpeg", "rtsp://fixture@192.0.2.10/sub",
         transport="tcp", timeout=20,
@@ -165,3 +174,30 @@ async def test_transport_verification_rejects_redirect_and_overlong_budget(monke
         assert "20 seconds" in str(exc)
     else:
         raise AssertionError("probe accepted a duration above the 20-second cap")
+
+
+async def test_independent_profile_probe_rejects_dns_before_subprocess(monkeypatch):
+    async def unexpected_subprocess(*_args, **_kwargs):
+        raise AssertionError("DNS hostname reached FFprobe")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", unexpected_subprocess)
+    try:
+        await probe_rtsp_profile("/usr/bin/ffprobe", "rtsp://camera.example/stream")
+    except ValueError as exc:
+        assert "source_not_allowed" in str(exc)
+    else:
+        raise AssertionError("independent profile accepted a DNS hostname")
+
+
+async def test_independent_profile_verification_rejects_udp():
+    try:
+        await verify_rtsp_profile_transport(
+            "/usr/bin/ffprobe",
+            "/usr/bin/ffmpeg",
+            "rtsp://192.0.2.10/sub",
+            transport="udp",
+        )
+    except ValueError as exc:
+        assert "TCP" in str(exc)
+    else:
+        raise AssertionError("independent profile verification accepted UDP")

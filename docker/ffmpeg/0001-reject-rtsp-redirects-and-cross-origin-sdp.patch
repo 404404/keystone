@@ -1,0 +1,85 @@
+Description: Reject RTSP redirects and cross-origin SDP control targets
+Author: Keystone maintainers
+Forwarded: not-needed
+Last-Update: 2026-12-09
+
+Reject every RTSP 3xx response before its Location can be opened. Also reject
+absolute control URIs from SDP that would change the RTSP origin. Keystone's
+independent-profile path uses TCP interleaving and numeric source addresses;
+this patch provides a second, protocol-level boundary inside libavformat.
+
+--- a/libavformat/rtsp.c
++++ b/libavformat/rtsp.c
+@@ -1749,3 +1749,3 @@
+-static int rtsp_url_same_origin(const char *url1, const char *url2)
++int ff_rtsp_url_same_origin(const char *url1, const char *url2)
+ {
+     char proto1[128], proto2[128];
+@@ -1798,3 +1798,2 @@ int ff_rtsp_connect(AVFormatContext *s)
+     int lower_transport_mask = 0;
+-    int redirects = 0;
+     int default_port = RTSP_DEFAULT_PORT;
+@@ -1820,2 +1819,1 @@ int ff_rtsp_connect(AVFormatContext *s)
+-redirect:
+     memset(&reply1, 0, sizeof(reply1));
+@@ -2071,27 +2071,7 @@ int ff_rtsp_connect(AVFormatContext *s)
+     ff_rtsp_close_connections(s);
+     if (reply->status_code >=300 && reply->status_code < 400 && s->iformat) {
+-        char *new_url;
+-
+-        if (redirects++ >= 8 /* MAX_RTSP_REDIRECTS */) {
+-            av_log(s, AV_LOG_ERROR, "Too many RTSP redirects\n");
+-            err = AVERROR(EIO);
+-            goto fail2;
+-        }
+-        if (!rtsp_url_same_origin(s->url, reply->location)) {
+-            memset(rt->auth, 0, sizeof(rt->auth));
+-            memset(&rt->auth_state, 0, sizeof(rt->auth_state));
+-        }
+-        new_url = av_strdup(reply->location);
+-        if (!new_url) {
+-            err = AVERROR(ENOMEM);
+-            goto fail2;
+-        }
+-        ff_format_set_url(s, new_url);
+-        rt->session_id[0] = '\0';
+-        av_log(s, AV_LOG_INFO, "Status %d: Redirecting to %s\n",
+-               reply->status_code,
+-               s->url);
+-        goto redirect;
++        av_log(s, AV_LOG_ERROR, "RTSP redirects are disabled by Keystone\n");
++        err = AVERROR(EACCES);
+     }
+  fail2:
+     ff_network_close();
+--- a/libavformat/rtsp.h
++++ b/libavformat/rtsp.h
+@@ -576,4 +576,5 @@ void ff_rtsp_close_streams(AVFormatContext *s);
+ void ff_rtsp_close_connections(AVFormatContext *s);
+ int ff_rtsp_connect(AVFormatContext *s);
++int ff_rtsp_url_same_origin(const char *url1, const char *url2);
+ int ff_rtsp_make_setup_request(AVFormatContext *s, const char *host, int port,
+                               int lower_transport, const char *real_challenge);
+--- a/libavformat/rtspdec.c
++++ b/libavformat/rtspdec.c
+@@ -610,4 +610,4 @@ int ff_rtsp_setup_input_streams(AVFormatContext *s, RTSPMessageHeader *reply)
+     RTSPState *rt = s->priv_data;
+     char cmd[MAX_URL_SIZE];
+     unsigned char *content = NULL;
+-    int ret;
++    int ret, i;
+@@ -644,3 +644,14 @@
+     av_freep(&content);
+     if (ret < 0)
+         return ret;
++    if (!ff_rtsp_url_same_origin(s->url, rt->control_uri)) {
++        av_log(s, AV_LOG_ERROR, "Cross-origin SDP control URI rejected\n");
++        return AVERROR(EACCES);
++    }
++    for (i = 0; i < rt->nb_rtsp_streams; i++) {
++        RTSPStream *rtsp_st = rt->rtsp_streams[i];
++        if (!ff_rtsp_url_same_origin(s->url, rtsp_st->control_url)) {
++            av_log(s, AV_LOG_ERROR, "Cross-origin SDP media control URI rejected\n");
++            return AVERROR(EACCES);
++        }
++    }

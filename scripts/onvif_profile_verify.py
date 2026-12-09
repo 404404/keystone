@@ -244,7 +244,7 @@ async def _verify(locator: str, label: str) -> dict[str, Any]:
                     *(
                         probe(index, option, transport)
                         for index, option in enumerate(profiles)
-                        for transport in ("tcp", "udp")
+                        for transport in ("tcp",)
                     )
                 )
         except TimeoutError:

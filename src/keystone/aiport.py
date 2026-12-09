@@ -81,6 +81,12 @@ from .aiport_profile_probe import (
     resolve_ffprobe,
     verify_rtsp_profile_transport,
 )
+from .ffmpeg_security import (
+    ProfileMediaSecurityError,
+    profile_media_environment,
+    validate_profile_rtsp_url,
+    verify_profile_media_tools,
+)
 from .auth import (
     AuthRateLimiter,
     hash_password_sync,
@@ -462,6 +468,7 @@ def build_analyzer_ffmpeg_args(
     stream_width: int = 1920,
     stream_height: int = 1080,
     stdin_flv: bool = False,
+    restrict_rtsp_input: bool = False,
 ) -> list[str]:
     """Build the AI Port analyzer ffmpeg command (with optional hardware decode).
 
@@ -480,7 +487,12 @@ def build_analyzer_ffmpeg_args(
         "-hide_banner",
         "-loglevel",
         "error",
-        *([] if stdin_flv else ["-rtsp_transport", "tcp"]),
+        *(
+            ["-rtsp_transport", "tcp"]
+            + (["-protocol_whitelist", "rtsp,tcp,tls"] if restrict_rtsp_input else [])
+            if not stdin_flv
+            else []
+        ),
         "-threads",
         str(decode_threads),
         "-filter_threads",
@@ -2383,6 +2395,11 @@ class AiPortService:
             self._analysis_profiles = updated
 
     def _create_analysis_relay(self, cam: PairedCameraState, rtsp_url: str) -> FlvStreamRelay:
+        validate_profile_rtsp_url(rtsp_url)
+        verify_profile_media_tools(
+            self.config.ffmpeg_path,
+            ffprobe_path=resolve_ffprobe(self.config.ffmpeg_path),
+        )
         relay_box: list[FlvStreamRelay] = []
 
         def local_consumers_wanted() -> bool:
@@ -2401,6 +2418,7 @@ class AiPortService:
             ffmpeg_path=self.config.ffmpeg_path,
             device_id=cam.device_id,
             rtsp_url=rtsp_url,
+            hardened_profile=True,
             include_audio=False,
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
@@ -2534,6 +2552,16 @@ class AiPortService:
             "relay": cam.analysis_relay,
         }
         if option is not None and not candidate_is_paired:
+            try:
+                validate_profile_rtsp_url(option.rtsp_url)
+                verify_profile_media_tools(
+                    self.config.ffmpeg_path,
+                    ffprobe_path=resolve_ffprobe(self.config.ffmpeg_path),
+                )
+            except ProfileMediaSecurityError:
+                raise ValueError(
+                    "Independent profile media tools or source failed security verification"
+                ) from None
             candidate = self._create_analysis_relay(cam, option.rtsp_url)
             ffprobe = resolve_ffprobe(self.config.ffmpeg_path)
             if ffprobe is None:
@@ -4519,8 +4547,6 @@ class AiPortService:
             proc: asyncio.subprocess.Process | None = None
             snapshot_frames: AnalyzerSnapshotFrames | None = None
             hwaccel, vaapi_device = await self._analyzer_hwaccel(cam)
-            relay = self._local_analysis_flv_relay(cam)
-            local = relay.subscribe_local() if relay is not None else None
             analysis_url = self._analysis_stream_url(cam)
             selected_profile = next(
                 (
@@ -4530,6 +4556,23 @@ class AiPortService:
                 ),
                 None,
             )
+            if cam.analysis_mode == "profile":
+                try:
+                    if selected_profile is None:
+                        raise ProfileMediaSecurityError("analysis_profile_not_revalidated")
+                    validate_profile_rtsp_url(analysis_url)
+                    verify_profile_media_tools(
+                        self.config.ffmpeg_path,
+                        ffprobe_path=resolve_ffprobe(self.config.ffmpeg_path),
+                    )
+                except ProfileMediaSecurityError:
+                    cam.analysis_status = "failed"
+                    cam.analysis_failure = "analysis_profile_media_security_failed"
+                    cam.analysis_blocked = True
+                    await asyncio.sleep(0.5)
+                    continue
+            relay = self._local_analysis_flv_relay(cam)
+            local = relay.subscribe_local() if relay is not None else None
             source_width = (
                 ((selected_profile.observed or {}).get("width") if selected_profile else None)
                 or (selected_profile.profile.width if selected_profile else cam.width)
@@ -4566,6 +4609,7 @@ class AiPortService:
                     stream_width=int(source_width),
                     stream_height=int(source_height),
                     stdin_flv=local is not None,
+                    restrict_rtsp_input=cam.analysis_mode == "profile" and local is None,
                 )
                 if use_camera_clock and time.monotonic() >= camera_clock_retry_at:
                     camera_clock = CameraClock()
@@ -4585,6 +4629,11 @@ class AiPortService:
                     stdin=asyncio.subprocess.PIPE if local is not None else None,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    **(
+                        {"env": profile_media_environment()}
+                        if cam.analysis_mode == "profile"
+                        else {}
+                    ),
                     **({"pass_fds": pass_fds} if pass_fds else {}),
                 )
                 if local is not None:
