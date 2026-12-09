@@ -61,7 +61,8 @@ def test_amd64_preview_gate_is_separate_from_cross_platform_compatibility_result
         ROOT / ".github/workflows/preview-linux-amd64-push.yml"
     ).read_text()
     assert "linux_amd64_preview: true" in preview
-    assert "if: ${{ !inputs.linux_amd64_preview }}" in ci
+    assert "fromJSON(inputs.linux_amd64_preview" in ci
+    assert "if: ${{ !inputs.linux_amd64_preview || matrix.runner" not in ci
     assert "macos-test.result == 'success'" in ci
     assert "continue-on-error" not in preview + ci
     assert "not an upstream" in docs
