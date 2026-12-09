@@ -672,10 +672,37 @@ def _trace_decode_failure(ffmpeg: str, url: str) -> dict[str, object]:
         "input_output": r"\binput/output error\b",
         "not_found": r"\bnot found\b",
     }
+    allowed_options = {
+        "protocol_whitelist",
+        "max_alloc",
+        "rtsp_transport",
+        "rw_timeout",
+        "threads",
+        "progress",
+        "nostats",
+        "i",
+        "map",
+        "frames:v",
+        "f",
+    }
+    option_match = re.search(
+        r"\b(?:option\s+['\"]?(-?[a-z0-9_:-]+)['\"]?\s+not found|"
+        r"unrecognized option\s+['\"]?(-?[a-z0-9_:-]+))",
+        stderr,
+    )
+    rejected_option = next(
+        (
+            option.lstrip("-")
+            for option in option_match.groups()
+            if option and option.lstrip("-") in allowed_options
+        ),
+        None,
+    ) if option_match else None
     return {
         "timedOut": timed_out,
         "exitCode": return_code,
         "reportedFrame": bool(re.search(r"\bframe=([1-9][0-9]*)\b", stdout)),
+        "rejectedOption": rejected_option,
         "stderrMarkers": [
             marker for marker, pattern in marker_patterns.items() if re.search(pattern, stderr)
         ],
