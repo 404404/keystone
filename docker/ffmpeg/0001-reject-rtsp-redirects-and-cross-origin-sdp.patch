@@ -18,7 +18,7 @@ this patch provides a second, protocol-level boundary inside libavformat.
 @@ -1820,2 +1820,1 @@ int ff_rtsp_connect(AVFormatContext *s)
 -redirect:
      memset(&reply1, 0, sizeof(reply1));
-@@ -1845,4 +1844,18 @@ int ff_rtsp_connect(AVFormatContext *s)
+@@ -1845,4 +1844,19 @@ int ff_rtsp_connect(AVFormatContext *s)
      if (err)
          goto fail;
 +    if (s->iformat) {
@@ -38,7 +38,7 @@ this patch provides a second, protocol-level boundary inside libavformat.
 +    }
      do {
          int lower_transport = ff_log2_tab[lower_transport_mask &
-@@ -2071,27 +2084,7 @@ int ff_rtsp_connect(AVFormatContext *s)
+@@ -2071,27 +2085,7 @@ int ff_rtsp_connect(AVFormatContext *s)
      ff_rtsp_close_connections(s);
      if (reply->status_code >=300 && reply->status_code < 400 && s->iformat) {
 -        char *new_url;
