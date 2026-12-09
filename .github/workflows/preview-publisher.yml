@@ -44,7 +44,7 @@ jobs:
           git fetch --no-tags origin "refs/heads/$BRANCH_NAME:refs/remotes/origin/$BRANCH_NAME"
           git merge-base --is-ancestor "$source_sha" "refs/remotes/origin/$BRANCH_NAME"
 
-          preview_run_id="$(gh run list --repo "$REPOSITORY" --workflow preview-linux-amd64.yml \
+          preview_run_id="$(gh run list --repo "$REPOSITORY" --workflow preview-linux-amd64-push.yml \
             --branch "$BRANCH_NAME" --commit "$source_sha" --status success \
             --json databaseId,headSha,event --limit 20 \
             | jq -r --arg sha "$source_sha" '[.[] | select(.headSha == $sha and .event == "push")][0].databaseId // empty')"

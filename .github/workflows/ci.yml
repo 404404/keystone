@@ -1,8 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches: [main, codex/onvif-independent-analysis, codex/onvif-independent-analysis-clean]
   workflow_call:
     inputs:
       source_sha:
@@ -18,9 +16,9 @@ on:
 permissions:
   contents: read
 
-# Runs only for branch pushes, deliberate dispatches, or the gated Preview Publisher call.
+# Reusable full CI; push entry points live in ci-push.yml and preview-linux-amd64-push.yml.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.sha }}
+  group: ${{ github.workflow }}-${{ inputs.source_sha || github.sha }}
   cancel-in-progress: true
 
 jobs:

@@ -57,7 +57,9 @@ def test_amd64_preview_gate_is_separate_from_cross_platform_compatibility_result
     ci = (ROOT / ".github/workflows/ci.yml").read_text()
     docs = (ROOT / "docs/preview-linux-amd64-qualification.md").read_text()
 
-    assert "codex/onvif-independent-analysis-clean" in preview
+    assert "codex/onvif-independent-analysis-clean" in (
+        ROOT / ".github/workflows/preview-linux-amd64-push.yml"
+    ).read_text()
     assert "linux_amd64_preview: true" in preview
     assert "if: ${{ !inputs.linux_amd64_preview }}" in ci
     assert "macos-test.result == 'success'" in ci
@@ -69,10 +71,20 @@ def test_amd64_preview_gate_is_separate_from_cross_platform_compatibility_result
 
 def test_push_workflows_do_not_require_workflow_call_inputs_for_concurrency():
     for path in (
-        ".github/workflows/ci.yml",
-        ".github/workflows/preview-linux-amd64.yml",
+        ".github/workflows/ci-push.yml",
+        ".github/workflows/preview-linux-amd64-push.yml",
     ):
         workflow = (ROOT / path).read_text()
         concurrency = workflow.split("concurrency:", 1)[1].split("jobs:", 1)[0]
         assert "inputs." not in concurrency
         assert "github.sha" in concurrency
+
+    ci = (ROOT / ".github/workflows/ci.yml").read_text()
+    preview = (ROOT / ".github/workflows/preview-linux-amd64.yml").read_text()
+    ci_triggers = ci.split("on:", 1)[1].split("permissions:", 1)[0]
+    assert "workflow_call:" in ci
+    assert "push:" not in ci_triggers
+    assert "workflow_call:" in preview
+    assert "preview-linux-amd64-push.yml" in (
+        ROOT / ".github/workflows/preview-publisher.yml"
+    ).read_text()

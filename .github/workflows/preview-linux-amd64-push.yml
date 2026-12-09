@@ -1,0 +1,20 @@
+name: Linux AMD64 Preview Push Qualification
+
+on:
+  push:
+    branches: [codex/onvif-independent-analysis-clean]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-amd64-preview-push-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  preview-qualification:
+    uses: ./.github/workflows/preview-linux-amd64.yml
+    with:
+      source_sha: ${{ github.sha }}
+    permissions:
+      contents: read
