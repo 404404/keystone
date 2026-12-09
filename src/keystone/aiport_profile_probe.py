@@ -488,7 +488,7 @@ async def verify_rtsp_profile_transport(
         "67108864",
         "-rtsp_transport",
         transport,
-        "-rw_timeout",
+        "-timeout",
         str(max(1, int(decode_timeout * 1_000_000))),
         "-threads",
         "1",

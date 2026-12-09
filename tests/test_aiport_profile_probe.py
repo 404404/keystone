@@ -121,6 +121,7 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
     ).encode()
     seen: list[tuple[str, float]] = []
     probe_args: list[str] = []
+    decode_args: list[str] = []
 
     async def run(executable, args, *, timeout, env=None):
         transport = args[args.index("-rtsp_transport") + 1]
@@ -128,6 +129,7 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
         if executable.endswith("ffprobe"):
             probe_args.extend(args)
             return 0, probe_json, False, "completed"
+        decode_args.extend(args)
         return 0, b"frame=1\nprogress=end\n", False, "completed"
 
     monkeypatch.setattr("keystone.aiport_profile_probe._run_probe_command", run)
@@ -153,6 +155,9 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
     assert "-show_packets" in probe_args
     assert "-show_frames" not in probe_args
     assert any("packet=pts_time,size,flags" in arg for arg in probe_args)
+    decode_timeout_us = int(decode_args[decode_args.index("-timeout") + 1])
+    assert 0 < decode_timeout_us <= 20_000_000
+    assert "-rw_timeout" not in decode_args
     assert seen[0][0] == seen[1][0] == "tcp"
     assert all(0 < timeout <= 20 for _, timeout in seen)
 
