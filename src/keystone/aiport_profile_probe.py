@@ -415,9 +415,8 @@ async def verify_rtsp_profile_transport(
         f"%+{max(2, min(10, int(probe_timeout)))}",
         "-show_streams",
         "-show_packets",
-        "-show_frames",
         "-show_entries",
-        "stream=codec_name,width,height:packet=pts_time,size:frame=key_frame,pict_type",
+        "stream=codec_name,width,height:packet=pts_time,size,flags",
         "-of",
         "json",
         rtsp_url,
@@ -463,11 +462,9 @@ async def verify_rtsp_profile_transport(
     packets = payload.get("packets")
     if isinstance(packets, list):
         result["mediaPackets"] = len(packets)
-    frames = payload.get("frames")
-    if isinstance(frames, list):
         result["keyFrameObserved"] = any(
-            isinstance(frame, Mapping) and str(frame.get("key_frame")) == "1"
-            for frame in frames
+            isinstance(packet, Mapping) and "K" in str(packet.get("flags", ""))
+            for packet in packets
         )
     if not result["mediaPackets"]:
         result["reason"] = "no_media_packets"

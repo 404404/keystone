@@ -113,16 +113,20 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
     probe_json = json.dumps(
         {
             "streams": [{"codec_name": "h264", "width": 1280, "height": 720}],
-            "packets": [{"pts_time": "0.0", "size": "100"}, {"pts_time": "0.1", "size": "120"}],
-            "frames": [{"key_frame": 1, "pict_type": "I"}],
+            "packets": [
+                {"pts_time": "0.0", "size": "100", "flags": "K_"},
+                {"pts_time": "0.1", "size": "120", "flags": "__"},
+            ],
         }
     ).encode()
     seen: list[tuple[str, float]] = []
+    probe_args: list[str] = []
 
     async def run(executable, args, *, timeout, env=None):
         transport = args[args.index("-rtsp_transport") + 1]
         seen.append((transport, timeout))
         if executable.endswith("ffprobe"):
+            probe_args.extend(args)
             return 0, probe_json, False, "completed"
         return 0, b"frame=1\nprogress=end\n", False, "completed"
 
@@ -146,8 +150,41 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
     assert report["mediaPackets"] == 2
     assert report["keyFrameObserved"] is True
     assert report["decodedFrames"] == 1
+    assert "-show_packets" in probe_args
+    assert "-show_frames" not in probe_args
+    assert "packet=pts_time,size,flags" in probe_args
     assert seen[0][0] == seen[1][0] == "tcp"
     assert all(0 < timeout <= 20 for _, timeout in seen)
+
+
+async def test_transport_verification_requires_packet_keyframe_flag(monkeypatch):
+    probe_json = json.dumps(
+        {
+            "streams": [{"codec_name": "h264", "width": 1280, "height": 720}],
+            "packets": [{"pts_time": "0.0", "size": "100", "flags": "__"}],
+        }
+    ).encode()
+
+    async def run(executable, _args, *, timeout, env=None):
+        assert executable.endswith("ffprobe")
+        return 0, probe_json, False, "completed"
+
+    monkeypatch.setattr("keystone.aiport_profile_probe._run_probe_command", run)
+    monkeypatch.setattr(
+        "keystone.aiport_profile_probe.verify_profile_media_tools", lambda *_args, **_kwargs: {}
+    )
+    report = await verify_rtsp_profile_transport(
+        "/usr/bin/ffprobe",
+        "/usr/bin/ffmpeg",
+        "rtsp://fixture-user:fixture-password@192.0.2.10/sub",
+        transport="tcp",
+        timeout=20,
+    )
+
+    assert report["mediaPackets"] == 1
+    assert report["keyFrameObserved"] is False
+    assert report["reason"] == "no_keyframe_observed"
+    assert report["decodedFrames"] == 0
 
 
 async def test_transport_verification_rejects_redirect_and_overlong_budget(monkeypatch):
