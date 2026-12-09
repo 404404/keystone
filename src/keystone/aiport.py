@@ -81,12 +81,6 @@ from .aiport_profile_probe import (
     resolve_ffprobe,
     verify_rtsp_profile_transport,
 )
-from .ffmpeg_security import (
-    ProfileMediaSecurityError,
-    profile_media_environment,
-    validate_profile_rtsp_url,
-    verify_profile_media_tools,
-)
 from .auth import (
     AuthRateLimiter,
     hash_password_sync,
@@ -99,6 +93,12 @@ from .config import PROTECT_API_PORT, CameraContextConfig, Config, normalize_cam
 from .control import DeviceStateStore, join_cancelled_task
 from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
+from .ffmpeg_security import (
+    ProfileMediaSecurityError,
+    profile_media_environment,
+    validate_profile_rtsp_url,
+    verify_profile_media_tools,
+)
 from .history import HistoryStore
 from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_video_decode
