@@ -403,6 +403,8 @@ async def _assert_redirect_blocked(ffmpeg: str, ffprobe: str, *, loop: bool = Fa
             raise AssertionError("FFmpeg did not stop at the first RTSP redirect")
         canary.assert_unused()
 
+        connections_before = fixture.connections
+        redirects_before = fixture.redirect_responses
         relay = FlvStreamRelay(
             ffmpeg_path=ffmpeg,
             device_id="SYNTHETIC-RTSP-SAFETY",
@@ -422,7 +424,7 @@ async def _assert_redirect_blocked(ffmpeg: str, ffprobe: str, *, loop: bool = Fa
         finally:
             await relay.stop()
         if fixture.connections - connections_before != 1:
-            raise AssertionError("continuous analyzer reader retried after the rejected redirect")
+            raise AssertionError("continuous analyzer reader opened more than one RTSP session")
         if fixture.redirect_responses - redirects_before != 1:
             raise AssertionError("continuous analyzer reader did not stop at the first redirect")
         canary.assert_unused()
