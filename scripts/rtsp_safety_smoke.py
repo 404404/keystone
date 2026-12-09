@@ -644,8 +644,7 @@ def _trace_decode_failure(ffmpeg: str, url: str) -> dict[str, object]:
     try:
         completed = subprocess.run(
             command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             timeout=5,
             check=False,
             env=profile_media_environment(),
