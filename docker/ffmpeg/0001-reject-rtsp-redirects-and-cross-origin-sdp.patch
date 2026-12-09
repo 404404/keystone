@@ -18,9 +18,10 @@ this patch provides a second, protocol-level boundary inside libavformat.
 @@ -1820,2 +1820,1 @@ int ff_rtsp_connect(AVFormatContext *s)
 -redirect:
      memset(&reply1, 0, sizeof(reply1));
-@@ -1845,4 +1844,19 @@ int ff_rtsp_connect(AVFormatContext *s)
+@@ -2037,6 +2037,21 @@ int ff_rtsp_connect(AVFormatContext *s)
      if (err)
          goto fail;
+-
 +    if (s->iformat) {
 +        if (!rtsp_url_same_origin(s->url, rt->control_uri)) {
 +            av_log(s, AV_LOG_ERROR, "Cross-origin SDP control URI rejected\n");
@@ -36,8 +37,10 @@ this patch provides a second, protocol-level boundary inside libavformat.
 +            }
 +        }
 +    }
++
      do {
          int lower_transport = ff_log2_tab[lower_transport_mask &
+                                   ~(lower_transport_mask - 1)];
 @@ -2071,27 +2085,7 @@ int ff_rtsp_connect(AVFormatContext *s)
      ff_rtsp_close_connections(s);
      if (reply->status_code >=300 && reply->status_code < 400 && s->iformat) {
