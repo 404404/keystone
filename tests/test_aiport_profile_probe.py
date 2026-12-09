@@ -152,7 +152,7 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
     assert report["decodedFrames"] == 1
     assert "-show_packets" in probe_args
     assert "-show_frames" not in probe_args
-    assert "packet=pts_time,size,flags" in probe_args
+    assert any("packet=pts_time,size,flags" in arg for arg in probe_args)
     assert seen[0][0] == seen[1][0] == "tcp"
     assert all(0 < timeout <= 20 for _, timeout in seen)
 
