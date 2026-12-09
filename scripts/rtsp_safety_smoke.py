@@ -448,7 +448,11 @@ async def _assert_same_source_playable(ffmpeg: str, ffprobe: str) -> None:
             or not report.get("keyFrameObserved")
             or report.get("decodedFrames", 0) < 1
         ):
-            raise AssertionError("same-source synthetic RTSP stream did not decode")
+            raise AssertionError(
+                "same-source synthetic RTSP stream did not decode: "
+                f"probe={report!r}, requests={fixture.requests}, "
+                f"connections={fixture.connections}, non_tcp_setup={fixture.non_tcp_setup}"
+            )
         if fixture.non_tcp_setup:
             raise AssertionError("RTSP client attempted a non-TCP media transport")
         if not fixture.requests:
