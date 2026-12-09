@@ -454,7 +454,7 @@ async def _assert_same_source_playable(ffmpeg: str, ffprobe: str) -> None:
             or not report.get("keyFrameObserved")
             or report.get("decodedFrames", 0) < 1
         ):
-            trace = _trace_interleaved_reads(ffprobe, fixture.url)
+            trace = _trace_probe_variants(ffprobe, fixture.url)
             raise AssertionError(
                 "same-source synthetic RTSP stream did not decode: "
                 f"probe={report!r}, methods={fixture.methods!r}, "
@@ -490,65 +490,122 @@ async def _assert_same_source_playable(ffmpeg: str, ffprobe: str) -> None:
         canary.close()
 
 
-def _trace_interleaved_reads(ffprobe: str, url: str) -> dict[str, object]:
-    """Classify FFmpeg RTSP/TCP trace output without exposing its text or source URL."""
-    command = [
-        ffprobe,
-        "-hide_banner",
-        "-loglevel",
-        "trace",
-        "-protocol_whitelist",
-        "rtsp,tcp,tls",
-        "-rtsp_transport",
-        "tcp",
-        "-rw_timeout",
-        "3000000",
-        "-read_intervals",
-        "%+3",
-        "-show_packets",
-        "-show_entries",
-        "packet=size",
-        "-of",
-        "json",
-        url,
+def _trace_probe_variants(ffprobe: str, url: str) -> list[dict[str, object]]:
+    """Compare ffprobe flags while reporting counts only, never trace text or source URL."""
+    variants = [
+        ("minimal", [], "%+3", "packet=size", "trace"),
+        ("select_video", ["-select_streams", "v:0"], "%+3", "packet=size", "trace"),
+        (
+            "probe_limits",
+            [
+                "-max_alloc",
+                "67108864",
+                "-threads",
+                "1",
+                "-probesize",
+                "4000000",
+                "-analyzeduration",
+                "4000000",
+            ],
+            "%+3",
+            "packet=size",
+            "trace",
+        ),
+        (
+            "show_frames",
+            ["-show_streams", "-show_frames"],
+            "%+3",
+            "stream=codec_name,width,height:packet=pts_time,size:frame=key_frame,pict_type",
+            "trace",
+        ),
+        ("longer_interval", [], "%+6", "packet=size", "trace"),
+        (
+            "full_application_flags",
+            [
+                "-max_alloc",
+                "67108864",
+                "-threads",
+                "1",
+                "-probesize",
+                "4000000",
+                "-analyzeduration",
+                "4000000",
+                "-select_streams",
+                "v:0",
+                "-show_streams",
+                "-show_frames",
+            ],
+            "%+6",
+            "stream=codec_name,width,height:packet=pts_time,size:frame=key_frame,pict_type",
+            "info",
+        ),
     ]
-    try:
-        completed = subprocess.run(
-            command,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=4,
-            env=profile_media_environment(),
-            check=False,
+    results = []
+    for name, flags, interval, entries, loglevel in variants:
+        command = [
+            ffprobe,
+            "-hide_banner",
+            "-loglevel",
+            loglevel,
+            "-protocol_whitelist",
+            "rtsp,tcp,tls",
+            "-rtsp_transport",
+            "tcp",
+            "-rw_timeout",
+            "3000000",
+            *flags,
+            "-read_intervals",
+            interval,
+            "-show_packets",
+            "-show_entries",
+            entries,
+            "-of",
+            "json",
+            url,
+        ]
+        try:
+            completed = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=4,
+                env=profile_media_environment(),
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            results.append({"variant": name, "status": "unavailable"})
+            continue
+        reads = [
+            int(match.group(1))
+            for match in re.finditer(rb"\bid=(\d+)\s+len=\d+", completed.stderr)
+        ]
+        try:
+            payload = json.loads(completed.stdout)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            payload = None
+        packets = payload.get("packets") if isinstance(payload, dict) else None
+        stderr_lines = completed.stderr.lower().splitlines()
+        h264_errors = sum(
+            b"h264" in line and any(word in line for word in (b"error", b"invalid", b"empty"))
+            for line in stderr_lines
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return {"status": "unavailable"}
-    reads = [
-        int(match.group(1))
-        for match in re.finditer(rb"\bid=(\d+)\s+len=\d+", completed.stderr)
-    ]
-    try:
-        payload = json.loads(completed.stdout)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        payload = None
-    packets = payload.get("packets") if isinstance(payload, dict) else None
-    stderr_lines = completed.stderr.lower().splitlines()
-    h264_errors = sum(
-        b"h264" in line and any(word in line for word in (b"error", b"invalid", b"empty"))
-        for line in stderr_lines
-    )
-    rtp_errors = sum(
-        b"rtp" in line and any(word in line for word in (b"error", b"invalid", b"missing", b"bad"))
-        for line in stderr_lines
-    )
-    return {
-        "status": "completed" if completed.returncode == 0 else "failed",
-        "interleavedReads": len(reads),
-        "channels": sorted(set(reads)),
-        "demuxedPackets": len(packets) if isinstance(packets, list) else None,
-        "h264ErrorLines": h264_errors,
-        "rtpErrorLines": rtp_errors,
-    }
+        rtp_errors = sum(
+            b"rtp" in line
+            and any(word in line for word in (b"error", b"invalid", b"missing", b"bad"))
+            for line in stderr_lines
+        )
+        results.append(
+            {
+                "variant": name,
+                "status": "completed" if completed.returncode == 0 else "failed",
+                "interleavedReads": len(reads),
+                "channels": sorted(set(reads)),
+                "demuxedPackets": len(packets) if isinstance(packets, list) else None,
+                "h264ErrorLines": h264_errors,
+                "rtpErrorLines": rtp_errors,
+            }
+        )
+    return results
 
 
 async def main() -> None:
