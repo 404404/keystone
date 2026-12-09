@@ -20,6 +20,7 @@ def test_intel_image_is_opt_in(dockerfile):
     ]
     if dockerfile == "docker/Dockerfile.aio":
         expected_stages.insert(0, ("node:24-slim", "dashboard-build"))
+        expected_stages.insert(1, ("python:3.12-slim-trixie", "ffmpeg-build"))
     assert stages == expected_stages
 
     intel = contents.split("FROM runtime AS intel\n", 1)[1].partition("FROM runtime AS cpu")[0]

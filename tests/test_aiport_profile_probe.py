@@ -119,7 +119,7 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
     ).encode()
     seen: list[tuple[str, float]] = []
 
-    async def run(executable, args, *, timeout):
+    async def run(executable, args, *, timeout, env=None):
         transport = args[args.index("-rtsp_transport") + 1]
         seen.append((transport, timeout))
         if executable.endswith("ffprobe"):

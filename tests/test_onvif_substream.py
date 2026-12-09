@@ -363,6 +363,7 @@ async def test_unplayable_analysis_candidate_keeps_previous_source_and_does_not_
             self.stopped = True
 
     candidate = CandidateRelay()
+    monkeypatch.setattr("keystone.aiport.verify_profile_media_tools", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(svc, "_create_analysis_relay", lambda *_args: candidate)
     monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
     monkeypatch.setattr(
@@ -428,6 +429,7 @@ async def test_candidate_that_fails_to_activate_restores_the_previous_analysis_s
             self.stopped = True
 
     candidate = CandidateRelay()
+    monkeypatch.setattr("keystone.aiport.verify_profile_media_tools", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(svc, "_create_analysis_relay", lambda *_args: candidate)
     monkeypatch.setattr(svc, "_ensure_analyzer", lambda _cam: None)
     monkeypatch.setattr("keystone.aiport.ANALYSIS_SWITCH_READY_TIMEOUT_S", 0.01)

@@ -78,8 +78,15 @@ def _valid_aio_tree(tmp_path: Path) -> tuple[Path, Path]:
                 "build_config": "--enable-vaapi",
                 "security_assessment_date": "2026-12-09",
                 "security_assessment": {
-                    "CVE-2026-107698": {},
-                    "CVE-2026-107696": {},
+                    "CVE-2026-107698": {
+                        "debian_trixie_status": "fixed in Debian Trixie",
+                        "reference": "https://security-tracker.debian.org/tracker/CVE-2026-107698",
+                    },
+                    "CVE-2026-107696": {
+                        "debian_trixie_status": "vulnerable in Debian Trixie",
+                        "mitigation": "reject RTSP redirects",
+                        "reference": "https://security-tracker.debian.org/tracker/CVE-2026-107696",
+                    },
                 },
                 "license_metadata": {
                     "copyright_file": str(source_doc / "copyright"),
