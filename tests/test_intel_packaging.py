@@ -8,6 +8,17 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_aio_docker_context_includes_files_copied_by_image_build():
+    dockerignore = set((ROOT / ".dockerignore").read_text().splitlines())
+    assert {
+        "!web/",
+        "!web/**",
+        "!scripts/",
+        "!scripts/onvif_profile_verify.py",
+        "!scripts/rtsp_safety_smoke.py",
+    } <= dockerignore
+
+
 @pytest.mark.parametrize("dockerfile", ["Dockerfile", "docker/Dockerfile.aio"])
 def test_intel_image_is_opt_in(dockerfile):
     contents = (ROOT / dockerfile).read_text()

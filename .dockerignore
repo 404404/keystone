@@ -17,5 +17,10 @@
 !NOTICE
 !src/
 !src/**
+!web/
+!web/**
+!scripts/
+!scripts/onvif_profile_verify.py
+!scripts/rtsp_safety_smoke.py
 **/__pycache__/
 **/*.pyc

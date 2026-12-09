@@ -643,3 +643,20 @@ def test_dashboard_management_requires_separate_password_and_explicit_proxy(tmp_
     monkeypatch.setenv("KEYSTONE_WEB_MANAGEMENT_PASSWORD", "short")
     with pytest.raises(ValueError, match=r"web\.management_password must contain at least 16 characters"):
         load_config(path)
+
+
+async def test_management_rejects_forwarded_https_from_untrusted_peer() -> None:
+    app = create_status_app(
+        lambda: {},
+        list,
+        management_password="fixture-management-password",
+        management_trusted_proxies=[],
+    )
+    async with TestClient(TestServer(app)) as client:
+        origin = f"https://{client.make_url('/').raw_authority}"
+        response = await client.post(
+            "/api/management/session",
+            json={"password": "fixture-management-password"},
+            headers={"Origin": origin, "X-Forwarded-Proto": "https"},
+        )
+    assert response.status == 426
