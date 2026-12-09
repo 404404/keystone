@@ -118,11 +118,13 @@ def verify_aio_image(
         or not Path(source_and_patch_directory).is_dir()
     ):
         raise AioQualificationError("aio_media_license_metadata_missing")
-    if "--enable-vaapi" not in str(media.get("build_config") or ""):
+    hardware_accelerators = media.get("hardware_accelerators")
+    if not isinstance(hardware_accelerators, list) or "vaapi" not in hardware_accelerators:
         raise AioQualificationError("aio_ffmpeg_vaapi_support_missing")
     return {
         "architecture": "linux/amd64",
         "ffmpegVersion": media.get("ffmpeg_version"),
         "ffprobeVersion": media.get("ffprobe_version"),
+        "hardwareAccelerators": hardware_accelerators,
         "rtspRedirectPolicy": media.get("rtsp_redirect_policy"),
     }

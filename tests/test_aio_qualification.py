@@ -75,7 +75,8 @@ def _valid_aio_tree(tmp_path: Path) -> tuple[Path, Path]:
                 "patch_sha256": sha(source_doc / "keystone-rtsp-hardening.patch"),
                 "ffmpeg_version": "synthetic ffmpeg",
                 "ffprobe_version": "synthetic ffprobe",
-                "build_config": "--enable-vaapi",
+                "build_config": "--enable-shared --enable-libdrm",
+                "hardware_accelerators": ["vdpau", "vaapi"],
                 "security_assessment_date": "2026-12-09",
                 "security_assessment": {
                     "CVE-2026-107698": {
@@ -108,6 +109,7 @@ def test_aio_qualification_accepts_complete_image_tree(tmp_path, monkeypatch):
     result = verify_aio_image(app_root, filesystem_root)
 
     assert result["architecture"] == "linux/amd64"
+    assert result["hardwareAccelerators"] == ["vdpau", "vaapi"]
     assert result["rtspRedirectPolicy"] == "reject"
 
 
@@ -152,4 +154,18 @@ def test_aio_qualification_rejects_tampered_ffmpeg_patch(tmp_path, monkeypatch):
     patch_path.write_text("changed patch", encoding="utf-8")
 
     with pytest.raises(AioQualificationError, match="aio_media_patch_hash_mismatch"):
+        verify_aio_image(app_root, filesystem_root)
+
+
+def test_aio_qualification_requires_runtime_vaapi_support(tmp_path, monkeypatch):
+    monkeypatch.delenv("LD_PRELOAD", raising=False)
+    monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
+    monkeypatch.delenv("LD_AUDIT", raising=False)
+    app_root, filesystem_root = _valid_aio_tree(tmp_path)
+    manifest_path = filesystem_root / "usr/share/keystone/ffmpeg-build.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["hardware_accelerators"] = ["vdpau"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(AioQualificationError, match="aio_ffmpeg_vaapi_support_missing"):
         verify_aio_image(app_root, filesystem_root)
