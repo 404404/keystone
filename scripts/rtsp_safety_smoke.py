@@ -195,6 +195,7 @@ class _RTSPHandler(socketserver.BaseRequestHandler):
             if len(request_line) != 3:
                 return
             method, uri, _ = request_line
+            fixture.methods.append(method)
             headers = {}
             for line in lines[1:]:
                 if ":" in line:
@@ -264,6 +265,7 @@ class _RTSPHandler(socketserver.BaseRequestHandler):
                     try:
                         for packet in fixture.packets:
                             self.request.sendall(packet)
+                            fixture.rtp_packets_sent += 1
                             time.sleep(0.01)
                     except OSError:
                         pass
@@ -302,8 +304,10 @@ class _RTSPFixture:
         self.canary = canary
         self.require_auth = True
         self.requests = 0
+        self.methods: list[str] = []
         self.connections = 0
         self.redirect_responses = 0
+        self.rtp_packets_sent = 0
         self.non_tcp_setup = False
         self.packets = _rtp_packets(nals)
         sps = next(nal for nal in nals if nal[0] & 0x1F == 7)
@@ -450,7 +454,8 @@ async def _assert_same_source_playable(ffmpeg: str, ffprobe: str) -> None:
         ):
             raise AssertionError(
                 "same-source synthetic RTSP stream did not decode: "
-                f"probe={report!r}, requests={fixture.requests}, "
+                f"probe={report!r}, methods={fixture.methods!r}, "
+                f"rtp_packets_sent={fixture.rtp_packets_sent}, "
                 f"connections={fixture.connections}, non_tcp_setup={fixture.non_tcp_setup}"
             )
         if fixture.non_tcp_setup:
