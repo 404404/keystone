@@ -391,6 +391,7 @@ async def verify_rtsp_profile_transport(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     probe_timeout = max(1.0, timeout * 0.6)
+    probe_interval = max(1, min(4, int(probe_timeout / 2)))
     args = [
         "-hide_banner",
         "-v",
@@ -412,7 +413,7 @@ async def verify_rtsp_profile_transport(
         "-select_streams",
         "v:0",
         "-read_intervals",
-        f"%+{max(2, min(10, int(probe_timeout)))}",
+        f"%+{probe_interval}",
         "-show_streams",
         "-show_packets",
         "-show_entries",

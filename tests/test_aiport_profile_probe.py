@@ -141,7 +141,7 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
         "/usr/bin/ffmpeg",
         "rtsp://fixture-user:fixture-password@192.0.2.10/sub",
         transport="tcp",
-        timeout=20,
+        timeout=10,
     )
 
     encoded = json.dumps(report)
@@ -155,6 +155,11 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
     assert "-show_packets" in probe_args
     assert "-show_frames" not in probe_args
     assert any("packet=pts_time,size,flags" in arg for arg in probe_args)
+    probe_timeout = seen[0][1]
+    probe_interval = int(
+        probe_args[probe_args.index("-read_intervals") + 1].removeprefix("%+")
+    )
+    assert 0 < probe_interval < probe_timeout
     decode_timeout_us = int(decode_args[decode_args.index("-timeout") + 1])
     assert 0 < decode_timeout_us <= 20_000_000
     assert "-rw_timeout" not in decode_args
