@@ -2,6 +2,9 @@
 
 Audit date: 2026-12-08
 
+This is the historical Phase 1 audit. The current Linux AMD64 Preview gate and publication
+contract are documented in [Linux AMD64 Preview Qualification](preview-linux-amd64-qualification.md).
+
 ## Frozen source and remote state
 
 | Item | Value |

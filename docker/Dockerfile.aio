@@ -88,6 +88,7 @@ source_files = [Path(name) for name in glob.glob("/out/source/ffmpeg_7.1.6*")]
 manifest = {
     "schema": 1,
     "source_package": "ffmpeg",
+    "source_origin": "Debian Trixie main and security source archives",
     "source_version": "7:7.1.6-0+deb13u1",
     "built_package_version": "7:7.1.6-0+deb13u1+keystone1",
     "source_files_sha256": {path.name: sha256(path) for path in source_files},
@@ -105,9 +106,21 @@ manifest = {
         "ffprobe": sha256(ffprobe),
         "libavformat": sha256(libavformat),
     },
+    "license_metadata": {
+        "copyright_file": "/usr/share/doc/keystone/ffmpeg-source/copyright",
+        "source_and_patch_directory": "/usr/share/doc/keystone/ffmpeg-source",
+    },
+    "security_assessment_date": "2026-12-09",
     "security_assessment": {
-        "CVE-2026-107698": "Debian source package fixed; Keystone rejects all RTSP redirects",
-        "CVE-2026-107696": "Debian Trixie package remains affected; Keystone redirect rejection prevents the vulnerable follow loop",
+        "CVE-2026-107698": {
+            "debian_trixie_status": "fixed in 7:7.1.5-0+deb13u1; selected source is newer",
+            "reference": "https://security-tracker.debian.org/tracker/CVE-2026-107698",
+        },
+        "CVE-2026-107696": {
+            "debian_trixie_status": "vulnerable in 7:7.1.6-0+deb13u1",
+            "mitigation": "patch rejects every RTSP 3xx response before following Location; AIO runtime regression is a publish gate",
+            "reference": "https://security-tracker.debian.org/tracker/CVE-2026-107696",
+        },
     },
 }
 Path("/out/metadata/ffmpeg-build.json").write_text(

@@ -8,7 +8,8 @@ def test_preview_publisher_fails_closed_when_immutable_tag_check_is_unavailable(
     check = workflow.split("- name: Refuse to replace an immutable SHA image tag", 1)[1]
     check = check.split("- name: Build and push the immutable linux/amd64 image", 1)[0]
 
-    assert "https://api.github.com/user/packages/container/keystone/versions" in check
+    assert "https://api.github.com/users/404404/packages/container/keystone/versions" in check
+    assert 'parsed_url.path != "/users/404404/packages/container/keystone/versions"' in check
     assert 'exc.code == 404' in check
     assert 'raise\n' in check  # Non-404 API failures stop publication.
     assert 'tag in container.get("tags", [])' in check
@@ -18,8 +19,49 @@ def test_preview_publisher_fails_closed_when_immutable_tag_check_is_unavailable(
 
 def test_preview_floating_tag_is_updated_only_after_digest_verification():
     workflow = (ROOT / ".github/workflows/preview-publisher.yml").read_text()
-    verify = workflow.index("- name: Pull the pushed digest and verify image")
+    verify = workflow.index("- name: Pull by platform digest and verify actual AIO image")
     move_preview = workflow.index("- name: Point the floating Preview tag to the verified immutable digest")
 
     assert verify < move_preview
-    assert 'docker buildx imagetools create --tag "$IMAGE:preview" "$IMAGE@$DIGEST"' in workflow
+    assert 'docker buildx imagetools create --tag "$IMAGE:preview" "$IMAGE@$INDEX_DIGEST"' in workflow
+    assert 'needs.linux-amd64-preview-qualification.result == \'success\'' in workflow
+    assert "codex/onvif-independent-analysis-clean" in workflow
+
+
+def test_container_heredoc_is_interactive_and_requires_success_marker():
+    ci = (ROOT / ".github/workflows/ci.yml").read_text()
+    publisher = (ROOT / ".github/workflows/preview-publisher.yml").read_text()
+
+    for workflow in (ci, publisher):
+        assert 'docker run --rm -i --network none --entrypoint python' in workflow
+        assert "AIO_IMAGE_QUALIFICATION_OK" in workflow
+        assert "grep -Fxq 'AIO_IMAGE_QUALIFICATION_OK'" in workflow
+        assert "RTSP_SAFETY_REGRESSION_OK" in workflow
+
+
+def test_publisher_records_registry_index_platform_manifest_and_image_id_separately():
+    workflow = (ROOT / ".github/workflows/preview-publisher.yml").read_text()
+
+    assert "containerimage.digest" in workflow
+    assert "oci_index_digest" in workflow
+    assert "platform_manifest_digest" in workflow
+    assert "image_id=" in workflow
+    assert 'docker pull --platform linux/amd64 "$image_ref"' in workflow
+    assert '"ociIndexDigest"' in workflow
+    assert '"platformManifestDigest"' in workflow
+    assert '"imageId"' in workflow
+
+
+def test_amd64_preview_gate_is_separate_from_cross_platform_compatibility_results():
+    preview = (ROOT / ".github/workflows/preview-linux-amd64.yml").read_text()
+    ci = (ROOT / ".github/workflows/ci.yml").read_text()
+    docs = (ROOT / "docs/preview-linux-amd64-qualification.md").read_text()
+
+    assert "codex/onvif-independent-analysis-clean" in preview
+    assert "linux_amd64_preview: true" in preview
+    assert "if: ${{ !inputs.linux_amd64_preview }}" in ci
+    assert "macos-test.result == 'success'" in ci
+    assert "continue-on-error" not in preview + ci
+    assert "not an upstream" in docs
+    assert "cancelled or missing cross-platform job" in docs
+    assert "exact SHA" in docs

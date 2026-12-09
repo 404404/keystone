@@ -2,13 +2,18 @@ name: CI
 
 on:
   push:
-    branches: [main, codex/onvif-independent-analysis]
+    branches: [main, codex/onvif-independent-analysis, codex/onvif-independent-analysis-clean]
   workflow_call:
     inputs:
       source_sha:
         description: Source revision to check out when called by another workflow
         required: false
         type: string
+      linux_amd64_preview:
+        description: Qualify the Linux AMD64 Preview gate independently of macOS and ARM compatibility jobs
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,6 +30,7 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
+    if: ${{ !inputs.linux_amd64_preview || matrix.runner == 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -34,7 +40,7 @@ jobs:
       - run: bash scripts/smoke-test-home-assistant-app.sh keystone-ha-smoke
 
   compose-setup:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -218,10 +224,15 @@ jobs:
             uname -a
             python --version
             lscpu
+            printf 'python_ci_ffmpeg_package='
+            python -c 'import importlib.metadata; print(importlib.metadata.version("imageio-ffmpeg"))'
+            printf 'python_ci_ffmpeg_executable='
+            command -v ffmpeg
             ffmpeg -hide_banner -version | sed -n '1p'
+            sha256sum "$(command -v ffmpeg)"
             python -m pip freeze
           } > "$report/environment.txt" 2>&1
-          ruff check src tests scripts/onvif_profile_verify.py > "$report/ruff.log" 2>&1
+          ruff check src tests scripts/onvif_profile_verify.py scripts/rtsp_safety_smoke.py scripts/verify_baseline_qualification.py > "$report/ruff.log" 2>&1
           ruff_status=$?
           python -m pytest -v > "$report/pytest.log" 2>&1
           pytest_status=$?
@@ -241,6 +252,7 @@ jobs:
           retention-days: 30
 
   macos-test:
+    if: ${{ !inputs.linux_amd64_preview }}
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
@@ -259,7 +271,17 @@ jobs:
         run: |
           set +e
           mkdir -p "$RUNNER_TEMP/macos-report"
-          ruff check src tests scripts/onvif_profile_verify.py > "$RUNNER_TEMP/macos-report/ruff.log" 2>&1
+          {
+            printf 'runner=%s/%s\n' "$RUNNER_OS" "$RUNNER_ARCH"
+            uname -a
+            python --version
+            python -c 'import importlib.metadata; print("python_ci_ffmpeg_package=" + importlib.metadata.version("imageio-ffmpeg"))'
+            command -v ffmpeg
+            ffmpeg -hide_banner -version | sed -n '1p'
+            shasum -a 256 "$(command -v ffmpeg)"
+            python -m pip freeze
+          } > "$RUNNER_TEMP/macos-report/environment.txt" 2>&1
+          ruff check src tests scripts/onvif_profile_verify.py scripts/rtsp_safety_smoke.py scripts/verify_baseline_qualification.py > "$RUNNER_TEMP/macos-report/ruff.log" 2>&1
           ruff_status=$?
           python -m pytest -v > "$RUNNER_TEMP/macos-report/pytest.log" 2>&1
           pytest_status=$?
@@ -384,8 +406,15 @@ jobs:
 
   aio-image-qualification:
     needs: [home-assistant-app, compose-setup, lint-and-test, macos-test, dashboard]
+    if: >-
+      ${{ always() && !cancelled() &&
+          needs.home-assistant-app.result == 'success' &&
+          needs.compose-setup.result == 'success' &&
+          needs.lint-and-test.result == 'success' &&
+          needs.dashboard.result == 'success' &&
+          (inputs.linux_amd64_preview || needs.macos-test.result == 'success') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -414,7 +443,7 @@ jobs:
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --tag "$IMAGE" --file docker/Dockerfile.aio .
 
-      - name: Verify image metadata, modules, config, entrypoint, tool, and embedded Dashboard
+      - name: Verify image metadata, config, modules, bundle and FFmpeg provenance
         env:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
           IMAGE: keystone-aio-qualification:${{ steps.source.outputs.sha }}
@@ -444,26 +473,21 @@ jobs:
           docker cp keystone-aio-qualification-check:/app/src/keystone/ui/index.html \
             "$RUNNER_TEMP/aio-qualification/image-index.html"
           docker rm keystone-aio-qualification-check >/dev/null
-          docker run --rm --network none --entrypoint python "$IMAGE" - <<'PY'
-          from pathlib import Path
+          qualification_output=$(docker run --rm -i --network none --entrypoint python "$IMAGE" - <<'PY'
+          from keystone.aio_qualification import verify_aio_image
 
-          from keystone.aiport_profile_probe import parse_ffprobe_video, verify_rtsp_profile_transport
-          from keystone.config import load_config
-          from keystone.onvif_substream import discover_onvif_profiles
-
-          config = load_config("/app/config.example.yaml", use_env=False)
-          assert config.web.port == 8088
-          assert config.aiport.enabled is False
-          assert callable(discover_onvif_profiles)
-          assert callable(parse_ffprobe_video)
-          assert callable(verify_rtsp_profile_transport)
-          assert Path("/app/docker/aio-entrypoint.sh").is_file()
-          assert Path("/app/scripts/onvif_profile_verify.py").is_file()
-          html = Path("/app/src/keystone/ui/index.html").read_text(encoding="utf-8")
-          assert "Refresh profiles" in html
-          assert "Actual analysis frame:" in html
-          print("config, Python modules, ONVIF tool, AIO entrypoint, and embedded Dashboard passed")
+          report = verify_aio_image()
+          print(report)
+          print("AIO_IMAGE_QUALIFICATION_OK")
           PY
+          )
+          printf '%s\n' "$qualification_output"
+          grep -Fxq 'AIO_IMAGE_QUALIFICATION_OK' <<<"$qualification_output"
+
+          rtsp_output=$(docker run --rm --network none --entrypoint python "$IMAGE" \
+            /app/scripts/rtsp_safety_smoke.py)
+          printf '%s\n' "$rtsp_output"
+          grep -Fxq 'RTSP_SAFETY_REGRESSION_OK' <<<"$rtsp_output"
 
       - name: Compare embedded Dashboard with the exact-source bundle artifact
         uses: actions/download-artifact@v4
@@ -480,8 +504,16 @@ jobs:
           cmp "$RUNNER_TEMP/aio-qualification/image-index.html" \
             "$RUNNER_TEMP/aio-qualification/dashboard-bundle/index.html"
           docker image inspect --format '{{.Id}}' "$IMAGE" > "$RUNNER_TEMP/aio-qualification/image-id.txt"
+          docker run --rm --network none --entrypoint cat "$IMAGE" \
+            /usr/share/keystone/ffmpeg-build.json \
+            > "$RUNNER_TEMP/aio-qualification/ffmpeg-build.json"
+          docker run --rm --network none --entrypoint cat "$IMAGE" \
+            /usr/share/doc/keystone/ffmpeg-build-dependencies.txt \
+            > "$RUNNER_TEMP/aio-qualification/ffmpeg-build-dependencies.txt"
           printf 'source=%s\nplatform=linux/amd64\n' "$SOURCE_SHA" > "$RUNNER_TEMP/aio-qualification/qualification.txt"
           sha256sum "$RUNNER_TEMP/aio-qualification/image-index.html" >> "$RUNNER_TEMP/aio-qualification/qualification.txt"
+          printf 'AIO FFmpeg is recorded in ffmpeg-build.json; Python CI media-tool version and SHA256 are in the Python environment artifact.\n' \
+            >> "$RUNNER_TEMP/aio-qualification/qualification.txt"
           cat "$RUNNER_TEMP/aio-qualification/qualification.txt" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload AIO image qualification record

@@ -19,7 +19,7 @@ jobs:
       actions: read
     outputs:
       source_sha: ${{ steps.validate.outputs.source_sha }}
-      branch_ci_run_id: ${{ steps.validate.outputs.branch_ci_run_id }}
+      branch_preview_run_id: ${{ steps.validate.outputs.branch_preview_run_id }}
       branch_qualification_run_id: ${{ steps.validate.outputs.branch_qualification_run_id }}
     steps:
       - uses: actions/checkout@v4
@@ -33,7 +33,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           TAG_NAME: ${{ github.ref_name }}
-          BRANCH_NAME: codex/onvif-independent-analysis
+          BRANCH_NAME: codex/onvif-independent-analysis-clean
           EXPECTED_REPOSITORY: 404404/keystone
         run: |
           set -euo pipefail
@@ -44,7 +44,7 @@ jobs:
           git fetch --no-tags origin "refs/heads/$BRANCH_NAME:refs/remotes/origin/$BRANCH_NAME"
           git merge-base --is-ancestor "$source_sha" "refs/remotes/origin/$BRANCH_NAME"
 
-          ci_run_id="$(gh run list --repo "$REPOSITORY" --workflow ci.yml \
+          preview_run_id="$(gh run list --repo "$REPOSITORY" --workflow preview-linux-amd64.yml \
             --branch "$BRANCH_NAME" --commit "$source_sha" --status success \
             --json databaseId,headSha,event --limit 20 \
             | jq -r --arg sha "$source_sha" '[.[] | select(.headSha == $sha and .event == "push")][0].databaseId // empty')"
@@ -52,20 +52,20 @@ jobs:
             --workflow phase1-baseline-qualification.yml --branch "$BRANCH_NAME" \
             --commit "$source_sha" --status success --json databaseId,headSha,event --limit 20 \
             | jq -r --arg sha "$source_sha" '[.[] | select(.headSha == $sha and .event == "push")][0].databaseId // empty')"
-          test -n "$ci_run_id" || { echo 'No successful full CI run exists for this exact source commit.'; exit 1; }
+          test -n "$preview_run_id" || { echo 'No successful Linux AMD64 Preview qualification exists for this exact source commit.'; exit 1; }
           test -n "$qualification_run_id" || { echo 'No successful baseline qualification exists for this exact source commit.'; exit 1; }
           echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
-          echo "branch_ci_run_id=$ci_run_id" >> "$GITHUB_OUTPUT"
+          echo "branch_preview_run_id=$preview_run_id" >> "$GITHUB_OUTPUT"
           echo "branch_qualification_run_id=$qualification_run_id" >> "$GITHUB_OUTPUT"
           {
             printf 'Source commit: `%s`\n' "$source_sha"
-            printf 'Branch CI run: `%s`\n' "$ci_run_id"
+            printf 'Branch Linux AMD64 Preview qualification run: `%s`\n' "$preview_run_id"
             printf 'Baseline qualification run: `%s`\n' "$qualification_run_id"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  full-ci:
+  linux-amd64-preview-qualification:
     needs: validate-release-ref
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/preview-linux-amd64.yml
     with:
       source_sha: ${{ needs.validate-release-ref.outputs.source_sha }}
     permissions:
@@ -81,8 +81,8 @@ jobs:
       contents: read
 
   publish:
-    needs: [validate-release-ref, full-ci, baseline-qualification]
-    if: ${{ needs.full-ci.result == 'success' && needs.baseline-qualification.result == 'success' }}
+    needs: [validate-release-ref, linux-amd64-preview-qualification, baseline-qualification]
+    if: ${{ needs.linux-amd64-preview-qualification.result == 'success' && needs.baseline-qualification.result == 'success' }}
     concurrency:
       group: keystone-preview-image-${{ needs.validate-release-ref.outputs.source_sha }}
       cancel-in-progress: false
@@ -137,7 +137,7 @@ jobs:
           import urllib.request
 
           tag = os.environ["IMMUTABLE_TAG"]
-          url = "https://api.github.com/user/packages/container/keystone/versions?per_page=100"
+          url = "https://api.github.com/users/404404/packages/container/keystone/versions?per_page=100"
           headers = {
               "Accept": "application/vnd.github+json",
               "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
@@ -150,7 +150,7 @@ jobs:
               if (
                   parsed_url.scheme != "https"
                   or parsed_url.netloc.lower() != "api.github.com"
-                  or parsed_url.path != "/user/packages/container/keystone/versions"
+                  or parsed_url.path != "/users/404404/packages/container/keystone/versions"
               ):
                   raise RuntimeError("Unexpected GHCR package-version pagination URL")
               request = urllib.request.Request(url, headers=headers)
@@ -198,14 +198,54 @@ jobs:
             --push --file docker/Dockerfile.aio .
           digest="$(jq -r '.["containerimage.digest"] // .containerimage.digest' "$RUNNER_TEMP/build-metadata.json")"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "build_digest=$digest" >> "$GITHUB_OUTPUT"
 
-      - name: Pull the pushed digest and verify image, config, modules, entrypoint, and bundle
+      - name: Resolve OCI index and linux/amd64 platform manifest digests
+        id: manifest
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          BUILD_DIGEST: ${{ steps.build.outputs.build_digest }}
         run: |
           set -euo pipefail
-          image_ref="$IMAGE@$DIGEST"
+          docker buildx imagetools inspect --raw "$IMAGE:$IMMUTABLE_TAG" > "$RUNNER_TEMP/immutable-manifest.json"
+          python - "$RUNNER_TEMP/immutable-manifest.json" "$BUILD_DIGEST" "$GITHUB_OUTPUT" <<'PY'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+
+          raw = Path(sys.argv[1]).read_bytes()
+          index_digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+          assert index_digest == sys.argv[2], "immutable tag manifest differs from BuildKit's published digest"
+          manifest = json.loads(raw)
+          descriptors = manifest.get("manifests")
+          if isinstance(descriptors, list):
+              matches = [
+                  item for item in descriptors
+                  if (item.get("platform") or {}).get("os") == "linux"
+                  and (item.get("platform") or {}).get("architecture") == "amd64"
+              ]
+              assert len(matches) == 1, "expected exactly one linux/amd64 child manifest"
+              platform_digest = matches[0]["digest"]
+          else:
+              assert manifest.get("mediaType", "").endswith("image.manifest.v1+json") \
+                  or manifest.get("mediaType", "").endswith("manifest.v2+json")
+              platform_digest = index_digest
+          assert platform_digest.startswith("sha256:") and len(platform_digest) == 71
+          with open(sys.argv[3], "a", encoding="utf-8") as output:
+              output.write(f"index_digest={index_digest}\n")
+              output.write(f"platform_digest={platform_digest}\n")
+          print(f"oci_index_digest={index_digest}")
+          print(f"linux_amd64_manifest_digest={platform_digest}")
+          PY
+
+      - name: Pull by platform digest and verify actual AIO image, config, tools, security, and bundle
+        id: verify-image
+        env:
+          INDEX_DIGEST: ${{ steps.manifest.outputs.index_digest }}
+          PLATFORM_DIGEST: ${{ steps.manifest.outputs.platform_digest }}
+        run: |
+          set -euo pipefail
+          image_ref="$IMAGE@$PLATFORM_DIGEST"
           docker pull --platform linux/amd64 "$image_ref"
           docker image inspect "$image_ref" > "$RUNNER_TEMP/published-image-inspect.json"
           python - "$RUNNER_TEMP/published-image-inspect.json" "$SOURCE_SHA" <<'PY'
@@ -227,60 +267,84 @@ jobs:
           docker cp keystone-preview-verify:/app/src/keystone/ui/index.html "$RUNNER_TEMP/image-index.html"
           docker rm keystone-preview-verify >/dev/null
           cmp "$RUNNER_TEMP/dashboard-index.html" "$RUNNER_TEMP/image-index.html"
-          docker run --rm --network none --entrypoint python "$image_ref" - <<'PY'
-          from pathlib import Path
+          qualification_output=$(docker run --rm -i --network none --entrypoint python "$image_ref" - <<'PY'
+          from keystone.aio_qualification import verify_aio_image
 
-          from keystone.aiport_profile_probe import parse_ffprobe_video, verify_rtsp_profile_transport
-          from keystone.config import load_config
-          from keystone.onvif_substream import discover_onvif_profiles
-
-          config = load_config("/app/config.example.yaml", use_env=False)
-          assert config.web.port == 8088 and config.aiport.enabled is False
-          assert callable(parse_ffprobe_video) and callable(verify_rtsp_profile_transport)
-          assert callable(discover_onvif_profiles)
-          assert Path("/app/docker/aio-entrypoint.sh").is_file()
-          assert Path("/app/scripts/onvif_profile_verify.py").is_file()
-          print("config, Python modules, ONVIF tool, and AIO entrypoint passed")
+          print(verify_aio_image())
+          print("AIO_IMAGE_QUALIFICATION_OK")
           PY
+          )
+          printf '%s\n' "$qualification_output"
+          grep -Fxq 'AIO_IMAGE_QUALIFICATION_OK' <<<"$qualification_output"
+
+          rtsp_output=$(docker run --rm --network none --entrypoint python "$image_ref" \
+            /app/scripts/rtsp_safety_smoke.py)
+          printf '%s\n' "$rtsp_output"
+          grep -Fxq 'RTSP_SAFETY_REGRESSION_OK' <<<"$rtsp_output"
+
+          mkdir -p "$RUNNER_TEMP/published-image-qualification"
+          docker run --rm --network none --entrypoint cat "$image_ref" \
+            /usr/share/keystone/ffmpeg-build.json \
+            > "$RUNNER_TEMP/published-image-qualification/ffmpeg-build.json"
+          docker run --rm --network none --entrypoint cat "$image_ref" \
+            /usr/share/doc/keystone/ffmpeg-build-dependencies.txt \
+            > "$RUNNER_TEMP/published-image-qualification/ffmpeg-build-dependencies.txt"
+          printf 'index_digest=%s\nplatform_manifest_digest=%s\nimage_id=%s\n' \
+            "$INDEX_DIGEST" "$PLATFORM_DIGEST" \
+            "$(docker image inspect --format '{{.Id}}' "$image_ref")" \
+            > "$RUNNER_TEMP/published-image-qualification/image-identifiers.txt"
+          echo "image_id=$(docker image inspect --format '{{.Id}}' "$image_ref")" >> "$GITHUB_OUTPUT"
 
       - name: Point the floating Preview tag to the verified immutable digest
+        id: preview_tag
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          INDEX_DIGEST: ${{ steps.manifest.outputs.index_digest }}
+          PLATFORM_DIGEST: ${{ steps.manifest.outputs.platform_digest }}
         run: |
           set -euo pipefail
-          docker buildx imagetools create --tag "$IMAGE:preview" "$IMAGE@$DIGEST"
+          docker buildx imagetools create --tag "$IMAGE:preview" "$IMAGE@$INDEX_DIGEST"
           docker buildx imagetools inspect --raw "$IMAGE:preview" > "$RUNNER_TEMP/preview-manifest.json"
-          python - "$RUNNER_TEMP/preview-manifest.json" "$DIGEST" <<'PY'
+          python - "$RUNNER_TEMP/preview-manifest.json" "$PLATFORM_DIGEST" "$GITHUB_OUTPUT" <<'PY'
           import hashlib
           import json
           import sys
           from pathlib import Path
 
           raw = Path(sys.argv[1]).read_bytes()
-          expected = sys.argv[2]
+          expected_platform_digest = sys.argv[2]
+          preview_index_digest = "sha256:" + hashlib.sha256(raw).hexdigest()
           manifest = json.loads(raw)
           descriptors = manifest.get("manifests")
           if isinstance(descriptors, list):
-              assert any(
-                  item.get("digest") == expected
-                  and (item.get("platform") or {}).get("os") == "linux"
+              matches = [
+                  item for item in descriptors
+                  if (item.get("platform") or {}).get("os") == "linux"
                   and (item.get("platform") or {}).get("architecture") == "amd64"
-                  for item in descriptors
-              ), "preview tag does not reference the qualified linux/amd64 digest"
+              ]
+              assert len(matches) == 1
+              assert matches[0].get("digest") == expected_platform_digest, \
+                  "preview tag does not reference the validated linux/amd64 manifest"
           else:
-              observed = "sha256:" + hashlib.sha256(raw).hexdigest()
-              assert observed == expected, f"preview tag digest mismatch: {observed}"
-          print(f"preview tag references {expected} for linux/amd64")
+              assert preview_index_digest == expected_platform_digest, \
+                  "preview tag does not reference the validated linux/amd64 manifest"
+          with open(sys.argv[3], "a", encoding="utf-8") as output:
+              output.write(f"preview_index_digest={preview_index_digest}\n")
+          print(f"preview_index_digest={preview_index_digest}")
+          print(f"preview_linux_amd64_manifest_digest={expected_platform_digest}")
           PY
 
       - name: Write verifiable release manifest
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-          BRANCH_CI_RUN_ID: ${{ needs.validate-release-ref.outputs.branch_ci_run_id }}
+          INDEX_DIGEST: ${{ steps.manifest.outputs.index_digest }}
+          PLATFORM_DIGEST: ${{ steps.manifest.outputs.platform_digest }}
+          PREVIEW_INDEX_DIGEST: ${{ steps.preview_tag.outputs.preview_index_digest }}
+          IMAGE_ID: ${{ steps.verify-image.outputs.image_id }}
+          BRANCH_PREVIEW_RUN_ID: ${{ needs.validate-release-ref.outputs.branch_preview_run_id }}
           BRANCH_QUALIFICATION_RUN_ID: ${{ needs.validate-release-ref.outputs.branch_qualification_run_id }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/preview-release"
+          cp -a "$RUNNER_TEMP/published-image-qualification/." "$RUNNER_TEMP/preview-release/"
           cat > "$RUNNER_TEMP/preview-release/qualification.json" <<EOF
           {
             "repository": "$GITHUB_REPOSITORY",
@@ -288,8 +352,11 @@ jobs:
             "platform": "linux/amd64",
             "immutableTag": "$IMAGE:$IMMUTABLE_TAG",
             "previewTag": "$IMAGE:preview",
-            "digest": "$DIGEST",
-            "branchCiRunId": "$BRANCH_CI_RUN_ID",
+            "ociIndexDigest": "$INDEX_DIGEST",
+            "platformManifestDigest": "$PLATFORM_DIGEST",
+            "previewIndexDigest": "$PREVIEW_INDEX_DIGEST",
+            "imageId": "$IMAGE_ID",
+            "branchLinuxAmd64PreviewRunId": "$BRANCH_PREVIEW_RUN_ID",
             "branchBaselineQualificationRunId": "$BRANCH_QUALIFICATION_RUN_ID",
             "publisherRunId": "$GITHUB_RUN_ID",
             "publisherRunAttempt": "$GITHUB_RUN_ATTEMPT"
