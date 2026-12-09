@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import json
 import re
 import socket
 import socketserver
@@ -453,13 +454,13 @@ async def _assert_same_source_playable(ffmpeg: str, ffprobe: str) -> None:
             or not report.get("keyFrameObserved")
             or report.get("decodedFrames", 0) < 1
         ):
-            trace_reads, trace_channels = _trace_interleaved_reads(ffprobe, fixture.url)
+            trace = _trace_interleaved_reads(ffprobe, fixture.url)
             raise AssertionError(
                 "same-source synthetic RTSP stream did not decode: "
                 f"probe={report!r}, methods={fixture.methods!r}, "
                 f"rtp_packets_sent={fixture.rtp_packets_sent}, "
                 f"connections={fixture.connections}, non_tcp_setup={fixture.non_tcp_setup}, "
-                f"ffmpeg_tcp_reads={trace_reads}, ffmpeg_tcp_channels={trace_channels}"
+                f"ffprobe_trace={trace!r}"
             )
         if fixture.non_tcp_setup:
             raise AssertionError("RTSP client attempted a non-TCP media transport")
@@ -489,8 +490,8 @@ async def _assert_same_source_playable(ffmpeg: str, ffprobe: str) -> None:
         canary.close()
 
 
-def _trace_interleaved_reads(ffprobe: str, url: str) -> tuple[int | None, list[int]]:
-    """Count FFmpeg's RTSP/TCP packet reads without exposing trace text or source URL."""
+def _trace_interleaved_reads(ffprobe: str, url: str) -> dict[str, object]:
+    """Classify FFmpeg RTSP/TCP trace output without exposing its text or source URL."""
     command = [
         ffprobe,
         "-hide_banner",
@@ -515,19 +516,40 @@ def _trace_interleaved_reads(ffprobe: str, url: str) -> tuple[int | None, list[i
         completed = subprocess.run(
             command,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=4,
             env=profile_media_environment(),
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return None, []
+        return {"status": "unavailable"}
     reads = [
         int(match.group(1))
         for match in re.finditer(rb"\bid=(\d+)\s+len=\d+", completed.stderr)
     ]
-    return len(reads), sorted(set(reads))
+    try:
+        payload = json.loads(completed.stdout)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        payload = None
+    packets = payload.get("packets") if isinstance(payload, dict) else None
+    stderr_lines = completed.stderr.lower().splitlines()
+    h264_errors = sum(
+        b"h264" in line and any(word in line for word in (b"error", b"invalid", b"empty"))
+        for line in stderr_lines
+    )
+    rtp_errors = sum(
+        b"rtp" in line and any(word in line for word in (b"error", b"invalid", b"missing", b"bad"))
+        for line in stderr_lines
+    )
+    return {
+        "status": "completed" if completed.returncode == 0 else "failed",
+        "interleavedReads": len(reads),
+        "channels": sorted(set(reads)),
+        "demuxedPackets": len(packets) if isinstance(packets, list) else None,
+        "h264ErrorLines": h264_errors,
+        "rtpErrorLines": rtp_errors,
+    }
 
 
 async def main() -> None:
