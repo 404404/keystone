@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: linux-amd64-preview-${{ inputs.source_sha || github.sha }}
+  group: linux-amd64-preview-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:

@@ -65,3 +65,14 @@ def test_amd64_preview_gate_is_separate_from_cross_platform_compatibility_result
     assert "not an upstream" in docs
     assert "cancelled or missing cross-platform job" in docs
     assert "exact SHA" in docs
+
+
+def test_push_workflows_do_not_require_workflow_call_inputs_for_concurrency():
+    for path in (
+        ".github/workflows/ci.yml",
+        ".github/workflows/preview-linux-amd64.yml",
+    ):
+        workflow = (ROOT / path).read_text()
+        concurrency = workflow.split("concurrency:", 1)[1].split("jobs:", 1)[0]
+        assert "inputs." not in concurrency
+        assert "github.sha" in concurrency

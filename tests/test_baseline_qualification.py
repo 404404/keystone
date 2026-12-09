@@ -69,3 +69,8 @@ def test_baseline_workflow_requires_the_complete_status_matrix():
         "candidate-timer-rerun",
     ):
         assert label in workflow
+    install = workflow.split("- name: Install pinned FFmpeg", 1)[1].split(
+        "- name: Install baseline and candidate", 1
+    )[0]
+    assert 'export PATH="$RUNNER_TEMP/bin:$PATH"' in install
+    assert 'test "$(command -v ffmpeg)" = "$RUNNER_TEMP/bin/ffmpeg"' in install

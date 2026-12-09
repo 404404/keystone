@@ -20,7 +20,7 @@ permissions:
 
 # Runs only for branch pushes, deliberate dispatches, or the gated Preview Publisher call.
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.source_sha || github.sha }}
+  group: ${{ github.workflow }}-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:

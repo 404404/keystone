@@ -73,10 +73,13 @@ jobs:
 
       - name: Install pinned FFmpeg
         run: |
+          set -euo pipefail
           python -m pip install imageio-ffmpeg==0.8.1
           mkdir -p "$RUNNER_TEMP/bin"
           ln -s "$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" "$RUNNER_TEMP/bin/ffmpeg"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          test "$(command -v ffmpeg)" = "$RUNNER_TEMP/bin/ffmpeg"
           ffmpeg -hide_banner -version 2>&1 | sed -n '1p' >> "$RUNNER_TEMP/qualification/environment.txt"
           python -c 'import importlib.metadata; print("python_ci_ffmpeg_package=" + importlib.metadata.version("imageio-ffmpeg"))' \
             >> "$RUNNER_TEMP/qualification/environment.txt"
