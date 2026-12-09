@@ -658,10 +658,27 @@ def _trace_decode_failure(ffmpeg: str, url: str) -> dict[str, object]:
         stdout = (exc.stdout or b"").decode("utf-8", errors="ignore").lower()
         stderr = (exc.stderr or b"").decode("utf-8", errors="ignore").lower()
 
+    marker_patterns = {
+        "generic_error": r"\berror\b",
+        "rtsp": r"\brtsp\b",
+        "rtp": r"\brtp\b",
+        "h264": r"\bh264\b",
+        "decoder": r"\bdecoder\b",
+        "invalid": r"\binvalid\b",
+        "timeout": r"\b(?:timeout|timed out)\b",
+        "authentication": r"\b(?:unauthorized|forbidden|authentication)\b",
+        "option": r"\b(?:option not found|unrecognized option)\b",
+        "stream_end": r"\b(?:end of file|eof|server returned)\b",
+        "input_output": r"\binput/output error\b",
+        "not_found": r"\bnot found\b",
+    }
     return {
         "timedOut": timed_out,
         "exitCode": return_code,
         "reportedFrame": bool(re.search(r"\bframe=([1-9][0-9]*)\b", stdout)),
+        "stderrMarkers": [
+            marker for marker, pattern in marker_patterns.items() if re.search(pattern, stderr)
+        ],
         "h264DecodeError": any(
             marker in stderr
             for marker in (
