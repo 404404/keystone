@@ -455,12 +455,13 @@ async def _assert_same_source_playable(ffmpeg: str, ffprobe: str) -> None:
             or report.get("decodedFrames", 0) < 1
         ):
             trace = _trace_probe_variants(ffprobe, fixture.url)
+            decode_trace = _trace_decode_failure(ffmpeg, fixture.url)
             raise AssertionError(
                 "same-source synthetic RTSP stream did not decode: "
                 f"probe={report!r}, methods={fixture.methods!r}, "
                 f"rtp_packets_sent={fixture.rtp_packets_sent}, "
                 f"connections={fixture.connections}, non_tcp_setup={fixture.non_tcp_setup}, "
-                f"ffprobe_trace={trace!r}"
+                f"ffprobe_trace={trace!r}, ffmpeg_decode_trace={decode_trace!r}"
             )
         if fixture.non_tcp_setup:
             raise AssertionError("RTSP client attempted a non-TCP media transport")
@@ -606,6 +607,78 @@ def _trace_probe_variants(ffprobe: str, url: str) -> list[dict[str, object]]:
             }
         )
     return results
+
+
+def _trace_decode_failure(ffmpeg: str, url: str) -> dict[str, object]:
+    """Report only bounded, non-sensitive categories from an FFmpeg decode retry."""
+    command = [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-v",
+        "info",
+        "-protocol_whitelist",
+        "rtsp,tcp,tls",
+        "-max_alloc",
+        "67108864",
+        "-rtsp_transport",
+        "tcp",
+        "-rw_timeout",
+        "2000000",
+        "-threads",
+        "1",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        "-i",
+        url,
+        "-map",
+        "0:v:0",
+        "-frames:v",
+        "1",
+        "-f",
+        "null",
+        "-",
+    ]
+    timed_out = False
+    try:
+        completed = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+            check=False,
+            env=profile_media_environment(),
+        )
+        return_code = completed.returncode
+        stdout = completed.stdout.decode("utf-8", errors="ignore").lower()
+        stderr = completed.stderr.decode("utf-8", errors="ignore").lower()
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        return_code = None
+        stdout = (exc.stdout or b"").decode("utf-8", errors="ignore").lower()
+        stderr = (exc.stderr or b"").decode("utf-8", errors="ignore").lower()
+
+    return {
+        "timedOut": timed_out,
+        "exitCode": return_code,
+        "reportedFrame": bool(re.search(r"\bframe=([1-9][0-9]*)\b", stdout)),
+        "h264DecodeError": any(
+            marker in stderr
+            for marker in (
+                "error while decoding",
+                "decode_slice_header",
+                "non-existing pps",
+                "no frame!",
+            )
+        ),
+        "invalidMediaData": "invalid data found" in stderr,
+        "rtpTransportError": any(
+            marker in stderr
+            for marker in ("rtp:", "connection refused", "connection reset", "end of file")
+        ),
+        "redirectPolicyTriggered": "rejecting rtsp redirect" in stderr,
+    }
 
 
 async def main() -> None:
