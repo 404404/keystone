@@ -99,10 +99,10 @@ def _rtp_payloads(nal: bytes) -> list[bytes]:
     return payloads
 
 
-def _rtp_packets(nals: list[bytes]) -> list[bytes]:
+def _rtp_packets(nals: list[bytes], *, frame_count: int = _KEYFRAME_COUNT) -> list[bytes]:
     packets: list[bytes] = []
     sequence = 1
-    for frame_index in range(_KEYFRAME_COUNT):
+    for frame_index in range(frame_count):
         frame_payloads = [payload for nal in nals for payload in _rtp_payloads(nal)]
         for index, payload in enumerate(frame_payloads):
             marker = 0x80 if index == len(frame_payloads) - 1 else 0
@@ -265,10 +265,19 @@ class _RTSPHandler(socketserver.BaseRequestHandler):
                 self._reply(headers, 200, "OK", extra="Session: keystone-local-fixture\r\n")
                 if fixture.mode == "normal":
                     try:
-                        for packet in fixture.packets:
-                            self.request.sendall(packet)
-                            fixture.rtp_packets_sent += 1
-                            time.sleep(0.01)
+                        sequence = 1
+                        timestamp = 0
+                        stop_at = time.monotonic() + 10.0
+                        while time.monotonic() < stop_at:
+                            for packet in fixture.frame_packets:
+                                repeated = bytearray(packet)
+                                struct.pack_into("!H", repeated, 6, sequence)
+                                struct.pack_into("!I", repeated, 8, timestamp)
+                                self.request.sendall(repeated)
+                                fixture.rtp_packets_sent += 1
+                                sequence = (sequence + 1) & 0xFFFF
+                            timestamp = (timestamp + 3000) & 0xFFFFFFFF
+                            time.sleep(1 / 30)
                     except OSError:
                         pass
                 return
@@ -312,6 +321,7 @@ class _RTSPFixture:
         self.rtp_packets_sent = 0
         self.non_tcp_setup = False
         self.packets = _rtp_packets(nals)
+        self.frame_packets = _rtp_packets(nals, frame_count=1)
         sps = next(nal for nal in nals if nal[0] & 0x1F == 7)
         pps = next(nal for nal in nals if nal[0] & 0x1F == 8)
         self.sprop = f"{base64.b64encode(sps).decode()},{base64.b64encode(pps).decode()}"
