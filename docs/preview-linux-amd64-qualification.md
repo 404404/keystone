@@ -1,6 +1,14 @@
 # Linux AMD64 Preview Qualification
 
-Status: qualification pending for the clean development branch's next commit.
+Status: **not qualified** for the current development branch.
+
+At the recorded check, the remote branch `codex/independent-analysis-camera-management`
+pointed to `acf9ebe626d55d7dc699aa2c470f90434bb97afb`. No Actions run was returned for that
+SHA or its preceding feature commits, even though the repository reports Actions enabled and
+the branch-specific workflow files are active and include this branch. The cause is unresolved.
+The successful runs for `5b3d7ee85614f75bd5829a60f23bf4a9f5f7c87b` qualify only that older SHA.
+Do not treat missing runs as success or publish an image until the exact candidate SHA has a
+complete AMD64 and baseline result set.
 
 This qualification is for the standalone Linux AMD64 AIO Preview. It is not an upstream
 release qualification, a multi-platform release qualification, or production approval.
@@ -42,4 +50,5 @@ not deploy or start a container.
 
 This file describes the gate contract. Run IDs, cross-platform outcomes, exact source SHA, and
 image digests belong to the successful GitHub Actions artifacts and are not inferred from local
-tests or from another commit.
+tests or from another commit. No Dashboard screenshot, browser result, candidate image digest,
+or current-branch qualification result is available yet.

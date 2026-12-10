@@ -2,8 +2,8 @@
 
 Audit date: 2026-12-08
 
-This is the historical Phase 1 audit. The current Linux AMD64 Preview gate and publication
-contract are documented in [Linux AMD64 Preview Qualification](preview-linux-amd64-qualification.md).
+This is the historical Phase 1 audit. Some security findings and workflow statements below were
+resolved or superseded later. The current feature status is in [Preview implementation status](onvif-independent-analysis-preview.md), the camera-management design is in [Independent analysis and camera management](independent-analysis-camera-management.md), and the current Linux AMD64 gate is in [Linux AMD64 Preview Qualification](preview-linux-amd64-qualification.md).
 
 ## Frozen source and remote state
 

@@ -58,7 +58,7 @@ def test_baseline_workflow_requires_the_complete_status_matrix():
     root = Path(__file__).resolve().parents[1]
     workflow = (root / ".github/workflows/phase1-baseline-qualification.yml").read_text()
 
-    assert "codex/onvif-independent-analysis-clean" in workflow
+    assert "codex/independent-analysis-camera-management" in workflow
     assert "verify_baseline_qualification.py" in workflow
     for label in (
         "baseline-ruff",

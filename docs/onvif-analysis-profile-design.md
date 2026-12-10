@@ -2,6 +2,8 @@
 
 Audit date: 2026-12-08
 
+> Historical Phase 0/1 audit. Sections below record the source and findings at that audit date; later fixes and camera-management implementation are tracked in [Independent analysis and camera management](independent-analysis-camera-management.md) and [Preview implementation status](onvif-independent-analysis-preview.md). Do not use the Phase 1 plan sections below as current implementation status.
+
 ## Implementation status
 
 This branch implements on-demand, read-only ONVIF profile discovery and a Dashboard view for paired AI Port cameras. Discovery uses the paired RTSP endpoint to query ONVIF Media services, retrieves each profile's stream URI, and only lists profiles whose `VideoSourceConfiguration.SourceToken` matches the unique profile mapped to the paired URI. Credentials and RTSP URIs are used only by the internal ONVIF/probe path and are excluded from status responses and application logs.

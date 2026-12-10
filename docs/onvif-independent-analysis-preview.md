@@ -1,5 +1,7 @@
 # ONVIF Independent Analysis Preview: Implementation Status
 
+For the camera-management implementation and frozen B-group limits, see [Independent analysis and camera management](independent-analysis-camera-management.md). This document describes the earlier `5b3d7ee` Preview baseline; it is not qualification evidence for the current development branch HEAD.
+
 This document records implementation and qualification separately. Code presence does not mean that an ONVIF camera, Protect pairing, event timeline, GPU backend or published image has passed field qualification.
 
 ## Implemented in the independent branch
@@ -11,15 +13,17 @@ This document records implementation and qualification separately. Code presence
 - Profile choice and per-camera analysis FPS/maximum width are stored in a private local JSON file. Startup blocks a saved non-default choice until its pairing, source tokens, playability and view compatibility have been revalidated.
 - Candidate readers are sampled before switching. Concurrent changes supersede stale candidates; failed candidates are stopped and the active input is retained. The analyzer does not silently move back to a higher-load stream.
 - The Dashboard exposes declaration, measurements, discovery and playback states, reader state, settings and management login. Read-only APIs remain compatible. Mutating endpoints require a configured password, HTTPS, same-origin checks, a session cookie and a CSRF token. The Dashboard IP allowlist is not treated as authentication.
+- The current camera-management work adds a Settings page, global defaults, camera-level snapshot/package/LPR/name overrides, versioned settings persistence, and separate models/runtime and reader diagnostics. This working tree still requires complete Python and Dashboard qualification for its exact SHA.
+- Native LPR runs through a shared `PlateObservation` adapter contract. OSD OCR is not available and is rejected by the write API; the current OCR alphabet is unsuitable for Chinese plate prefixes.
 - A nested `analysisStream` schema v1 is present in `GET /api/status`; its field definitions are in [hardwarestatus-api-contract.md](hardwarestatus-api-contract.md).
 - GitHub Actions definitions cover Python/Ruff, Dashboard checks, synthetic-browser smoke, AIO image verification, exact-commit baseline comparison and gated GHCR publication. Qualification records are valid only for their exact source SHA. The GHCR workflow refuses an existing immutable commit tag and moves `:preview` only after digest validation.
 - A manual, digest-pinned Preview Compose and operating instructions are in [deploy/preview/README.md](../deploy/preview/README.md).
 
 ## Implemented with qualification limits
 
-- RTSP redirect diagnostics are watched and the FFmpeg child process is terminated if a redirect is reported. This is process-level detection, not an operating-system egress sandbox; a redirected connection could begin before the watcher stops the process.
+- Independent-profile media tools are accepted only after the FFmpeg, FFprobe and runtime library hashes match the AIO build manifest. The AIO FFmpeg patch rejects RTSP redirects before following `Location` and rejects cross-origin SDP control targets. The independent-profile path also requires a numeric IP locator, uses TCP transport for probes, and strips dynamic-loader override variables from its child environment. These checks protect the independent profile path; they do not create an operating-system egress sandbox for unrelated application traffic.
 - The media locator contains the credential inherited from Protect's paired RTSP URI when passed to FFprobe/FFmpeg. It is not returned in API data or logs, but same-UID or privileged processes can inspect the argument vector. The Preview host must not run untrusted local workloads.
-- A candidate view is accepted only if its source token matches and its aspect ratio matches the paired measurement, with matching source-configuration token or matching declared crop/orientation/mirror bounds. This conservative check does not prove optical calibration or event-coordinate equivalence on a real camera.
+- A candidate view is accepted only if its source token matches, its source-configuration token or explicit source bounds/rotation/mirror match, and its displayed aspect ratio maps to the paired profile. When the shared Protect reader has no FFprobe input observation, the paired ONVIF declaration supplies the comparison geometry; the candidate still needs its own decoded-frame observation. This does not prove optical calibration or event-coordinate equivalence on a real camera.
 - Switching resets tracker geometry while retaining event history. Protect camera identity is retained. The existing event clock is used, but timestamp alignment between independent RTSP sessions has not been field-qualified.
 - Person, vehicle, animal, package, license-plate and loitering behavior continues through the existing analyzer/tracker path. No physical camera event, region, snapshot or AI Key result has been qualified with a selected secondary Profile.
 - The UI browser test uses a synthetic in-memory fixture. Its output and screenshot are not evidence of a discovered or playable camera Profile.
@@ -27,11 +31,11 @@ This document records implementation and qualification separately. Code presence
 ## Not yet qualified or completed
 
 - A passing Actions result for one SHA does not qualify a later branch head. Check the Python suite, Ruff, frontend checks, browser run, AIO image build and baseline comparison for the exact source SHA before publication.
-- No image has been published to GHCR. There is no image digest, CI run ID or Publisher run ID yet.
-- No Preview container has been started. The Compose file is prepared for manual import and requires the owner to create isolated networks, set a unique Preview IP and supply an approved test target.
+- The accepted 5b3d7ee Preview image is not rebuilt or replaced by this working-tree development. A later image needs complete Actions qualification and post-pull runtime verification for its exact new SHA.
+- The current Preview container is an existing field-test environment. This branch work does not operate it, change its configuration, or claim its field results as evidence for the new code.
 - The prior report of two same-source Profiles and a paired URI match is user-provided evidence. It has not been independently re-run or stored in this repository; the secondary stream remains unqualified unless a new bounded probe reports successful negotiation, packets, keyframe and decode.
 - Hardware decode/VA-API/OpenVINO, sustained performance, all event types, crop/FOV mapping, timestamp synchronization, reconnect behavior under a real camera, and isolated Protect recording behavior require qualification on the future Intel AI host and an isolated Protect target.
 
 ## Safety boundary
 
-The independent branch has been pushed to the personal Fork. The implementation and preparation work does not alter the RS820+ STABLE container, production Keystone data, Protect, NVR, cameras, Lucky or production networks. No GHCR image has been published, the Preview has not been deployed, and no upstream pull request has been submitted.
+The independent branch is developed on the personal Fork. The work described here does not alter the STABLE container, production Keystone data, Protect, NVR, cameras, reverse proxy or production networks. It does not publish an image, operate the Preview container, or submit an upstream pull request.
