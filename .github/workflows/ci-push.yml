@@ -6,6 +6,7 @@ on:
       - main
       - codex/onvif-independent-analysis
       - codex/onvif-independent-analysis-clean
+      - codex/independent-analysis-camera-management
 
 permissions:
   contents: read
@@ -19,6 +20,6 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       source_sha: ${{ github.sha }}
-      linux_amd64_preview: false
+      linux_amd64_preview: ${{ github.ref_name == 'codex/independent-analysis-camera-management' }}
     permissions:
       contents: read

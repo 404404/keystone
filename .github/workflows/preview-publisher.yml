@@ -113,6 +113,10 @@ jobs:
           npm ci
           npm run build
           cp ../src/keystone/ui/index.html "$RUNNER_TEMP/dashboard-index.html"
+          grep -Fq 'Camera Settings' "$RUNNER_TEMP/dashboard-index.html"
+          grep -Fq 'Global Defaults' "$RUNNER_TEMP/dashboard-index.html"
+          grep -Fq 'Models / Runtime' "$RUNNER_TEMP/dashboard-index.html"
+          grep -Fq 'Diagnostics' "$RUNNER_TEMP/dashboard-index.html"
           grep -Fq 'Refresh profiles' "$RUNNER_TEMP/dashboard-index.html"
           grep -Fq 'Actual analysis frame:' "$RUNNER_TEMP/dashboard-index.html"
 

@@ -325,7 +325,7 @@ jobs:
       - name: Run Dashboard checks and real-browser smoke tests
         shell: bash
         env:
-          DASHBOARD_SCREENSHOT: ${{ runner.temp }}/dashboard-synthetic-fixture.png
+          DASHBOARD_SCREENSHOT_DIR: ${{ runner.temp }}/dashboard-screenshots
           SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
         run: |
           set +e
@@ -361,6 +361,13 @@ jobs:
               run_check browser-install npx playwright install --with-deps chromium
               if grep -q '^browser-install=0$' "$report/status.txt"; then
                 run_check browser-smoke node browser-smoke.mjs
+                if grep -q '^browser-smoke=0$' "$report/status.txt"; then
+                  run_check browser-screenshots bash -c '
+                    layouts=$(find "$1" -maxdepth 1 -type f -name "settings-*.png" | wc -l)
+                    auth=$(find "$1" -maxdepth 1 -type f -name "management-login-error-*.png" | wc -l)
+                    test "$layouts" -eq 5 && test "$auth" -eq 1
+                  ' bash "$DASHBOARD_SCREENSHOT_DIR"
+                fi
               fi
             fi
           fi
@@ -392,12 +399,12 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload synthetic browser screenshot
+      - name: Upload synthetic Settings viewport screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: dashboard-synthetic-fixture-${{ inputs.source_sha || github.sha }}
-          path: ${{ runner.temp }}/dashboard-synthetic-fixture.png
+          name: dashboard-settings-viewports-${{ inputs.source_sha || github.sha }}
+          path: ${{ runner.temp }}/dashboard-screenshots/*.png
           if-no-files-found: warn
           retention-days: 30
 

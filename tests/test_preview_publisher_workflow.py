@@ -62,15 +62,36 @@ def test_amd64_preview_gate_is_separate_from_cross_platform_compatibility_result
         ROOT / ".github/workflows/preview-linux-amd64-push.yml"
     ).read_text()
     assert "linux_amd64_preview: true" in preview
-    assert "codex/independent-analysis-camera-management" not in cross_platform_push
+    for branch in ("main", "codex/onvif-independent-analysis", "codex/onvif-independent-analysis-clean"):
+        assert f"- {branch}" in cross_platform_push
+    assert "codex/independent-analysis-camera-management" in cross_platform_push
+    assert "linux_amd64_preview: ${{ github.ref_name == 'codex/independent-analysis-camera-management' }}" in cross_platform_push
     assert "fromJSON(inputs.linux_amd64_preview" in ci
     assert "if: ${{ !inputs.linux_amd64_preview || matrix.runner" not in ci
     assert "macos-test.result == 'success'" in ci
     assert "continue-on-error" not in preview + ci
     assert "not an upstream" in docs
-    assert "Linux ARM is not run" in docs
+    assert "Linux ARM matrix entry" in docs
     assert "Cross-platform compatibility remains unqualified" in docs
     assert "exact SHA" in docs
+
+
+def test_dashboard_publisher_checks_the_settings_contract_and_layout_smoke_artifacts():
+    publisher = (ROOT / ".github/workflows/preview-publisher.yml").read_text()
+    ci = (ROOT / ".github/workflows/ci.yml").read_text()
+    browser = (ROOT / "web/browser-smoke.mjs").read_text()
+
+    for label in ("Camera Settings", "Global Defaults", "Models / Runtime", "Diagnostics"):
+        assert f"grep -Fq '{label}'" in publisher
+    assert "grep -Fq 'Refresh profiles'" in publisher
+    assert "grep -Fq 'Actual analysis frame:'" in publisher
+    assert 'DASHBOARD_SCREENSHOT_DIR:' in ci
+    assert 'dashboard-settings-viewports-' in ci
+    for width in (1920, 1440, 1280, 1024, 390):
+        assert str(width) in browser
+    assert "Sign in failed. Confirm HTTPS access and the management password." in browser
+    assert 'profileRefreshCsrf, "fixture-csrf-token"' in browser
+    assert 'defaultsUpdateCsrf, "fixture-csrf-token"' in browser
 
 
 def test_push_workflows_do_not_require_workflow_call_inputs_for_concurrency():

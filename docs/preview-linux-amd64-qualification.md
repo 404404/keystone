@@ -29,10 +29,11 @@ source SHA and requires all of these checks:
 - Baseline comparison against upstream main, with complete baseline/candidate Ruff and test
   results plus separate focused timer rerun results.
 
-This branch is excluded from the regular cross-platform push matrix while this work is scoped
-to the RS820+ Linux AMD64 Preview. The `macos-test` job is explicitly skipped for that gate,
-and Linux ARM is not run. Neither result is reported as passing or substituted for the AMD64
-qualification. Cross-platform compatibility remains unqualified.
+The feature branch is present in `ci-push.yml` and calls the shared CI with
+`linux_amd64_preview: true`. That mode runs Linux AMD64 qualification checks while explicitly
+skipping `macos-test` and the Linux ARM matrix entry. Those results must remain **skipped / not
+run**, never pass. Cross-platform compatibility remains unqualified. Existing branches keep
+their prior full matrix behavior.
 
 ## Publisher rules
 
