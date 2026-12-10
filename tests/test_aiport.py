@@ -12,6 +12,7 @@ import socket
 import ssl
 import struct
 import sys
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -2166,6 +2167,8 @@ async def test_flv_relay_observes_input_not_output_media_and_redacts_source_url(
     assert relay.input_observed["width"] == 704
     assert relay.input_observed["displayAspectRatio"] == "16:9"
     assert relay.input_observed["fps"] == 0.8
+    observed_at = datetime.fromisoformat(relay.input_observed["observedAt"])
+    assert observed_at.tzinfo is not None
     assert "secret" not in caplog.text
     assert "/private" not in caplog.text
 

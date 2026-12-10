@@ -208,6 +208,7 @@ async def test_profile_refresh_keeps_analyzer_input_and_hides_rtsp_uri(tmp_path:
         OnvifProfile("profile-low", "H264", 640, 360, 10, 512, "source-1", "Low", False),
         "rtsp://user:fixture-secret@127.0.0.1:554/low",
     )
+    probe_observed_at = "2026-12-10T01:02:03+00:00"
     monkeypatch.setattr("keystone.aiport.discover_onvif_profiles", AsyncMock(return_value=[profile]))
     monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
     monkeypatch.setattr(
@@ -216,7 +217,16 @@ async def test_profile_refresh_keeps_analyzer_input_and_hides_rtsp_uri(tmp_path:
     )
     monkeypatch.setattr(
         "keystone.aiport.probe_paired_relay",
-        AsyncMock(return_value={"codec": "h264", "width": 3840, "height": 2160, "fps": 14.8, "bitrateKbps": 6200.0}),
+        AsyncMock(
+            return_value={
+                "codec": "h264",
+                "width": 3840,
+                "height": 2160,
+                "fps": 14.8,
+                "bitrateKbps": 6200.0,
+                "observedAt": probe_observed_at,
+            }
+        ),
     )
 
     try:
@@ -231,11 +241,33 @@ async def test_profile_refresh_keeps_analyzer_input_and_hides_rtsp_uri(tmp_path:
         assert status["analysisStream"]["schemaVersion"] == 1
         assert status["analysisStream"]["profileDiscoveryStatus"] == "partial"
         assert status["analysisStream"]["observed"] is not None
-        assert status["analysisStream"]["observedAt"] is None
+        assert status["analysisStream"]["observedAt"] == probe_observed_at
         assert status["analysisStream"]["profileDiscoveryTimestamp"] is not None
+        assert (
+            status["analysisStream"]["profileDiscoveryTimestamp"]
+            == status["profileDiscovery"]["lastRefresh"]
+        )
+        assert status["analysisStream"]["profileDiscoveryTimestamp"] != probe_observed_at
         assert status["analysisStream"]["availableProfiles"][0]["observed"] is None
         assert status["analysisStream"]["availableProfiles"][0]["observedAt"] is None
         assert "profileToken" not in status["analysisStream"]["availableProfiles"][0]
+
+        active_reader_observed_at = "2026-12-10T01:03:04+00:00"
+        relay.input_observed = {
+            "source": "active_rtsp_reader",
+            "codec": "h264",
+            "width": 3840,
+            "height": 2160,
+            "fps": 14.8,
+            "observedAt": active_reader_observed_at,
+        }
+        status = svc.status()["pairedCameras"][0]
+        assert status["analysisStream"]["observedAt"] == active_reader_observed_at
+        assert status["analysisStream"]["observedSource"] == "active_rtsp_reader"
+        assert (
+            status["analysisStream"]["observedAt"]
+            != status["analysisStream"]["profileDiscoveryTimestamp"]
+        )
         assert cam.stream_url == stream_url
         assert cam.relay is relay
         assert cam.analyzer_task is analyzer
