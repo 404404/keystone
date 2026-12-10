@@ -69,6 +69,7 @@ class OnvifProfileStream:
     observed: dict[str, object] | None = None
     playback: dict[str, object] | None = None
     view_compatible: bool | None = None
+    view_compatibility_reason: str | None = None
 
 
 def _local_name(tag: str) -> str:
@@ -503,26 +504,69 @@ def _build_rtsp_url(raw_uri: str, main_parsed: urllib.parse.ParseResult) -> str 
     )
 
 
-def profile_view_compatibility(
-    candidate: OnvifProfile, paired: OnvifProfile
-) -> bool | None:
-    """Return whether source crop/orientation is provably the same as the paired profile."""
+def _display_aspect(profile: OnvifProfile, observed: dict[str, object] | None) -> float | None:
+    if observed is not None:
+        dar = observed.get("displayAspectRatio")
+        if isinstance(dar, str) and (match := re.fullmatch(r"(\d{1,5}):(\d{1,5})", dar)):
+            numerator, denominator = map(int, match.groups())
+            if numerator > 0 and denominator > 0:
+                return numerator / denominator
+        sar = observed.get("sampleAspectRatio")
+        if isinstance(sar, str) and (match := re.fullmatch(r"(\d{1,5}):(\d{1,5})", sar)):
+            numerator, denominator = map(int, match.groups())
+            if numerator > 0 and denominator > 0:
+                return profile.width * numerator / (profile.height * denominator)
+    if profile.width > 0 and profile.height > 0:
+        return profile.width / profile.height
+    return None
+
+
+def profile_view_compatibility_result(
+    candidate: OnvifProfile,
+    paired: OnvifProfile,
+    candidate_observed: dict[str, object] | None = None,
+    paired_observed: dict[str, object] | None = None,
+) -> tuple[bool | None, str]:
+    """Return a fail-closed geometry result and a stable reason code."""
     if not candidate.source_token or candidate.source_token != paired.source_token:
-        return False
-    if candidate.width * paired.height != paired.width * candidate.height:
-        # This build does not transform zones or event boxes across aspect ratios.
-        return False
+        return False, "source_token_mismatch"
     candidate_view = (
         candidate.source_bounds,
         candidate.source_rotation,
         candidate.source_mirror,
     )
     paired_view = (paired.source_bounds, paired.source_rotation, paired.source_mirror)
-    if candidate.source_config_token and candidate.source_config_token == paired.source_config_token:
-        return True
-    if all(value is not None for value in candidate_view + paired_view):
-        return candidate_view == paired_view
-    return None
+    same_source_view = bool(
+        candidate.source_config_token
+        and candidate.source_config_token == paired.source_config_token
+    )
+    if not same_source_view:
+        if all(value is not None for value in candidate_view + paired_view):
+            if candidate_view != paired_view:
+                return False, "source_view_mismatch"
+            same_source_view = True
+    if not same_source_view:
+        return None, "source_view_unproven"
+
+    candidate_aspect = _display_aspect(candidate, candidate_observed)
+    paired_aspect = _display_aspect(paired, paired_observed)
+    if candidate_aspect is None or paired_aspect is None:
+        return None, "display_aspect_unobserved"
+    if abs(candidate_aspect - paired_aspect) > 0.01:
+        return False, "display_aspect_mismatch"
+    return True, "same_source_view_and_display_aspect"
+
+
+def profile_view_compatibility(
+    candidate: OnvifProfile,
+    paired: OnvifProfile,
+    candidate_observed: dict[str, object] | None = None,
+    paired_observed: dict[str, object] | None = None,
+) -> bool | None:
+    """Return whether source crop/orientation and display geometry are safely mappable."""
+    return profile_view_compatibility_result(
+        candidate, paired, candidate_observed, paired_observed
+    )[0]
 
 
 def _same_stream_target(url_a: str, url_b: str) -> bool:

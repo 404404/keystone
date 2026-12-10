@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import math
+import time
 import urllib.request
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
@@ -235,6 +236,11 @@ class YoloxDetector:
 
         self._session: Any = None
         self._input_name: str = "images"
+        self._load_state = "unloaded"
+        self._last_error_type: str | None = None
+        self._inference_count = 0
+        self._inference_failures = 0
+        self._last_infer_ms: float | None = None
         self._grids, self._strides = _build_yolox_grids(self.input_size)
         self._lock = asyncio.Lock()
 
@@ -246,11 +252,35 @@ class YoloxDetector:
     def active_provider(self) -> str:
         return session_provider_label(self._session) if self._session is not None else "unloaded"
 
+    @property
+    def ready(self) -> bool:
+        """True only after the ONNX session and its input binding have been initialized."""
+        return self._load_state == "ready" and self._session is not None
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "state": self._load_state,
+            "ready": self.ready,
+            "provider": self.active_provider,
+            "inferenceCount": self._inference_count,
+            "inferenceFailures": self._inference_failures,
+            "lastInferMs": self._last_infer_ms,
+            "lastErrorType": self._last_error_type,
+        }
+
     async def prepare(self) -> None:
         async with self._lock:
-            if self._session is not None:
+            if self.ready:
                 return
-            await asyncio.to_thread(self._load_sync)
+            self._load_state = "loading"
+            self._last_error_type = None
+            try:
+                await asyncio.to_thread(self._load_sync)
+            except Exception as exc:
+                self._load_state = "failed"
+                self._last_error_type = type(exc).__name__
+                raise
 
     def _load_sync(self) -> None:
         self.model_dir.mkdir(parents=True, exist_ok=True)
@@ -260,7 +290,7 @@ class YoloxDetector:
             LOG.info("Downloading Apache-2.0 %s ONNX model -> %s", self.variant, self.model_path)
             _download_verified(self.url, self.model_path, YOLOX_SHA256[self.variant])
 
-        self._session, _ = create_onnx_session(
+        session, _ = create_onnx_session(
             self.model_path,
             threads=self.threads,
             acceleration=self.acceleration,
@@ -271,7 +301,10 @@ class YoloxDetector:
             allow_coreml=self.acceleration is not None and self.acceleration.coreml_compute_units == "ALL",
             label=f"aiport:{self.variant}",
         )
-        self._input_name = self._session.get_inputs()[0].name
+        input_name = session.get_inputs()[0].name
+        self._session = session
+        self._input_name = input_name
+        self._load_state = "ready"
         LOG.info(
             "Loaded %s ONNX detector from %s (input=%dx%d, provider=%s, threads=%d)",
             self.variant,
@@ -284,7 +317,16 @@ class YoloxDetector:
 
     async def detect(self, image_bytes: bytes) -> list[Detection]:
         await self.prepare()
-        return await asyncio.to_thread(self._detect_sync, image_bytes)
+        started = time.perf_counter()
+        try:
+            detections = await asyncio.to_thread(self._detect_sync, image_bytes)
+        except Exception:
+            self._inference_failures += 1
+            self._last_infer_ms = round((time.perf_counter() - started) * 1000, 2)
+            raise
+        self._inference_count += 1
+        self._last_infer_ms = round((time.perf_counter() - started) * 1000, 2)
+        return detections
 
     def _detect_sync(self, image_bytes: bytes) -> list[Detection]:
         with Image.open(BytesIO(image_bytes)) as img:

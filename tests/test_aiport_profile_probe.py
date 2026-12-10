@@ -29,6 +29,8 @@ def test_parse_ffprobe_video_measures_packets_separately_from_stream_declaration
         "codec": "h264",
         "width": 1280,
         "height": 720,
+        "sampleAspectRatio": None,
+        "displayAspectRatio": None,
         "fps": 25.0,
         "bitrateKbps": 300.0,
         "sampleSeconds": 0.08,
@@ -41,6 +43,23 @@ def test_parse_ffprobe_video_rejects_invalid_or_missing_video_stream():
     assert parse_ffprobe_video(b'{"streams": []}') is None
 
 
+def test_parse_ffprobe_video_keeps_sample_and_display_aspect_ratios():
+    raw = json.dumps({
+        "streams": [{
+            "codec_name": "h264",
+            "width": 704,
+            "height": 576,
+            "sample_aspect_ratio": "32:22",
+            "display_aspect_ratio": "16:9",
+        }],
+        "packets": [],
+    }).encode()
+    observed = parse_ffprobe_video(raw)
+    assert observed is not None
+    assert observed["sampleAspectRatio"] == "32:22"
+    assert observed["displayAspectRatio"] == "16:9"
+
+
 def test_parse_ffprobe_video_keeps_dimensions_when_frame_count_is_unavailable():
     raw = json.dumps(
         {"streams": [{"codec_name": "h264", "width": 640, "height": 360, "nb_read_frames": "N/A"}]}
@@ -50,6 +69,8 @@ def test_parse_ffprobe_video_keeps_dimensions_when_frame_count_is_unavailable():
         "codec": "h264",
         "width": 640,
         "height": 360,
+        "sampleAspectRatio": None,
+        "displayAspectRatio": None,
         "fps": None,
         "bitrateKbps": None,
         "sampleSeconds": None,
@@ -102,6 +123,8 @@ async def test_probe_rtsp_profile_returns_bounded_video_measurements(monkeypatch
         "codec": "h265",
         "width": 640,
         "height": 360,
+        "sampleAspectRatio": None,
+        "displayAspectRatio": None,
         "fps": 10.0,
         "bitrateKbps": 80.0,
         "sampleSeconds": 0.1,

@@ -23,11 +23,23 @@ All timestamps are RFC 3339 UTC strings. Unknown measurements are `null`; they a
 | `activeAnalysisStream` | Input that is producing analyzer frames | `protect_paired` or `onvif_profile` | `null` until the selected input has produced an analyzer frame; use `selectedAnalysisProfile` for requested mode |
 | `selectedAnalysisProfile` | Stable opaque profile ID, or `follow_protect_paired_stream` | Configuration state | Preserved but not trusted until restart revalidation completes |
 | `activeAnalysisProfile` | Opaque ID used by the analyzer after it has produced a frame | Runtime state | `null` until a selected profile is active |
-| `status` | Analyzer state | Enum-like string | Current values include `active`, `starting`, `revalidating`, `failed` |
+| `status` | Analyzer task, child-process and fresh-frame state | `active`, `starting`, `degraded`, `stalled`, `reconnecting`, `revalidating`, `failed`, `stopped` | `active` requires both the analyzer task and FFmpeg process plus a fresh frame |
+| `statusReason` | Stable health reason such as stale frame, below-target FPS, or stopped analyzer task | Safe reason code | `null` when the reported state has no additional reason |
 | `failure` | Safe fixed reason code | No unit | `null` when there is no current failure; contains no exception or URL text |
 | `switchFailure` | Last profile-switch failure reason | Safe fixed reason code | `null` after a successful switch; preserved while the previous analysis source is restored |
-| `readerRunning` | Current shared paired or dedicated analysis reader state | Boolean | `false` when stopped or not yet created |
+| `readerRunning` / `readerProcessAlive` | Analyzer FFmpeg child-process liveness | Boolean | Does not imply the owning task or frame delivery is healthy |
+| `readerTaskRunning` | Analyzer coroutine/task liveness | Boolean | A live child without its owner is reported as failed |
+| `readerPid` | Analyzer FFmpeg process ID | PID | `null` when the process is stopped |
+| `readerGeneration` | Analyzer child-process generation | Integer | Increments when the analyzer child starts |
+| `readerStartedAt` / `readerLastExitAt` | Analyzer child lifecycle timestamps | RFC 3339 UTC | `null` before a process starts or exits |
+| `readerLastExitCode` | Last child process exit status | Integer | `null` if the child has not exited |
+| `readerFirstFrameLatencyMs` | Delay from child process start to its first JPEG frame | Milliseconds | `null` until a child produces a frame |
+| `readerLastFrameAgeSeconds` | Age of the last analyzer frame | Seconds | `null` before a frame; stale frame makes the reader `stalled` |
+| `readerLastFailure` | Stable reason for the last reader exit | Safe reason code | `null` when no reader failure was recorded |
 | `readerRestarts` | Reader restart count accumulated for this camera state | Count since `counterEpoch` | Zero before a restart |
+| `analysisInputRelayRestarts` / `protectRelayRestarts` | Restart counters for the analysis-only input relay and original Protect relay | Count since `counterEpoch` | These counters remain separate |
+| `readerQueueOverflows` | Local analysis fan-out queue overflow count | Count since `counterEpoch` | Zero before overflow |
+| `readerRelayRunning` | Whether the analysis input relay is currently running | Boolean | Separate from analyzer child liveness |
 | `fallbackCount` | Candidate validation or superseded switch failures | Count since camera state creation | This does not mean the analyzer silently switched back to the Protect stream |
 | `lastSwitch` | Last committed analysis-source selection time | RFC 3339 UTC | `null` before a setting is changed |
 | `protectDeclared` | Width, height, FPS and audio supplied in Protect's pairing message | Pixels, frames/s, boolean | Codec and bitrate are `null` because Protect did not provide them |
@@ -48,11 +60,24 @@ All timestamps are RFC 3339 UTC strings. Unknown measurements are `null`; they a
 | `availableProfiles[].playback` | Probe transport, media-packet, keyframe, decoded-frame and safe reason results | Counts and booleans | Does not contain raw FFmpeg output or URI |
 | `inputResolution` | Measured input dimensions from the active mode's recent FFprobe result | Pixels | `null` until measured |
 | `analysisResolution` | Dimensions parsed from the actual JPEG frame emitted to the detector | Pixels | `null` until a detector frame is read |
-| `analysisResolutionMeasuredAt` | Time the observed detector-frame dimensions last changed | RFC 3339 UTC | `null` until observed |
+| `analysisResolutionMeasuredAt` | Time the current analyzer child first delivered an inspected frame, or its dimensions changed | RFC 3339 UTC | `null` until observed |
 | `analysisMaxWidth` | Per-camera maximum analysis width, or the existing global default | Pixels | This is a configuration cap, not the actual frame width |
+| `configuredAnalysisFps` / `configuredAnalysisMaxWidth` | Per-camera overrides | Frames/s and pixels | `null` means inherit the global default or existing Keystone configuration |
+| `configuredSnapshotMaxWidth` / `effectiveSnapshotMaxWidth` | Per-camera snapshot-width override and current effective value | Pixels; `0` disables the separate larger snapshot output | Configured `null` means inherit |
+| `effectivePackageDetection` / `configuredPackageDetection` | Package setting after Keystone availability and Protect's per-camera enabled-type authorization; plus nullable camera override | Boolean | `false` if the model is unavailable, disabled, or Protect did not enable package detection |
+| `effectiveLprProvider` / `configuredLprProvider` | Current native LPR provider state and nullable camera override | `native`, `disabled`, or `unavailable` | OSD OCR is not accepted by the write API and is not implemented |
+| `friendlyNameOverride` | Per-camera Dashboard label override | UTF-8 string | `null` means use existing Protect/configured name resolution |
 | `analysisFpsTarget` | Per-camera target sampling rate, or the existing global default | Frames/s | Configuration value |
 | `analysisFpsObserved` | Frames delivered to analysis over the rolling observation window | Frames/s | `null` until at least two frame timestamps exist |
 | `analysisFpsWindowSeconds` | Rolling window for observed analysis FPS | Seconds | Current value `60` |
+| `inferenceFpsObserved` | Successful detector invocation timestamps over the recent window | Inferences/s | `null` until at least two successful inference timestamps exist; failures have a separate counter |
+| `inferenceCount` / `inferenceFailures` | YOLOX detector calls and failures | Count since camera state creation | Does not count detector boxes or Protect events |
+| `inferenceLastMs` / `inferenceP50Ms` / `inferenceP95Ms` | Recent YOLOX execution time samples | Milliseconds, up to five minutes | `null` until a duration sample exists |
+| `packageInferenceCount` / `packageInferenceAttempts` / `packageInferenceFailures` | Successful D-FINE scans, attempted scans, and failed scans | Count since camera state creation | Attempts = successful scans + failures; separate from package events |
+| `packageInferenceLastMs` / `packageInferenceP50Ms` / `packageInferenceP95Ms` | Most recent and recent per-camera D-FINE scan duration | Milliseconds, up to five minutes for percentiles | Percentiles include successful and failed attempts; `null` until a duration sample exists |
+| `lprInferenceCount` / `lprInferenceFailures` | Native LPR scan calls and failures | Count since camera state creation | Separate from recognized plates and Protect events |
+| `lprInferenceLastMs` / `lprInferenceP50Ms` / `lprInferenceP95Ms` | Recent per-camera native LPR scan duration | Milliseconds, up to five minutes | `null` until a successful duration sample exists |
+| `aiport.packageDetection.scanIntervalSeconds` | Configured base interval between package scans; person-follow-up scans may run sooner | Seconds | Does not include or predict follow-up scans |
 | `decoderBackend` | FFmpeg decode backend attached to the active analyzer | `software`, `vaapi`, `videotoolbox`, or unknown backend | `null` before the first active decoded frame |
 | `inferenceProvider` | Provider reported by the active detector | Provider string | `unknown` when provider is not known |
 | `modelReady` | Detector model readiness | Boolean | `false` until loaded |
@@ -66,4 +91,4 @@ Profile `playback` facts and `viewCompatible` are runtime qualification results.
 
 ## Current implementation boundaries
 
-`analysisStream` and these fields are implemented in Keystone's `GET /api/status`. Event-clock equivalence, image-registration across different crops or rotations, real-camera Profile availability, and HardwareStatus Client ingestion are not yet field-qualified. Current selection rejects Profiles without a proven matching source and view. A real test camera and isolated Protect target are required for field qualification.
+`analysisStream` and the fields above are exposed additively in Keystone's `GET /api/status`. Global and per-camera settings are writable only through the authenticated Dashboard management API; this contract remains read-only. The API distinguishes reader process from task health, but the external HardwareStatus Client has not been integrated. Event-clock equivalence and real-camera multi-profile event mapping still require field qualification. Profiles without a proven matching source and view fail closed.

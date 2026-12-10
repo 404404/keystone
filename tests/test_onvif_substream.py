@@ -6,9 +6,11 @@ import asyncio
 import hashlib
 import json
 import re
+import time
 import urllib.parse
 from pathlib import Path
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 from aiohttp import web
 
@@ -28,6 +30,7 @@ from keystone.onvif_substream import (
     discover_onvif_profiles,
     discover_onvif_substream,
     profile_view_compatibility,
+    profile_view_compatibility_result,
     select_substream_profiles,
 )
 
@@ -108,6 +111,29 @@ def test_profile_source_token_must_be_explicit_and_view_mapping_must_be_proven()
     assert profile_view_compatibility(same_view, paired) is True
     assert profile_view_compatibility(mismatched_aspect, paired) is False
     assert profile_view_compatibility(unknown_view, paired) is None
+
+
+def test_profile_view_compatibility_uses_observed_display_aspect_for_anamorphic_streams():
+    paired = OnvifProfile(
+        "main", "H264", 1920, 1080, 25, 4096, "source-a", source_config_token="cfg-a"
+    )
+    anamorphic = OnvifProfile(
+        "sub", "H264", 704, 576, 15, 1024, "source-a", source_config_token="cfg-a"
+    )
+    assert profile_view_compatibility(
+        anamorphic,
+        paired,
+        {"displayAspectRatio": "16:9", "sampleAspectRatio": "32:22"},
+        {"displayAspectRatio": "16:9", "sampleAspectRatio": "1:1"},
+    ) is True
+    compatible, reason = profile_view_compatibility_result(
+        anamorphic,
+        paired,
+        {"displayAspectRatio": "4:3"},
+        {"displayAspectRatio": "16:9"},
+    )
+    assert compatible is False
+    assert reason == "display_aspect_mismatch"
 
 
 async def test_discover_profiles_keeps_only_the_paired_physical_source():
@@ -259,6 +285,8 @@ async def test_analysis_profile_selection_persists_binding_without_changing_prot
     cam.analysis_status = "active"
     cam.latest_frame_at = 1.0
     paired_relay.running = True
+    cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=123)
+    cam.analyzer_task = SimpleNamespace(done=lambda: False)
     status = svc._analysis_stream_status(cam, 2.0)
     assert status["activeAnalysisStream"] == "onvif_profile"
     assert status["activeAnalysisProfile"] == svc._analysis_profile_id(cam, cam.profile_catalog[0])
@@ -267,6 +295,168 @@ async def test_analysis_profile_selection_persists_binding_without_changing_prot
     assert "profile-main" in setting and "source-camera" in setting
     assert "fixture-secret" not in setting and "rtsp://" not in setting
     assert svc._analysis_profile_path.stat().st_mode & 0o777 == 0o600
+
+
+async def test_analysis_status_requires_live_reader_and_fresh_frame_not_shared_relay(tmp_path):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    relay = FlvStreamRelay(ffmpeg_path="ffmpeg", device_id="CAM_PROFILE", rtsp_url="rtsp://127.0.0.1/main")
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url=relay.rtsp_url, relay=relay)
+    svc._cameras[cam.device_id] = cam
+    cam.analysis_status = "active"
+    cam.latest_frame_at = 100.0
+    relay.running = True
+
+    status = svc._analysis_stream_status(cam, 101.0)
+    assert status["readerRunning"] is False
+    assert status["activeAnalysisStream"] is None
+    assert status["status"] == "stopped"
+
+    cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=320)
+    status = svc._analysis_stream_status(cam, 101.0)
+    assert status["readerRunning"] is True
+    assert status["readerTaskRunning"] is False
+    assert status["status"] == "failed"
+    assert status["statusReason"] == "reader_task_stopped"
+
+    cam.analyzer_task = SimpleNamespace(done=lambda: False)
+    cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=321)
+    cam.analysis_reader_last_failure = "reader_read_timeout"
+    status = svc._analysis_stream_status(cam, 101.0)
+    assert status["readerRunning"] is True
+    assert status["status"] == "active"
+    assert status["statusReason"] is None
+    assert status["failure"] is None
+    assert status["readerLastFailure"] == "reader_read_timeout"
+
+    status = svc._analysis_stream_status(cam, 140.0)
+    assert status["readerRunning"] is True
+    assert status["status"] == "stalled"
+    assert status["activeAnalysisStream"] is None
+
+
+async def test_effective_noop_analysis_settings_do_not_restart_or_reset_camera(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url="rtsp://127.0.0.1/main")
+    tracker = SimpleNamespace(reset_geometry=Mock())
+    cam.tracker = tracker
+    cam.latest_frame = b"preserve"
+    cam.latest_frame_at = 20.0
+    cam.analysis_frame_times.extend([19.0, 20.0])
+    cam.analysis_generation = 9
+    task = SimpleNamespace(done=lambda: False)
+    cam.analyzer_task = task
+    svc._cameras[cam.device_id] = cam
+    ensure_analyzer = Mock()
+    monkeypatch.setattr(svc, "_ensure_analyzer", ensure_analyzer)
+
+    result = await svc.update_analysis_profile({
+        "deviceId": cam.device_id,
+        "profileToken": None,
+        "detectFps": cfg.aiport.detect_fps,
+        "maxWidth": cfg.aiport.analyze_max_width,
+    })
+
+    assert result["ok"] is True and result["unchanged"] is True
+    assert cam.analysis_generation == 9
+    assert cam.latest_frame == b"preserve" and cam.latest_frame_at == 20.0
+    assert list(cam.analysis_frame_times) == [19.0, 20.0]
+    assert cam.analyzer_task is task
+    tracker.reset_geometry.assert_not_called()
+    ensure_analyzer.assert_not_called()
+
+
+async def test_camera_metadata_and_lpr_overrides_persist_without_reader_restart(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url="rtsp://127.0.0.1/main")
+    cam.enabled_types = {"person"}
+    tracker = SimpleNamespace(allowed_types={"person"}, reset_geometry=Mock())
+    cam.tracker = tracker
+    cam.latest_frame = b"preserve"
+    cam.latest_frame_at = 20.0
+    cam.analysis_frame_times.extend([19.0, 20.0])
+    cam.analysis_generation = 9
+    cam.analyzer_task = SimpleNamespace(done=lambda: False)
+    svc._cameras[cam.device_id] = cam
+    ensure_analyzer = Mock()
+    monkeypatch.setattr(svc, "_ensure_analyzer", ensure_analyzer)
+
+    result = await svc.update_analysis_profile({
+        "deviceId": cam.device_id,
+        "profileToken": None,
+        "detectFps": cfg.aiport.detect_fps,
+        "maxWidth": cfg.aiport.analyze_max_width,
+        "packageEnabled": False,
+        "lprProvider": "disabled",
+        "name": "Driveway",
+    })
+
+    saved = json.loads(svc._analysis_profile_path.read_text(encoding="utf-8"))
+    assert result["ok"] is True and result["readerRestarted"] is False
+    assert cam.analysis_generation == 9
+    assert cam.latest_frame == b"preserve" and cam.latest_frame_at == 20.0
+    assert list(cam.analysis_frame_times) == [19.0, 20.0]
+    assert tracker.allowed_types == {"person"}
+    tracker.reset_geometry.assert_not_called()
+    ensure_analyzer.assert_not_called()
+    assert cam.friendly_name_override == "Driveway"
+    assert saved["version"] == 2
+    assert saved["cameras"][cam.device_id]["name"] == "Driveway"
+    assert saved["cameras"][cam.device_id]["lprProvider"] == "disabled"
+    assert saved["cameras"][cam.device_id]["packageEnabled"] is False
+
+
+async def test_analysis_settings_v1_migrate_and_defaults_restart_only_inheriting_cameras(
+    tmp_path, monkeypatch
+):
+    state_dir = tmp_path / "state"
+    settings_path = state_dir / "aiport" / "analysis_profiles.json"
+    settings_path.parent.mkdir(parents=True)
+    settings_path.write_text(json.dumps({
+        "version": 1,
+        "cameras": {
+            "AABBCCDDEEFF": {
+                "profileToken": "minor",
+                "sourceToken": "source-a",
+                "sourceConfigToken": "source-config-a",
+                "detectFps": 1.0,
+                "maxWidth": 640,
+            }
+        },
+    }))
+    cfg = Config(state_dir=state_dir)
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    assert svc._analysis_profiles["AABBCCDDEEFF"]["profileToken"] == "minor"
+
+    inheriting = PairedCameraState(device_id="CAM_DEFAULT", stream_url="rtsp://127.0.0.1/a")
+    overridden = PairedCameraState(device_id="CAM_OVERRIDE", stream_url="rtsp://127.0.0.1/b")
+    overridden.analysis_detect_fps = 2.0
+    svc._cameras = {inheriting.device_id: inheriting, overridden.device_id: overridden}
+    restarted: list[str] = []
+
+    async def record_restart(cam):
+        restarted.append(cam.device_id)
+        return cam.device_id, True
+
+    monkeypatch.setattr(svc, "_restart_analysis_reader_for_settings", record_restart)
+    result = await svc.update_analysis_defaults({"detectFps": 3.0})
+
+    persisted = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert persisted["version"] == 2
+    assert persisted["cameras"]["AABBCCDDEEFF"]["sourceConfigToken"] == "source-config-a"
+    assert persisted["defaults"]["detectFps"] == 3.0
+    assert result["restartedCameras"] == ["CAM_DEFAULT"]
+    assert restarted == ["CAM_DEFAULT"]
 
 
 async def test_analysis_profile_is_not_enabled_when_media_security_check_fails(tmp_path, monkeypatch):
@@ -386,6 +576,93 @@ async def test_unplayable_analysis_candidate_keeps_previous_source_and_does_not_
     assert cam.stream_url == stream_url
     assert not svc._analysis_profile_path.exists()
     assert cam.analysis_fallback_count == 1
+
+
+async def test_profile_candidate_can_use_declared_paired_geometry_when_shared_reader_is_unobserved(
+    tmp_path, monkeypatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    stream_url = "rtsp://fixture-user:fixture-secret@127.0.0.1:554/main"
+    paired = OnvifProfile(
+        "profile-main", "H264", 1920, 1080, 25, 4096, "source-camera",
+        source_config_token="same-source-config",
+    )
+    candidate_profile = OnvifProfile(
+        "profile-low", "H264", 704, 576, 1, 512, "source-camera",
+        source_config_token="same-source-config",
+    )
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url=stream_url)
+    cam.profile_catalog = [
+        OnvifProfileStream(
+            paired,
+            stream_url,
+            matches_paired_stream=True,
+            playback={"status": "playable", "decodedFrames": 1},
+            view_compatible=True,
+        ),
+        OnvifProfileStream(
+            candidate_profile,
+            "rtsp://fixture-user:fixture-secret@127.0.0.1:554/sub",
+            playback={"status": "playable", "decodedFrames": 1},
+            view_compatible=True,
+        ),
+    ]
+    # The Protect reader has not yielded metadata. The ONVIF paired profile is identified by
+    # its URI, and the selected profile matches its source configuration and observed DAR.
+    cam.profile_observed_paired = None
+    svc._cameras[cam.device_id] = cam
+
+    class CandidateRelay:
+        rtsp_url = cam.profile_catalog[1].rtsp_url
+        restarts = 0
+        avc_incompatible = False
+        running = True
+
+        def start(self):
+            return None
+
+        async def stop(self):
+            self.running = False
+
+    candidate = CandidateRelay()
+    monkeypatch.setattr("keystone.aiport.verify_profile_media_tools", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(svc, "_create_analysis_relay", lambda *_args: candidate)
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    monkeypatch.setattr(
+        "keystone.aiport.probe_paired_relay",
+        AsyncMock(return_value={
+            "codec": "h264",
+            "width": 704,
+            "height": 576,
+            "sampleAspectRatio": "32:22",
+            "displayAspectRatio": "16:9",
+            "decodedFrames": 1,
+        }),
+    )
+
+    def start_analyzer(_cam):
+        cam.analysis_status = "active"
+        cam.latest_frame_at = time.monotonic()
+        cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=654)
+        cam.analyzer_task = SimpleNamespace(done=lambda: False)
+        cam.analysis_ready_event.set()
+
+    monkeypatch.setattr(svc, "_ensure_analyzer", start_analyzer)
+    result = await svc.update_analysis_profile({
+        "deviceId": cam.device_id,
+        "profileToken": "profile-low",
+    })
+
+    assert result["ok"] is True
+    assert result["readerRestarted"] is True
+    assert result["active"] is True
+    assert cam.profile_observed_paired is None
+    assert cam.analysis_mode == "profile"
+    assert cam.analysis_profile_token == "profile-low"
+    assert cam.stream_url == stream_url
 
 
 async def test_candidate_that_fails_to_activate_restores_the_previous_analysis_source(tmp_path, monkeypatch):

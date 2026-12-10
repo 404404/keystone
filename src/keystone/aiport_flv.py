@@ -13,6 +13,7 @@ import struct
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import BinaryIO
 from urllib.parse import parse_qs, urlsplit
 
@@ -37,6 +38,42 @@ _STDERR_DRAIN_TIMEOUT = 0.2
 _CLOCK_STARTUP_ERROR = re.compile(r"\b(?:prft|mp4)\b|unrecognized option|option .*not found", re.IGNORECASE)
 _LOCAL_QUEUE_BYTES = 8 * 1024 * 1024
 _LOCAL_GAP_MS = 1000  # A longer jump between video tags is a gap in the camera's video
+_FFMPEG_VIDEO_INPUT_RE = re.compile(
+    r"Stream #0:\d+.*?: Video:\s*(?P<codec>[^,\s]+)[^\n]*?"
+    r"\b(?P<width>\d{2,5})x(?P<height>\d{2,5})\b"
+    r"(?:\s+\[SAR\s+(?P<sar>\d{1,5}:\d{1,5})\s+DAR\s+(?P<dar>\d{1,5}:\d{1,5})\])?"
+    r"(?:,\s*(?P<fps>\d+(?:\.\d+)?)\s*fps\b)?"
+)
+
+
+def parse_ffmpeg_video_input(line: str) -> dict[str, int | float | str] | None:
+    """Parse only public media metadata from an FFmpeg input stream line."""
+    match = _FFMPEG_VIDEO_INPUT_RE.search(line)
+    if match is None:
+        return None
+    try:
+        width = int(match.group("width"))
+        height = int(match.group("height"))
+    except (TypeError, ValueError):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    observed: dict[str, int | float | str] = {
+        "codec": match.group("codec").casefold(),
+        "width": width,
+        "height": height,
+    }
+    for name, key in (("sar", "sampleAspectRatio"), ("dar", "displayAspectRatio")):
+        if value := match.group(name):
+            numerator, denominator = value.split(":", 1)
+            if int(numerator) > 0 and int(denominator) > 0:
+                observed[key] = value
+    if value := match.group("fps"):
+        try:
+            observed["fps"] = float(value)
+        except ValueError:
+            pass
+    return observed
 
 
 def redact_credentials(text: str) -> str:
@@ -554,6 +591,8 @@ class FlvStreamRelay:
         self._stream_established = False
         self._last_stderr = ""
         self._consecutive_failures = 0
+        self._reading_input_metadata = False
+        self.input_observed: dict[str, object] | None = None
 
         self.running = False
         self.last_stream_clock_ms = 0
@@ -1142,12 +1181,15 @@ class FlvStreamRelay:
         return True
 
     async def _stream_once(self) -> None:
+        self._reading_input_metadata = False
+        self.input_observed = None
         args = [
             self.ffmpeg_path,
             "-nostdin",
             "-hide_banner",
             "-loglevel",
-            "error",
+            "info",
+            "-nostats",
             "-fflags",
             "+genpts+nobuffer",
             "-rtsp_transport",
@@ -1487,8 +1529,21 @@ class FlvStreamRelay:
             line = await proc.stderr.readline()
             if not line:
                 return
+            raw_text = line.decode("utf-8", errors="replace").strip()
+            if raw_text.startswith("Input #0,"):
+                self._reading_input_metadata = True
+            elif raw_text.startswith("Output #"):
+                self._reading_input_metadata = False
+            elif self._reading_input_metadata:
+                observed = parse_ffmpeg_video_input(raw_text)
+                if observed is not None:
+                    self.input_observed = {
+                        **observed,
+                        "source": "active_rtsp_reader",
+                        "observedAt": datetime.now(UTC).isoformat(),
+                    }
             text = redact_stream_urls(
-                line.decode("utf-8", errors="replace").strip(),
+                raw_text,
                 stream_url=self.rtsp_url,
             )
             if text:

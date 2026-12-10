@@ -248,6 +248,7 @@ def create_status_app(
     allowed_clients: Iterable[str] = (),
     onvif_profile_refresh: Callable[[str], Awaitable[bool]] | None = None,
     analysis_profile_update: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    analysis_defaults_update: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     management_password: str = "",
     management_trusted_proxies: Iterable[str] = (),
 ) -> web.Application:
@@ -505,7 +506,10 @@ def create_status_app(
             body = await request.json()
         except (json.JSONDecodeError, ValueError) as exc:
             raise web.HTTPBadRequest(text="Invalid JSON") from exc
-        allowed = {"deviceId", "profileToken", "detectFps", "maxWidth"}
+        allowed = {
+            "deviceId", "profileToken", "detectFps", "maxWidth", "snapshotMaxWidth",
+            "packageEnabled", "lprProvider", "name",
+        }
         if not isinstance(body, dict) or set(body) - allowed or "deviceId" not in body:
             raise web.HTTPBadRequest(text="Invalid analysis profile request")
         if not isinstance(body["deviceId"], str) or not body["deviceId"].strip():
@@ -519,19 +523,97 @@ def create_status_app(
             raise web.HTTPBadRequest(text="detectFps must be between 0.1 and 30")
         if max_width is not None and (isinstance(max_width, bool) or not isinstance(max_width, int) or max_width < 320 or max_width > 7680 or max_width % 2):
             raise web.HTTPBadRequest(text="maxWidth must be an even integer from 320 to 7680")
+        snapshot_width = body.get("snapshotMaxWidth")
+        if snapshot_width is not None and (
+            isinstance(snapshot_width, bool)
+            or not isinstance(snapshot_width, int)
+            or snapshot_width < 0
+            or snapshot_width > 7680
+            or (snapshot_width != 0 and snapshot_width < 320)
+            or snapshot_width % 2
+        ):
+            raise web.HTTPBadRequest(text="snapshotMaxWidth must be zero or an even integer from 320 to 7680")
+        package_enabled = body.get("packageEnabled")
+        if package_enabled is not None and not isinstance(package_enabled, bool):
+            raise web.HTTPBadRequest(text="packageEnabled must be a boolean or null")
+        lpr_provider = body.get("lprProvider")
+        if lpr_provider is not None and (
+            not isinstance(lpr_provider, str) or lpr_provider not in {"native", "disabled"}
+        ):
+            raise web.HTTPBadRequest(text="lprProvider must be native, disabled, or null")
+        name = body.get("name")
+        if name is not None and (
+            not isinstance(name, str)
+            or not name.strip()
+            or len(name.strip()) > 64
+            or not name.isprintable()
+        ):
+            raise web.HTTPBadRequest(text="name must be between 1 and 64 printable characters")
         try:
-            result = await analysis_profile_update(
-                {
-                    "deviceId": body["deviceId"].strip(),
-                    "profileToken": profile_token,
-                    "detectFps": detect_fps,
-                    "maxWidth": max_width,
-                }
-            )
+            update = {
+                "deviceId": body["deviceId"].strip(),
+                "profileToken": profile_token,
+                "detectFps": detect_fps,
+                "maxWidth": max_width,
+            }
+            if "snapshotMaxWidth" in body:
+                update["snapshotMaxWidth"] = snapshot_width
+            if "packageEnabled" in body:
+                update["packageEnabled"] = package_enabled
+            if "lprProvider" in body:
+                update["lprProvider"] = lpr_provider
+            if "name" in body:
+                update["name"] = name.strip() if isinstance(name, str) else None
+            result = await analysis_profile_update(update)
         except ValueError as exc:
             raise web.HTTPConflict(text=str(exc)) from exc
         if not result.get("ok"):
             raise web.HTTPConflict(text="Analysis profile was not changed")
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def api_analysis_defaults_update(request: web.Request) -> web.Response:
+        if analysis_defaults_update is None:
+            raise web.HTTPServiceUnavailable(text="Analysis defaults are unavailable")
+        _require_management(request)
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(text="JSON required")
+        if request.content_length is not None and request.content_length > 2048:
+            raise web.HTTPRequestEntityTooLarge(max_size=2048, actual_size=request.content_length)
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise web.HTTPBadRequest(text="Invalid JSON") from exc
+        allowed = {"detectFps", "maxWidth", "snapshotMaxWidth", "packageEnabled", "lprProvider"}
+        if not isinstance(body, dict) or not body or set(body) - allowed:
+            raise web.HTTPBadRequest(text="Invalid analysis defaults request")
+        fps = body.get("detectFps")
+        if fps is not None and (
+            isinstance(fps, bool) or not isinstance(fps, (int, float)) or not 0.1 <= fps <= 30
+        ):
+            raise web.HTTPBadRequest(text="detectFps must be between 0.1 and 30")
+        for key, minimum in (("maxWidth", 320), ("snapshotMaxWidth", 0)):
+            value = body.get(key)
+            if value is not None and (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < minimum
+                or value > 7680
+                or value % 2
+                or (key == "snapshotMaxWidth" and value != 0 and value < 320)
+            ):
+                raise web.HTTPBadRequest(text=f"{key} must be an even value in its supported range")
+        package_enabled = body.get("packageEnabled")
+        if package_enabled is not None and not isinstance(package_enabled, bool):
+            raise web.HTTPBadRequest(text="packageEnabled must be a boolean or null")
+        provider = body.get("lprProvider")
+        if provider is not None and (
+            not isinstance(provider, str) or provider not in {"native", "disabled"}
+        ):
+            raise web.HTTPBadRequest(text="lprProvider must be native, disabled, or null")
+        try:
+            result = await analysis_defaults_update(body)
+        except ValueError as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def api_history(request: web.Request) -> web.Response:
@@ -571,6 +653,8 @@ def create_status_app(
         app.router.add_post("/api/onvif/profiles/refresh", api_onvif_profile_refresh)
     if analysis_profile_update is not None:
         app.router.add_post("/api/analysis/profile", api_analysis_profile_update)
+    if analysis_defaults_update is not None:
+        app.router.add_post("/api/analysis/defaults", api_analysis_defaults_update)
     if history is not None:
         app.router.add_get("/api/history", api_history)
     app.router.add_get("/healthz", healthz)

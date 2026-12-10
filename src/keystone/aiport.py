@@ -103,12 +103,18 @@ from .history import HistoryStore
 from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_video_decode
 from .launchd import AIPORT_SOCKET, activated_sockets
-from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection, PlateVoteTracker
+from .lpr import (
+    LPR_LOCK_CONFIDENCE,
+    LicensePlateRecognizer,
+    NativeLprProvider,
+    PlateDetection,
+    PlateVoteTracker,
+)
 from .onvif_substream import (
     OnvifProfileStream,
     discover_onvif_profiles,
     discover_onvif_substream,
-    profile_view_compatibility,
+    profile_view_compatibility_result,
 )
 from .tls import (
     PinnedTCPConnector,
@@ -124,6 +130,16 @@ LOG = logging.getLogger(__name__)
 # Protect's RTSPS restream port (same stream tokens as its plain RTSP restream on 7447).
 PROTECT_RTSPS_PORT = 7441
 CAMERA_NAME_REFRESH_SECONDS = 300
+
+
+def _analysis_reader_exit_reason(
+    returncode: int | None, frame_count: int, failure_reason: str | None = None
+) -> str:
+    if failure_reason is not None:
+        return failure_reason
+    if returncode not in (None, 0):
+        return "reader_process_exit_nonzero"
+    return "reader_restarted" if frame_count else "reader_disconnected"
 
 
 def _lookup_configured_camera_name(
@@ -309,12 +325,45 @@ class PairedCameraState:
     analysis_blocked: bool = False
     analysis_detect_fps: float | None = None
     analysis_max_width: int | None = None
+    analysis_snapshot_max_width: int | None = None
+    package_detection_override: bool | None = None
+    lpr_provider_override: str | None = None
+    friendly_name_override: str | None = None
     analysis_generation: int = 0
     analysis_switch_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     analysis_update_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     analysis_ready_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     analysis_restore_task: asyncio.Task[Any] | None = field(default=None, repr=False)
     analysis_reader_restarts: int = 0
+    analysis_relay_restarts: int = 0
+    analysis_reader_process: asyncio.subprocess.Process | None = field(default=None, repr=False)
+    analysis_reader_generation: int = 0
+    analysis_reader_started_at: str | None = None
+    analysis_reader_started_mono: float = 0.0
+    analysis_reader_first_frame_ms: float | None = None
+    analysis_reader_last_exit_at: str | None = None
+    analysis_reader_last_exit_code: int | None = None
+    analysis_reader_last_failure: str | None = None
+    analysis_reader_queue_overflows: int = 0
+    analysis_inference_times: deque[tuple[float, float]] = field(
+        default_factory=lambda: deque(maxlen=512), repr=False
+    )
+    analysis_inference_runs: int = 0
+    analysis_inference_failures: int = 0
+    analysis_inference_last_ms: float | None = None
+    package_inference_times: deque[tuple[float, float]] = field(
+        default_factory=lambda: deque(maxlen=512), repr=False
+    )
+    package_inference_attempts: int = 0
+    package_inference_runs: int = 0
+    package_inference_failures: int = 0
+    package_inference_last_ms: float | None = None
+    lpr_inference_times: deque[tuple[float, float]] = field(
+        default_factory=lambda: deque(maxlen=512), repr=False
+    )
+    lpr_inference_runs: int = 0
+    lpr_inference_failures: int = 0
+    lpr_inference_last_ms: float | None = None
     analysis_fallback_count: int = 0
     analysis_last_switch: str | None = None
     analysis_frame_times: deque[float] = field(default_factory=deque, repr=False)
@@ -663,6 +712,7 @@ class AiPortService:
         # Shared with the AI Key worker (no duplicate model weights in RAM).
         self.face_recognizer = face_recognizer
         self.lpr = lpr
+        self.native_lpr_provider = NativeLprProvider(lpr) if lpr is not None else None
         self.embedder = embedder
         self.animal_verifier = AnimalVerifier(config.aiport, embedder)
         self.expected_fingerprint = expected_fingerprint
@@ -720,6 +770,7 @@ class AiPortService:
         self._profile_global_rate_lock = asyncio.Lock()
         self._profile_global_last_attempt_mono = 0.0
         self._analysis_profile_path = self.state_dir / "analysis_profiles.json"
+        self._analysis_defaults: dict[str, Any] = {}
         self._analysis_profiles = self._load_analysis_profiles()
         self._analysis_profile_lock = asyncio.Lock()
         self._active_detections = 0
@@ -768,10 +819,41 @@ class AiPortService:
         self.recent_activity: deque[dict[str, Any]] = deque(maxlen=ACTIVITY_MAX_ITEMS)
 
     def _camera_name(self, device_id: str) -> str:
+        cam = self._cameras.get(normalize_camera_id(device_id))
+        if cam is not None and cam.friendly_name_override:
+            return cam.friendly_name_override
         return (
             _lookup_configured_camera_name(self.config.cameras, device_id)
             or self.lookup_protect_camera_name(device_id)
         )
+
+    def _effective_analysis_fps(self, cam: PairedCameraState) -> float:
+        if cam.analysis_detect_fps is not None:
+            return cam.analysis_detect_fps
+        return float(self._analysis_defaults.get("detectFps") or self.config.aiport.detect_fps)
+
+    def _effective_analysis_width(self, cam: PairedCameraState) -> int:
+        if cam.analysis_max_width is not None:
+            return cam.analysis_max_width
+        return int(self._analysis_defaults.get("maxWidth") or self.config.aiport.analyze_max_width)
+
+    def _effective_snapshot_width(self, cam: PairedCameraState) -> int:
+        if cam.analysis_snapshot_max_width is not None:
+            return cam.analysis_snapshot_max_width
+        default = self._analysis_defaults.get("snapshotMaxWidth")
+        return int(self.config.aiport.snapshot_max_width if default is None else default)
+
+    def _effective_package_enabled(self, cam: PairedCameraState) -> bool:
+        enabled = cam.package_detection_override
+        if enabled is None:
+            enabled = self._analysis_defaults.get("packageEnabled")
+        return self.package_advertised and enabled is not False
+
+    def _effective_lpr_provider(self, cam: PairedCameraState) -> str:
+        provider = cam.lpr_provider_override or self._analysis_defaults.get("lprProvider") or "native"
+        if provider == "native" and not self.lpr_advertised:
+            return "unavailable"
+        return str(provider)
 
     def lookup_protect_camera_name(self, camera_id: str) -> str:
         return self._protect_camera_names.get(normalize_camera_id(camera_id), "")
@@ -869,8 +951,34 @@ class AiPortService:
             "lastError": self.last_error,
             "totalSmartEvents": self.total_smart_events,
             "detectorProvider": getattr(self.detector, "active_provider", "unknown"),
+            "objectDetector": self.detector.status() if hasattr(self.detector, "status") else {
+                "state": "unknown", "ready": bool(getattr(self.detector, "ready", False))
+            },
             "animalVerification": self.animal_verifier.status(),
             "analyzeMaxWidth": self.config.aiport.analyze_max_width,
+            "analysisDefaults": {
+                "configured": dict(self._analysis_defaults),
+                "effective": {
+                    "detectFps": float(
+                        self._analysis_defaults.get("detectFps") or self.config.aiport.detect_fps
+                    ),
+                    "maxWidth": int(
+                        self._analysis_defaults.get("maxWidth") or self.config.aiport.analyze_max_width
+                    ),
+                    "snapshotMaxWidth": int(
+                        self.config.aiport.snapshot_max_width
+                        if self._analysis_defaults.get("snapshotMaxWidth") is None
+                        else self._analysis_defaults["snapshotMaxWidth"]
+                    ),
+                    "packageEnabled": self.package_advertised
+                    and self._analysis_defaults.get("packageEnabled") is not False,
+                    "lprProvider": (
+                        "disabled"
+                        if self._analysis_defaults.get("lprProvider") == "disabled"
+                        else "native" if self.lpr_advertised else "unavailable"
+                    ),
+                },
+            },
             "audioVadEnabled": bool(self.config.aiport.audio_vad_enabled),
             "audioVad": self.audio_vad.status(),
             "audioAlarmsEnabled": bool(self.config.aiport.audio_alarms_enabled),
@@ -883,6 +991,7 @@ class AiPortService:
             "totalPlates": self.total_plates,
             "packageDetection": {
                 "enabled": self.package_advertised,
+                "scanIntervalSeconds": self.config.aiport.package_scan_interval_seconds,
                 **self.package_detector.status(),
                 "totalPackages": self.total_packages,
             },
@@ -911,9 +1020,9 @@ class AiPortService:
                         and cam.substream_relay.running
                     ),
                     "framesAnalyzed": cam.frames_analyzed,
-                    "analyzerStalled": (
-                        now - (cam.latest_frame_at or cam.stream_requested_at) >= ANALYZER_STALL_SECONDS
-                    ),
+                    "analysisStream": (analysis_status := self._analysis_stream_status(cam, now)),
+                    "analyzerStalled": analysis_status["status"]
+                    in {"stalled", "reconnecting", "failed"},
                     "analyzerLagMs": cam.recent_analyzer_lag_ms(now),
                     "eventsEmitted": cam.events_emitted,
                     "enabledTypes": sorted(cam.enabled_types),
@@ -927,9 +1036,12 @@ class AiPortService:
                     "facesDetected": cam.faces_detected,
                     "licensePlateEnabled": "licensePlate" in cam.enabled_types,
                     "platesRecognized": cam.plates_recognized,
+                    "lprProvider": self._effective_lpr_provider(cam),
                     "vaapiActive": cam.hwaccel_backend == "vaapi",
                     "hwaccelBackend": cam.hwaccel_backend,
-                    "packageEnabled": self.package_advertised and ("package" in cam.enabled_types),
+                    "packageEnabled": self._effective_package_enabled(cam)
+                    and "package" in cam.enabled_types,
+                    "friendlyName": cam.friendly_name_override,
                     "packagesDetected": cam.packages_detected,
                     "profileDiscovery": {
                         "status": cam.profile_discovery_status,
@@ -942,13 +1054,16 @@ class AiPortService:
                             "bitrateKbps": None,
                             "audio": cam.audio,
                         },
-                        "observedPaired": cam.profile_observed_paired,
+                        "observedPaired": (
+                            getattr(cam.relay, "input_observed", None) if cam.relay else None
+                        ) or cam.profile_observed_paired,
                         "profiles": [
                             {
                                 "name": option.profile.name or option.profile.token,
                                 "token": option.profile.token,
                                 "discovered": True,
-                                "sourceMatched": bool(option.profile.source_token),
+                                "sourceMatched": self._profile_source_matched(cam, option),
+                                "eligibilityReason": self._profile_eligibility_reason(cam, option),
                                 "playable": (option.playback or {}).get("status") == "playable",
                                 "status": self._profile_public_status(option),
                                 "playback": option.playback,
@@ -960,7 +1075,7 @@ class AiPortService:
                                 "active": (
                                     cam.analysis_mode == "profile"
                                     and cam.analysis_profile_token == option.profile.token
-                                    and cam.analysis_status == "active"
+                                    and self._analysis_profile_is_active(cam, option.profile.token, now)
                                 ),
                                 "encoding": option.profile.encoding,
                                 "width": option.profile.width,
@@ -969,7 +1084,9 @@ class AiPortService:
                                 "bitrateKbps": option.profile.bitrate_kbps or None,
                                 "audio": option.profile.has_audio,
                                 "observed": (
-                                    cam.profile_observed_paired
+                                    (
+                                        getattr(cam.relay, "input_observed", None) if cam.relay else None
+                                    ) or cam.profile_observed_paired
                                     if option.matches_paired_stream
                                     else option.observed
                                 ),
@@ -977,7 +1094,6 @@ class AiPortService:
                             for option in cam.profile_catalog
                         ],
                     },
-                    "analysisStream": self._analysis_stream_status(cam, now),
                 }
                 for cam in self._cameras.values()
             ],
@@ -997,9 +1113,13 @@ class AiPortService:
 
     def _tracker_types(self, cam: PairedCameraState) -> set[str]:
         types = set(cam.enabled_types)
-        if "licensePlate" in types and self.lpr_advertised:
+        if "licensePlate" in types and self._effective_lpr_provider(cam) == "native":
             types.add("vehicle")  # Plates are read off tracked vehicles
         return types
+
+    def _refresh_tracker_types(self, cam: PairedCameraState) -> None:
+        if cam.tracker is not None:
+            cam.tracker.allowed_types = self._tracker_types(cam)
 
     @property
     def supported_audio_types(self) -> tuple[str, ...]:
@@ -2267,23 +2387,17 @@ class AiPortService:
         paired_observed: dict[str, Any] | None,
     ) -> OnvifProfileStream:
         observed, playback = measurement
-        compatible = (
-            profile_view_compatibility(option.profile, paired_reference.profile)
-            if paired_reference is not None
-            else None
-        )
-        if compatible is True and not option.matches_paired_stream:
-            try:
-                paired_width = int((paired_observed or {})["width"])
-                paired_height = int((paired_observed or {})["height"])
-                candidate_width = int((observed or {})["width"])
-                candidate_height = int((observed or {})["height"])
-            except (KeyError, TypeError, ValueError):
-                compatible = None
-            else:
-                compatible = (
-                    candidate_width * paired_height == paired_width * candidate_height
-                )
+        if paired_reference is None:
+            compatible, compatibility_reason = None, "paired_profile_unavailable"
+        elif option.profile.token == paired_reference.profile.token and option.matches_paired_stream:
+            compatible, compatibility_reason = True, "paired_profile_identity"
+        else:
+            compatible, compatibility_reason = profile_view_compatibility_result(
+                option.profile,
+                paired_reference.profile,
+                observed,
+                paired_observed,
+            )
         return OnvifProfileStream(
             option.profile,
             option.rtsp_url,
@@ -2291,6 +2405,7 @@ class AiPortService:
             observed=observed,
             playback=playback,
             view_compatible=compatible,
+            view_compatibility_reason=compatibility_reason,
         )
 
     @staticmethod
@@ -2308,6 +2423,30 @@ class AiPortService:
             return "source_matched"
         return "playable"
 
+    @staticmethod
+    def _profile_source_matched(cam: PairedCameraState, option: OnvifProfileStream) -> bool:
+        token = option.profile.source_token
+        return bool(
+            token
+            and any(
+                paired.matches_paired_stream and paired.profile.source_token == token
+                for paired in cam.profile_catalog
+            )
+        )
+
+    @classmethod
+    def _profile_eligibility_reason(
+        cls, cam: PairedCameraState, option: OnvifProfileStream
+    ) -> str | None:
+        if not cls._profile_source_matched(cam, option):
+            return "source_token_mismatch"
+        playback_status = (option.playback or {}).get("status")
+        if playback_status != "playable":
+            return str(playback_status or "playback_not_verified")
+        if option.view_compatible is not True:
+            return option.view_compatibility_reason or "view_compatibility_unproven"
+        return None
+
     def _load_analysis_profiles(self) -> dict[str, dict[str, Any]]:
         try:
             raw = json.loads(self._analysis_profile_path.read_text(encoding="utf-8"))
@@ -2316,9 +2455,16 @@ class AiPortService:
         except (OSError, json.JSONDecodeError):
             LOG.warning("Ignoring unreadable analysis profile settings")
             return {}
-        if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("cameras"), dict):
+        if (
+            not isinstance(raw, dict)
+            or isinstance(raw.get("version"), bool)
+            or not isinstance(raw.get("version"), int)
+            or raw.get("version") not in {1, 2}
+            or not isinstance(raw.get("cameras"), dict)
+        ):
             LOG.warning("Ignoring unsupported analysis profile settings")
             return {}
+        self._analysis_defaults = self._validate_analysis_defaults(raw.get("defaults", {}))
         valid: dict[str, dict[str, Any]] = {}
         for device_id, entry in raw["cameras"].items():
             if not isinstance(device_id, str) or not re.fullmatch(r"[0-9A-F]{12}", device_id):
@@ -2330,28 +2476,111 @@ class AiPortService:
             source_config_token = entry.get("sourceConfigToken")
             fps = entry.get("detectFps")
             width = entry.get("maxWidth")
+            snapshot_width = entry.get("snapshotMaxWidth")
+            package_enabled = entry.get("packageEnabled")
+            lpr_provider = entry.get("lprProvider")
+            friendly_name = entry.get("name")
             if profile_token is not None and (not isinstance(profile_token, str) or not profile_token or len(profile_token) > 128):
+                continue
+            if source_token is not None and (
+                not isinstance(source_token, str) or not source_token or len(source_token) > 128
+            ):
                 continue
             if profile_token is not None and (not isinstance(source_token, str) or not source_token):
                 continue
-            if source_config_token is not None and not isinstance(source_config_token, str):
+            if source_config_token is not None and (
+                not isinstance(source_config_token, str)
+                or not source_config_token
+                or len(source_config_token) > 128
+            ):
                 continue
             if fps is not None and (isinstance(fps, bool) or not isinstance(fps, (float, int)) or not 0.1 <= fps <= 30):
                 continue
             if width is not None and (isinstance(width, bool) or not isinstance(width, int) or width < 320 or width > 7680 or width % 2):
                 continue
-            valid[device_id] = {
+            if snapshot_width is not None and (
+                isinstance(snapshot_width, bool)
+                or not isinstance(snapshot_width, int)
+                or snapshot_width < 0
+                or snapshot_width > 7680
+                or (snapshot_width and snapshot_width < 320)
+                or snapshot_width % 2
+            ):
+                continue
+            if package_enabled is not None and not isinstance(package_enabled, bool):
+                continue
+            if lpr_provider is not None and (
+                not isinstance(lpr_provider, str)
+                or lpr_provider not in {"native", "disabled"}
+            ):
+                continue
+            if friendly_name is not None and (
+                not isinstance(friendly_name, str)
+                or not friendly_name.strip()
+                or len(friendly_name.strip()) > 64
+                or not friendly_name.isprintable()
+            ):
+                continue
+            clean_entry: dict[str, Any] = {
                 "profileToken": profile_token,
                 "sourceToken": source_token,
                 "sourceConfigToken": source_config_token,
                 "detectFps": float(fps) if fps is not None else None,
                 "maxWidth": width,
             }
+            if snapshot_width is not None:
+                clean_entry["snapshotMaxWidth"] = snapshot_width
+            if package_enabled is not None:
+                clean_entry["packageEnabled"] = package_enabled
+            if lpr_provider is not None:
+                clean_entry["lprProvider"] = lpr_provider
+            if friendly_name is not None:
+                clean_entry["name"] = friendly_name.strip()
+            valid[device_id] = clean_entry
         return valid
 
-    def _write_analysis_profiles(self, settings: dict[str, dict[str, Any]]) -> None:
+    @staticmethod
+    def _validate_analysis_defaults(raw: Any) -> dict[str, Any]:
+        if not isinstance(raw, dict):
+            return {}
+        valid: dict[str, Any] = {}
+        fps = raw.get("detectFps")
+        if isinstance(fps, (float, int)) and not isinstance(fps, bool) and 0.1 <= fps <= 30:
+            valid["detectFps"] = float(fps)
+        width = raw.get("maxWidth")
+        if isinstance(width, int) and not isinstance(width, bool) and 320 <= width <= 7680 and width % 2 == 0:
+            valid["maxWidth"] = width
+        snapshot_width = raw.get("snapshotMaxWidth")
+        if (
+            isinstance(snapshot_width, int)
+            and not isinstance(snapshot_width, bool)
+            and (snapshot_width == 0 or 320 <= snapshot_width <= 7680)
+            and snapshot_width % 2 == 0
+        ):
+            valid["snapshotMaxWidth"] = snapshot_width
+        package_enabled = raw.get("packageEnabled")
+        if isinstance(package_enabled, bool):
+            valid["packageEnabled"] = package_enabled
+        lpr_provider = raw.get("lprProvider")
+        if isinstance(lpr_provider, str) and lpr_provider in {"native", "disabled"}:
+            valid["lprProvider"] = lpr_provider
+        return valid
+
+    def _write_analysis_profiles(
+        self,
+        settings: dict[str, dict[str, Any]],
+        defaults: dict[str, Any] | None = None,
+    ) -> None:
         self._analysis_profile_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps({"version": 1, "cameras": settings}, sort_keys=True, indent=2)
+        payload = json.dumps(
+            {
+                "version": 2,
+                "defaults": self._analysis_defaults if defaults is None else defaults,
+                "cameras": settings,
+            },
+            sort_keys=True,
+            indent=2,
+        )
         fd, temp_path = tempfile.mkstemp(
             prefix=".analysis-profiles-", suffix=".tmp", dir=self._analysis_profile_path.parent
         )
@@ -2376,23 +2605,140 @@ class AiPortService:
         source_config_token: str | None,
         detect_fps: float | None,
         max_width: int | None,
+        camera_settings: dict[str, Any] | None = None,
     ) -> None:
         async with self._analysis_profile_lock:
             updated = dict(self._analysis_profiles)
-            if profile_token is None and detect_fps is None and max_width is None:
-                updated.pop(device_id, None)
+            entry: dict[str, Any] = dict(updated.get(device_id, {}))
+            for key, value in (
+                ("profileToken", profile_token),
+                ("sourceToken", source_token),
+                ("sourceConfigToken", source_config_token),
+                ("detectFps", detect_fps),
+                ("maxWidth", max_width),
+            ):
+                if value is None:
+                    entry.pop(key, None)
+                else:
+                    entry[key] = value
+            for key, value in (camera_settings or {}).items():
+                if value is None:
+                    entry.pop(key, None)
+                else:
+                    entry[key] = value
+            if entry:
+                updated[device_id] = entry
             else:
-                updated[device_id] = {
-                    "profileToken": profile_token,
-                    "sourceToken": source_token,
-                    "sourceConfigToken": source_config_token,
-                    "detectFps": detect_fps,
-                    "maxWidth": max_width,
-                }
+                updated.pop(device_id, None)
+            if updated == self._analysis_profiles:
+                return
             # Keep the disk write and in-memory update in one non-yielding section so
             # cancellation cannot persist a setting while leaving the old reader active.
             self._write_analysis_profiles(updated)
             self._analysis_profiles = updated
+
+    async def update_analysis_defaults(self, request: dict[str, Any]) -> dict[str, Any]:
+        allowed = {"detectFps", "maxWidth", "snapshotMaxWidth", "packageEnabled", "lprProvider"}
+        if set(request) - allowed:
+            raise ValueError("Unsupported global analysis setting")
+        normalized: dict[str, Any] = {}
+        for key, value in request.items():
+            if value is None:
+                normalized[key] = None
+            elif key == "detectFps" and (
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not 0.1 <= value <= 30
+            ):
+                raise ValueError("detectFps must be between 0.1 and 30")
+            elif key in {"maxWidth", "snapshotMaxWidth"} and (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or value < (0 if key == "snapshotMaxWidth" else 320)
+                or value > 7680
+                or value % 2
+                or (key == "snapshotMaxWidth" and value != 0 and value < 320)
+            ):
+                raise ValueError(f"{key} must be an even value in its supported range")
+            elif key == "packageEnabled" and not isinstance(value, bool):
+                raise ValueError("packageEnabled must be a boolean or null")
+            elif key == "lprProvider" and (
+                not isinstance(value, str) or value not in {"native", "disabled"}
+            ):
+                raise ValueError("lprProvider must be native or disabled")
+            else:
+                normalized[key] = float(value) if key == "detectFps" else value
+        if normalized.get("packageEnabled") is True and not self.package_advertised:
+            raise ValueError("Package detection is not enabled for this Keystone instance")
+        if normalized.get("lprProvider") == "native" and not self.lpr_advertised:
+            raise ValueError("Native LPR is not enabled for this Keystone instance")
+
+        async with self._analysis_profile_lock:
+            previous = dict(self._analysis_defaults)
+            updated = dict(previous)
+            for key, value in normalized.items():
+                if value is None:
+                    updated.pop(key, None)
+                else:
+                    updated[key] = value
+            if updated == previous:
+                return {"ok": True, "unchanged": True, "defaults": dict(updated)}
+            self._write_analysis_profiles(self._analysis_profiles, updated)
+            self._analysis_defaults = updated
+
+        if "lprProvider" in normalized:
+            for cam in tuple(self._cameras.values()):
+                if cam.lpr_provider_override is None:
+                    self._refresh_tracker_types(cam)
+
+        restart_fields = {"detectFps", "maxWidth", "snapshotMaxWidth"} & set(normalized)
+        tasks: list[asyncio.Task[tuple[str, bool]]] = []
+        for cam in tuple(self._cameras.values()):
+            fields = {
+                "detectFps": cam.analysis_detect_fps,
+                "maxWidth": cam.analysis_max_width,
+                "snapshotMaxWidth": cam.analysis_snapshot_max_width,
+            }
+            affected = False
+            for field_name in restart_fields:
+                if fields[field_name] is not None:
+                    continue
+                fallback = {
+                    "detectFps": self.config.aiport.detect_fps,
+                    "maxWidth": self.config.aiport.analyze_max_width,
+                    "snapshotMaxWidth": self.config.aiport.snapshot_max_width,
+                }[field_name]
+                before = previous.get(field_name, fallback)
+                after = updated.get(field_name, fallback)
+                if before != after:
+                    affected = True
+            if affected:
+                tasks.append(asyncio.create_task(self._restart_analysis_reader_for_settings(cam)))
+        restarted = await asyncio.gather(*tasks)
+        return {
+            "ok": True,
+            "defaults": dict(updated),
+            "restartedCameras": [camera_id for camera_id, did_restart in restarted if did_restart],
+        }
+
+    async def _restart_analysis_reader_for_settings(
+        self, cam: PairedCameraState
+    ) -> tuple[str, bool]:
+        async with cam.analysis_update_lock:
+            if self._cameras.get(cam.device_id) is not cam or cam.stopping_pipelines:
+                return cam.device_id, False
+            task = cam.analyzer_task
+            if task is None or task.done():
+                return cam.device_id, False
+            async with cam.analysis_switch_lock:
+                cam.analysis_generation += 1
+                cam.analyzer_task = None
+            task.cancel()
+            await join_cancelled_task(task)
+            cam.analysis_frame_times.clear()
+            cam.analysis_status = "starting"
+            self._ensure_analyzer(cam)
+            return cam.device_id, True
 
     def _create_analysis_relay(self, cam: PairedCameraState, rtsp_url: str) -> FlvStreamRelay:
         validate_profile_rtsp_url(rtsp_url)
@@ -2434,6 +2780,10 @@ class AiPortService:
         saved = self._analysis_profiles.get(cam.device_id, {})
         cam.analysis_detect_fps = saved.get("detectFps")
         cam.analysis_max_width = saved.get("maxWidth")
+        cam.analysis_snapshot_max_width = saved.get("snapshotMaxWidth")
+        cam.package_detection_override = saved.get("packageEnabled")
+        cam.lpr_provider_override = saved.get("lprProvider")
+        cam.friendly_name_override = saved.get("name")
         profile_token = saved.get("profileToken")
         cam.analysis_profile_token = profile_token
         cam.analysis_source_token = saved.get("sourceToken")
@@ -2505,6 +2855,7 @@ class AiPortService:
     ) -> dict[str, Any]:
         """Validate, persist, then atomically change one camera's analysis reader."""
         device_id = cam.device_id
+        generation = cam.profile_generation
         profile_token = request.get("profileToken")
         option: OnvifProfileStream | None = None
         if profile_token is not None:
@@ -2535,9 +2886,138 @@ class AiPortService:
             if "maxWidth" in request
             else cam.analysis_max_width
         )
+        snapshot_max_width = (
+            request.get("snapshotMaxWidth")
+            if "snapshotMaxWidth" in request
+            else cam.analysis_snapshot_max_width
+        )
+        package_enabled = (
+            request.get("packageEnabled")
+            if "packageEnabled" in request
+            else cam.package_detection_override
+        )
+        lpr_provider = (
+            request.get("lprProvider")
+            if "lprProvider" in request
+            else cam.lpr_provider_override
+        )
+        friendly_name = (
+            request.get("name") if "name" in request else cam.friendly_name_override
+        )
+        if snapshot_max_width is not None and (
+            isinstance(snapshot_max_width, bool)
+            or not isinstance(snapshot_max_width, int)
+            or snapshot_max_width < 0
+            or snapshot_max_width > 7680
+            or (snapshot_max_width and snapshot_max_width < 320)
+            or snapshot_max_width % 2
+        ):
+            raise ValueError("snapshotMaxWidth must be zero or an even integer from 320 to 7680")
+        if package_enabled is not None and not isinstance(package_enabled, bool):
+            raise ValueError("packageEnabled must be a boolean or null")
+        if package_enabled is True and not self.package_advertised:
+            raise ValueError("Package detection is not enabled for this Keystone instance")
+        if lpr_provider is not None and lpr_provider not in {"native", "disabled"}:
+            raise ValueError("lprProvider must be native or disabled")
+        if lpr_provider == "native" and not self.lpr_advertised:
+            raise ValueError("Native LPR is not enabled for this Keystone instance")
+        if friendly_name is not None and (
+            not isinstance(friendly_name, str)
+            or not friendly_name.strip()
+            or len(friendly_name.strip()) > 64
+            or not friendly_name.isprintable()
+        ):
+            raise ValueError("name must be between 1 and 64 printable characters")
+        if friendly_name is not None:
+            friendly_name = friendly_name.strip()
+        camera_settings = {
+            "snapshotMaxWidth": snapshot_max_width,
+            "packageEnabled": package_enabled,
+            "lprProvider": lpr_provider,
+            "name": friendly_name,
+        }
+        requested_profile_token = option.profile.token if option else None
+        current_profile_token = (
+            cam.analysis_profile_token if cam.analysis_mode == "profile" else None
+        )
+        current_source_token = cam.analysis_source_token if current_profile_token else None
+        current_source_config_token = (
+            cam.analysis_source_config_token if current_profile_token else None
+        )
+        effective_detect_fps = (
+            float(detect_fps)
+            if detect_fps is not None
+            else float(self._analysis_defaults.get("detectFps") or self.config.aiport.detect_fps)
+        )
+        effective_max_width = (
+            int(max_width)
+            if max_width is not None
+            else int(self._analysis_defaults.get("maxWidth") or self.config.aiport.analyze_max_width)
+        )
+        effective_snapshot_width = (
+            snapshot_max_width
+            if snapshot_max_width is not None
+            else int(
+                self.config.aiport.snapshot_max_width
+                if self._analysis_defaults.get("snapshotMaxWidth") is None
+                else self._analysis_defaults["snapshotMaxWidth"]
+            )
+        )
+        same_camera_settings = (
+            snapshot_max_width == cam.analysis_snapshot_max_width
+            and package_enabled == cam.package_detection_override
+            and lpr_provider == cam.lpr_provider_override
+            and friendly_name == cam.friendly_name_override
+        )
+        analysis_unchanged = (
+            not cam.analysis_blocked
+            and cam.analysis_mode == ("profile" if option else "follow_protect")
+            and current_profile_token == requested_profile_token
+            and current_source_token == (option.profile.source_token if option else None)
+            and current_source_config_token == (option.profile.source_config_token if option else None)
+            and self._effective_analysis_fps(cam) == effective_detect_fps
+            and self._effective_analysis_width(cam) == effective_max_width
+            and self._effective_snapshot_width(cam) == effective_snapshot_width
+        )
+        if analysis_unchanged:
+            async with cam.analysis_switch_lock:
+                if (
+                    self._cameras.get(device_id) is not cam
+                    or cam.stopping_pipelines
+                    or cam.profile_generation != generation
+                    or cam.profile_discovery_status == "discovering"
+                    or (
+                        option is not None
+                        and not any(item is option for item in cam.profile_catalog)
+                    )
+                ):
+                    raise ValueError("Camera pairing or ONVIF profile catalog changed before settings were saved")
+                await self._save_analysis_profile_setting(
+                    device_id,
+                    profile_token=requested_profile_token,
+                    source_token=option.profile.source_token if option else None,
+                    source_config_token=option.profile.source_config_token if option else None,
+                    detect_fps=float(detect_fps) if detect_fps is not None else None,
+                    max_width=max_width,
+                    camera_settings=camera_settings,
+                )
+                cam.analysis_detect_fps = float(detect_fps) if detect_fps is not None else None
+                cam.analysis_max_width = max_width
+                cam.analysis_snapshot_max_width = snapshot_max_width
+                cam.package_detection_override = package_enabled
+                cam.lpr_provider_override = lpr_provider
+                cam.friendly_name_override = friendly_name
+                self._refresh_tracker_types(cam)
+            return {
+                "ok": True,
+                "mode": cam.analysis_mode,
+                "profileToken": cam.analysis_profile_token,
+                "status": cam.analysis_status,
+                "unchanged": same_camera_settings,
+                "readerRestarted": False,
+            }
         candidate: FlvStreamRelay | None = None
         candidate_is_paired = option is None or option.matches_paired_stream
-        generation = cam.profile_generation
         async with cam.analysis_switch_lock:
             cam.analysis_generation += 1
             switch_generation = cam.analysis_generation
@@ -2548,6 +3028,10 @@ class AiPortService:
             "source_config_token": cam.analysis_source_config_token,
             "detect_fps": cam.analysis_detect_fps,
             "max_width": cam.analysis_max_width,
+            "snapshot_max_width": cam.analysis_snapshot_max_width,
+            "package_enabled": cam.package_detection_override,
+            "lpr_provider": cam.lpr_provider_override,
+            "friendly_name": cam.friendly_name_override,
             "blocked": cam.analysis_blocked,
             "relay": cam.analysis_relay,
         }
@@ -2574,23 +3058,34 @@ class AiPortService:
                 candidate.start()
                 observed = await probe_paired_relay(ffprobe, candidate, timeout=8.0)
                 paired_observed = cam.profile_observed_paired
+                paired_reference = next(
+                    (item for item in cam.profile_catalog if item.matches_paired_stream),
+                    None,
+                )
                 if (
                     observed is None
                     or not observed.get("decodedFrames")
-                    or not paired_observed
+                    or paired_reference is None
                 ):
-                    raise ValueError("Candidate reader did not produce a verified decoded video frame")
-                try:
-                    candidate_width = int(observed["width"])
-                    candidate_height = int(observed["height"])
-                    paired_width = int(paired_observed["width"])
-                    paired_height = int(paired_observed["height"])
-                except (KeyError, TypeError, ValueError):
-                    raise ValueError("Candidate or paired stream dimensions were not observed") from None
-                if min(candidate_width, candidate_height, paired_width, paired_height) <= 0:
-                    raise ValueError("Candidate or paired stream dimensions were invalid")
-                if candidate_width * paired_height != paired_width * candidate_height:
-                    raise ValueError("Candidate reader aspect ratio changed after profile discovery")
+                    raise ValueError(
+                        "Candidate reader did not produce a verified decoded video frame "
+                        "or the paired profile could not be verified"
+                    )
+                # The paired RTSP reader may not expose FFmpeg metadata yet. The ONVIF paired
+                # profile still supplies declared dimensions while the matching SourceToken
+                # and SourceConfigurationToken prove that both profiles use the same source
+                # crop/orientation. The candidate itself must have real decoded-frame metadata.
+                compatible, compatibility_reason = profile_view_compatibility_result(
+                    option.profile,
+                    paired_reference.profile,
+                    observed,
+                    paired_observed,
+                )
+                if compatible is not True:
+                    raise ValueError(
+                        "Candidate reader view compatibility was not verified: "
+                        f"{compatibility_reason}"
+                    )
             except asyncio.CancelledError:
                 if cam.analysis_candidate_relay is candidate:
                     cam.analysis_candidate_relay = None
@@ -2633,6 +3128,7 @@ class AiPortService:
                     source_config_token=option.profile.source_config_token if option else None,
                     detect_fps=float(detect_fps) if detect_fps is not None else None,
                     max_width=max_width,
+                    camera_settings=camera_settings,
                 )
                 old_relay = cam.analysis_relay
                 cam.analysis_candidate_relay = None
@@ -2640,7 +3136,7 @@ class AiPortService:
                     old_relay if old_relay is not None and old_relay is not candidate else None
                 )
                 if old_relay is not None:
-                    cam.analysis_reader_restarts += old_relay.restarts
+                    cam.analysis_relay_restarts += old_relay.restarts
                 cam.analysis_mode = "profile" if option else "follow_protect"
                 cam.analysis_profile_token = option.profile.token if option else None
                 cam.analysis_source_token = option.profile.source_token if option else None
@@ -2648,6 +3144,11 @@ class AiPortService:
                 cam.analysis_relay = candidate
                 cam.analysis_detect_fps = float(detect_fps) if detect_fps is not None else None
                 cam.analysis_max_width = max_width
+                cam.analysis_snapshot_max_width = snapshot_max_width
+                cam.package_detection_override = package_enabled
+                cam.lpr_provider_override = lpr_provider
+                cam.friendly_name_override = friendly_name
+                self._refresh_tracker_types(cam)
                 cam.analysis_blocked = False
                 cam.analysis_failure = None
                 cam.analysis_switch_failure = None
@@ -2766,6 +3267,10 @@ class AiPortService:
             "mode": cam.analysis_mode,
             "profileToken": cam.analysis_profile_token,
             "status": cam.analysis_status,
+            "active": self._analysis_profile_is_active(cam, cam.analysis_profile_token, time.monotonic())
+            if cam.analysis_mode == "profile"
+            else cam.analysis_status == "active",
+            "readerRestarted": True,
         }
 
     async def _rollback_analysis_profile_activation(
@@ -2791,6 +3296,12 @@ class AiPortService:
                 source_config_token=previous["source_config_token"],
                 detect_fps=previous["detect_fps"],
                 max_width=previous["max_width"],
+                camera_settings={
+                    "snapshotMaxWidth": previous["snapshot_max_width"],
+                    "packageEnabled": previous["package_enabled"],
+                    "lprProvider": previous["lpr_provider"],
+                    "name": previous["friendly_name"],
+                },
             )
             cam.analysis_mode = previous["mode"]
             cam.analysis_profile_token = previous["profile_token"]
@@ -2798,6 +3309,11 @@ class AiPortService:
             cam.analysis_source_config_token = previous["source_config_token"]
             cam.analysis_detect_fps = previous["detect_fps"]
             cam.analysis_max_width = previous["max_width"]
+            cam.analysis_snapshot_max_width = previous["snapshot_max_width"]
+            cam.package_detection_override = previous["package_enabled"]
+            cam.lpr_provider_override = previous["lpr_provider"]
+            cam.friendly_name_override = previous["friendly_name"]
+            self._refresh_tracker_types(cam)
             cam.analysis_blocked = previous["blocked"]
             cam.analysis_relay = previous["relay"]
             cam.analysis_candidate_relay = None
@@ -3070,6 +3586,35 @@ class AiPortService:
                 return option.rtsp_url
         return cam.stream_url
 
+    @staticmethod
+    def _duration_percentile(
+        samples: deque[tuple[float, float]], now: float, fraction: float
+    ) -> float | None:
+        values = sorted(duration for sampled_at, duration in samples if now - sampled_at <= 300.0)
+        if not values:
+            return None
+        index = min(len(values) - 1, max(0, math.ceil(fraction * len(values)) - 1))
+        return round(values[index], 2)
+
+    def _analysis_profile_is_active(
+        self, cam: PairedCameraState, profile_token: str, now: float
+    ) -> bool:
+        process = cam.analysis_reader_process
+        if (
+            cam.analysis_mode != "profile"
+            or cam.analysis_blocked
+            or cam.analysis_profile_token != profile_token
+            or process is None
+            or process.returncode is not None
+            or cam.analyzer_task is None
+            or cam.analyzer_task.done()
+            or cam.latest_frame_at <= 0
+        ):
+            return False
+        target_fps = self._effective_analysis_fps(cam)
+        stale_after = max(10.0, min(45.0, 3.0 / max(target_fps, 0.1)))
+        return now - cam.latest_frame_at <= stale_after
+
     def _analysis_stream_status(self, cam: PairedCameraState, now: float) -> dict[str, Any]:
         selected = next(
             (
@@ -3079,16 +3624,10 @@ class AiPortService:
             None,
         )
         relay = None if cam.analysis_blocked else self._local_analysis_flv_relay(cam)
-        analysis_active = bool(
-            not cam.analysis_blocked
-            and cam.analysis_status == "active"
-            and cam.latest_frame_at > 0
-            and (relay is None or relay.running)
-        )
-        reader_running = bool(
-            (relay and relay.running)
-            or (relay is None and analysis_active)
-        )
+        process = cam.analysis_reader_process
+        process_alive = process is not None and process.returncode is None
+        task_running = cam.analyzer_task is not None and not cam.analyzer_task.done()
+        frame_age = max(0.0, now - cam.latest_frame_at) if cam.latest_frame_at > 0 else None
         frame_times = cam.analysis_frame_times
         while frame_times and now - frame_times[0] > 60:
             frame_times.popleft()
@@ -3097,7 +3636,49 @@ class AiPortService:
             if len(frame_times) > 1 and frame_times[-1] > frame_times[0]
             else None
         )
-        observed = selected.observed if selected else cam.profile_observed_paired
+        target_fps = self._effective_analysis_fps(cam)
+        frame_stale_after = max(10.0, min(45.0, 3.0 / max(target_fps, 0.1)))
+        frame_fresh = frame_age is not None and frame_age <= frame_stale_after
+        sample_span = frame_times[-1] - frame_times[0] if len(frame_times) > 1 else 0.0
+        sustained_low_fps = bool(
+            observed_fps is not None
+            and sample_span >= max(10.0, 3.0 / max(target_fps, 0.1))
+            and observed_fps < target_fps * 0.75
+        )
+        if cam.analysis_blocked:
+            health_status = "failed" if cam.analysis_failure else "revalidating"
+        elif task_running and process_alive and not frame_fresh:
+            uptime = now - cam.analysis_reader_started_mono if cam.analysis_reader_started_mono else 0.0
+            health_status = "starting" if frame_age is None and uptime < 30.0 else "stalled"
+        elif task_running and process_alive and sustained_low_fps:
+            health_status = "degraded"
+        elif task_running and process_alive:
+            health_status = "active"
+        elif task_running:
+            health_status = "starting" if cam.analysis_status == "starting" else "reconnecting"
+        elif process_alive:
+            # A child process without its owning analyzer task is orphaned, not healthy.
+            health_status = "failed"
+        elif cam.analysis_failure:
+            health_status = "failed"
+        else:
+            health_status = "stopped"
+        analysis_active = health_status in {"active", "degraded"} and not cam.analysis_blocked
+        active_input_observed = getattr(relay, "input_observed", None) if relay else None
+        paired_relay_observed = getattr(cam.relay, "input_observed", None) if cam.relay else None
+        paired_observed = paired_relay_observed or cam.profile_observed_paired
+        if active_input_observed:
+            observed = active_input_observed
+            observed_source = "active_rtsp_reader"
+        elif selected and selected.observed:
+            observed = selected.observed
+            observed_source = "onvif_profile_probe"
+        elif paired_observed:
+            observed = paired_observed
+            observed_source = "paired_stream_observation"
+        else:
+            observed = None
+            observed_source = None
         declared = (
             {
                 "encoding": selected.profile.encoding,
@@ -3152,7 +3733,8 @@ class AiPortService:
                 "name": option.profile.name or option.profile.token,
                 "status": self._profile_public_status(option),
                 "discovered": True,
-                "sourceMatched": bool(option.profile.source_token),
+                "sourceMatched": self._profile_source_matched(cam, option),
+                "eligibilityReason": self._profile_eligibility_reason(cam, option),
                 "playable": (option.playback or {}).get("status") == "playable",
                 "viewCompatible": option.view_compatible,
                 "selected": cam.analysis_mode == "profile"
@@ -3168,14 +3750,57 @@ class AiPortService:
                     "bitrateKbps": option.profile.bitrate_kbps or None,
                     "audio": option.profile.has_audio,
                 },
-                "observed": option.observed,
-                "observedAt": cam.profile_last_refresh,
+                "observed": (
+                    paired_observed if option.matches_paired_stream else option.observed
+                ),
+                "observedAt": (
+                    ((paired_observed if option.matches_paired_stream else option.observed) or {}).get("observedAt")
+                    or cam.profile_last_refresh
+                ),
                 "playback": option.playback,
             }
             for option in cam.profile_catalog
         ]
         profile_id = self._analysis_profile_id(cam, selected) if selected else None
         output_width, output_height = cam.analysis_output_resolution or (None, None)
+        inference_samples = [
+            elapsed_ms for sampled_at, elapsed_ms in cam.analysis_inference_times
+            if now - sampled_at <= 300.0
+        ]
+        recent_inference_times = [
+            sampled_at for sampled_at, _ in cam.analysis_inference_times
+            if now - sampled_at <= 60.0
+        ]
+        inference_fps = (
+            round(
+                (len(recent_inference_times) - 1)
+                / (recent_inference_times[-1] - recent_inference_times[0]),
+                2,
+            )
+            if len(recent_inference_times) > 1
+            and recent_inference_times[-1] > recent_inference_times[0]
+            else None
+        )
+        sorted_inference = sorted(inference_samples)
+
+        def inference_percentile(fraction: float) -> float | None:
+            if not sorted_inference:
+                return None
+            index = min(len(sorted_inference) - 1, max(0, math.ceil(fraction * len(sorted_inference)) - 1))
+            return round(sorted_inference[index], 2)
+
+        if health_status == "stalled":
+            status_reason = "frame_stale"
+        elif health_status == "degraded":
+            status_reason = "analysis_fps_below_target"
+        elif process_alive and not task_running:
+            status_reason = "reader_task_stopped"
+        elif health_status in {"failed", "reconnecting"}:
+            status_reason = cam.analysis_failure or cam.analysis_reader_last_failure
+        else:
+            status_reason = None
+
+        detector_status = self.detector.status() if hasattr(self.detector, "status") else {}
         return {
             "schemaVersion": 1,
             "deviceId": cam.device_id,
@@ -3195,16 +3820,34 @@ class AiPortService:
                 if analysis_active and cam.analysis_mode == "profile"
                 else None
             ),
-            "status": cam.analysis_status,
-            "failure": cam.analysis_failure,
+            "status": health_status,
+            "statusReason": status_reason,
+            "failure": cam.analysis_failure or (
+                "reader_task_stopped" if process_alive and not task_running else None
+            ),
             "switchFailure": cam.analysis_switch_failure,
-            "readerRunning": reader_running,
-            "readerRestarts": cam.analysis_reader_restarts + (relay.restarts if relay else 0),
+            "readerRunning": process_alive,
+            "readerProcessAlive": process_alive,
+            "readerTaskRunning": task_running,
+            "readerPid": process.pid if process_alive else None,
+            "readerGeneration": cam.analysis_reader_generation,
+            "readerStartedAt": cam.analysis_reader_started_at,
+            "readerLastExitAt": cam.analysis_reader_last_exit_at,
+            "readerLastExitCode": cam.analysis_reader_last_exit_code,
+            "readerLastFailure": cam.analysis_reader_last_failure,
+            "readerFirstFrameLatencyMs": cam.analysis_reader_first_frame_ms,
+            "readerLastFrameAgeSeconds": round(frame_age, 2) if frame_age is not None else None,
+            "readerRestarts": cam.analysis_reader_restarts,
+            "analysisInputRelayRestarts": cam.analysis_relay_restarts + (relay.restarts if relay else 0),
+            "protectRelayRestarts": cam.relay.restarts if cam.relay else 0,
+            "readerQueueOverflows": cam.analysis_reader_queue_overflows,
+            "readerRelayRunning": bool(relay and relay.running),
             "fallbackCount": cam.analysis_fallback_count,
             "lastSwitch": cam.analysis_last_switch,
             "declared": declared,
             "observed": observed,
-            "observedAt": cam.profile_last_refresh,
+            "observedAt": (observed or {}).get("observedAt") or cam.profile_last_refresh,
+            "observedSource": observed_source,
             "protectDeclared": {
                 "encoding": None,
                 "width": cam.width,
@@ -3213,23 +3856,53 @@ class AiPortService:
                 "bitrateKbps": None,
                 "audio": cam.audio,
             },
-            "observedPairedStream": cam.profile_observed_paired,
+            "observedPairedStream": paired_observed,
             "profileDiscoveryStatus": cam.profile_discovery_status,
             "profileDiscoveryTimestamp": cam.profile_last_refresh,
             "availableProfiles": profiles,
             "inputResolution": {
                 "width": (observed or {}).get("width"),
                 "height": (observed or {}).get("height"),
+                "sampleAspectRatio": (observed or {}).get("sampleAspectRatio"),
+                "displayAspectRatio": (observed or {}).get("displayAspectRatio"),
             },
             "analysisResolution": {"width": output_width, "height": output_height},
             "analysisResolutionMeasuredAt": cam.analysis_output_measured_at,
-            "analysisMaxWidth": cam.analysis_max_width or self.config.aiport.analyze_max_width,
-            "analysisFpsTarget": cam.analysis_detect_fps or self.config.aiport.detect_fps,
+            "analysisMaxWidth": self._effective_analysis_width(cam),
+            "analysisFpsTarget": target_fps,
+            "configuredAnalysisFps": cam.analysis_detect_fps,
+            "configuredAnalysisMaxWidth": cam.analysis_max_width,
+            "configuredSnapshotMaxWidth": cam.analysis_snapshot_max_width,
+            "effectiveSnapshotMaxWidth": self._effective_snapshot_width(cam),
+            "effectivePackageDetection": self._effective_package_enabled(cam)
+            and "package" in cam.enabled_types,
+            "configuredPackageDetection": cam.package_detection_override,
+            "effectiveLprProvider": self._effective_lpr_provider(cam),
+            "configuredLprProvider": cam.lpr_provider_override,
+            "friendlyNameOverride": cam.friendly_name_override,
             "analysisFpsObserved": observed_fps,
             "analysisFpsWindowSeconds": 60,
+            "inferenceFpsObserved": inference_fps,
+            "inferenceCount": cam.analysis_inference_runs,
+            "inferenceFailures": cam.analysis_inference_failures,
+            "inferenceLastMs": cam.analysis_inference_last_ms,
+            "inferenceP50Ms": inference_percentile(0.50),
+            "inferenceP95Ms": inference_percentile(0.95),
+            "packageInferenceCount": cam.package_inference_runs,
+            "packageInferenceAttempts": cam.package_inference_attempts,
+            "packageInferenceFailures": cam.package_inference_failures,
+            "packageInferenceLastMs": cam.package_inference_last_ms,
+            "packageInferenceP50Ms": self._duration_percentile(cam.package_inference_times, now, 0.50),
+            "packageInferenceP95Ms": self._duration_percentile(cam.package_inference_times, now, 0.95),
+            "lprInferenceCount": cam.lpr_inference_runs,
+            "lprInferenceFailures": cam.lpr_inference_failures,
+            "lprInferenceLastMs": cam.lpr_inference_last_ms,
+            "lprInferenceP50Ms": self._duration_percentile(cam.lpr_inference_times, now, 0.50),
+            "lprInferenceP95Ms": self._duration_percentile(cam.lpr_inference_times, now, 0.95),
             "decoderBackend": cam.hwaccel_backend,
             "inferenceProvider": getattr(self.detector, "active_provider", "unknown"),
             "modelReady": bool(getattr(self.detector, "ready", False)),
+            "modelStatus": detector_status,
             "analysisLagMs": cam.recent_analyzer_lag_ms(now),
             "frameCount": cam.frames_analyzed,
             "detectionCount": cam.detections_processed,
@@ -3570,7 +4243,7 @@ class AiPortService:
         is narrower than the camera.
         """
         full, _ = self._live_analyzer_frames(cam)
-        if full and cam.width <= self.config.aiport.snapshot_max_width:
+        if full and cam.width <= self._effective_snapshot_width(cam):
             return full
         if jpeg := await self._source_snapshot(cam):
             return jpeg
@@ -4275,9 +4948,9 @@ class AiPortService:
 
     def _lpr_ready_for(self, cam: PairedCameraState) -> bool:
         return bool(
-            self.lpr_advertised
-            and self.lpr is not None
-            and self.lpr.ready
+            self._effective_lpr_provider(cam) == "native"
+            and self.native_lpr_provider is not None
+            and self.native_lpr_provider.ready
             and "licensePlate" in cam.enabled_types
             and cam.tracker is not None
         )
@@ -4311,17 +4984,42 @@ class AiPortService:
         self, cam: PairedCameraState, frame: bytes, wall_ms: int,
         candidates: list[tuple[int, tuple[float, float, float, float]]],
     ) -> list[PlateDetection]:
-        assert self.lpr is not None
+        provider = self.native_lpr_provider
+        if provider is None or self._effective_lpr_provider(cam) != "native":
+            return []
         cam.lpr_last_mono = time.monotonic()
+        infer_started = time.monotonic()
         try:
-            return await self.lpr.detect_plates_in_frame(
-                frame, [box for _, box in candidates] or None, timestamp_ms=wall_ms,
+            profile_identity = (
+                cam.analysis_profile_token
+                if cam.analysis_mode == "profile" and cam.analysis_profile_token
+                else "follow_protect_paired"
+            )
+            observations = await provider.observe(
+                frame,
+                camera_id=cam.device_id,
+                profile_identity=profile_identity,
+                timestamp_ms=wall_ms,
+                vehicle_regions=[box for _, box in candidates] or None,
                 vehicle_tracker_ids=[tid for tid, _ in candidates] or None,
             )
+            plates = [
+                observation.native_detection
+                for observation in observations
+                if observation.native_detection is not None
+            ]
         except Exception as exc:
-            self.lpr.last_error = f"{type(exc).__name__}: {exc}"
+            cam.lpr_inference_failures += 1
+            cam.lpr_inference_last_ms = round((time.monotonic() - infer_started) * 1000, 2)
+            if self.lpr is not None:
+                self.lpr.last_error = f"{type(exc).__name__}: {exc}"
             LOG.debug("AI Port LPR failed for %s: %s", cam.device_id, exc)
             return []
+        infer_finished = time.monotonic()
+        cam.lpr_inference_runs += 1
+        cam.lpr_inference_last_ms = round((infer_finished - infer_started) * 1000, 2)
+        cam.lpr_inference_times.append((infer_finished, cam.lpr_inference_last_ms))
+        return plates
 
     async def _record_activity(self, entry: dict[str, Any], *, thumb_jpeg: bytes | None = None) -> None:
         item = append_activity(self.recent_activity, entry, thumb_jpeg=thumb_jpeg)
@@ -4371,7 +5069,7 @@ class AiPortService:
 
     def _package_enabled_for(self, cam: PairedCameraState) -> bool:
         return bool(
-            self.package_advertised
+            self._effective_package_enabled(cam)
             and "package" in cam.enabled_types
             and cam.tracker is not None
         )
@@ -4423,11 +5121,17 @@ class AiPortService:
             return []
 
         pkg_state.mark_scanned(now_mono)
+        infer_started = time.monotonic()
+        cam.package_inference_attempts += 1
         try:
             verified = await self.package_detector.detect(
                 frame, filter_fn=cam.tracker.matches_zone
             )
         except Exception as exc:
+            infer_finished = time.monotonic()
+            cam.package_inference_last_ms = round((infer_finished - infer_started) * 1000, 2)
+            cam.package_inference_times.append((infer_finished, cam.package_inference_last_ms))
+            cam.package_inference_failures += 1
             if not self.package_detector.ready:
                 self._package_retry_after = now_mono + 60.0
                 LOG.warning(
@@ -4436,6 +5140,10 @@ class AiPortService:
             else:
                 LOG.debug("AI Port package scan failed for %s: %s", cam.device_id, exc)
             return []
+        infer_finished = time.monotonic()
+        cam.package_inference_runs += 1
+        cam.package_inference_last_ms = round((infer_finished - infer_started) * 1000, 2)
+        cam.package_inference_times.append((infer_finished, cam.package_inference_last_ms))
 
         arrivals = pkg_state.filter_arrivals(verified, now_mono)
         if arrivals:
@@ -4510,7 +5218,16 @@ class AiPortService:
     async def _detect_objects(
         self, cam: PairedCameraState, frame: bytes, now_mono: float, animal_decisions: list[AnimalDecision],
     ) -> list[Detection]:
-        detections = await self.detector.detect(frame)
+        started = time.monotonic()
+        try:
+            detections = await self.detector.detect(frame)
+        except Exception:
+            cam.analysis_inference_failures += 1
+            raise
+        finished = time.monotonic()
+        cam.analysis_inference_runs += 1
+        cam.analysis_inference_last_ms = round((finished - started) * 1000, 2)
+        cam.analysis_inference_times.append((finished, cam.analysis_inference_last_ms))
         if "animal" in cam.enabled_types and cam.tracker is not None:
             return await self.animal_verifier.filter(
                 frame, detections, animal_decisions, now_mono, filter_fn=cam.tracker.tracks_detection,
@@ -4519,6 +5236,7 @@ class AiPortService:
 
     async def _analyze_camera_loop(self, cam: PairedCameraState) -> None:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
+        task_generation = cam.analysis_generation
         backoff = 1.0
         motion_gate = MotionGate(threshold=self.config.aiport.motion_threshold)
         zero_frame_failures = 0
@@ -4533,9 +5251,9 @@ class AiPortService:
         camera_clock_backoff = 1.0
         read_clock_epoch = object()
         read_clock_offset_ms = None
-        detect_fps = cam.analysis_detect_fps or self.config.aiport.detect_fps
-        analyze_width = cam.analysis_max_width or self.config.aiport.analyze_max_width
-        snapshot_width = self.config.aiport.snapshot_max_width
+        detect_fps = self._effective_analysis_fps(cam)
+        analyze_width = self._effective_analysis_width(cam)
+        snapshot_width = self._effective_snapshot_width(cam)
         if snapshot_width <= analyze_width:
             snapshot_width = 0
 
@@ -4544,6 +5262,7 @@ class AiPortService:
                 cam.analysis_status = "failed" if cam.analysis_failure else "revalidating"
                 await asyncio.sleep(0.5)
                 continue
+            cam.analysis_status = "starting"
             proc: asyncio.subprocess.Process | None = None
             snapshot_frames: AnalyzerSnapshotFrames | None = None
             hwaccel, vaapi_device = await self._analyzer_hwaccel(cam)
@@ -4592,6 +5311,7 @@ class AiPortService:
             failure = ""
             network_timeout = False
             rc = None
+            reader_failure_code: str | None = None
             read_started_at = None
             try:
                 if snapshot_width:
@@ -4636,6 +5356,15 @@ class AiPortService:
                     ),
                     **({"pass_fds": pass_fds} if pass_fds else {}),
                 )
+                if cam.analysis_reader_generation:
+                    cam.analysis_reader_restarts += 1
+                cam.analysis_reader_generation += 1
+                cam.analysis_reader_process = proc
+                cam.analysis_reader_started_at = datetime.now(UTC).isoformat()
+                cam.analysis_reader_started_mono = time.monotonic()
+                cam.analysis_reader_first_frame_ms = None
+                cam.analysis_output_resolution = None
+                cam.analysis_output_measured_at = None
                 if local is not None:
                     assert proc.stdin is not None
                     feeder = asyncio.create_task(local.feed(proc.stdin))
@@ -4670,7 +5399,11 @@ class AiPortService:
                     buf.extend(chunk)
                     for frame in iter_jpeg_frames(buf):
                         if frames_this_run == 0:
-                            cam.hwaccel_backend = hwaccel
+                            cam.analysis_reader_first_frame_ms = round(
+                                max(0.0, (time.monotonic() - cam.analysis_reader_started_mono) * 1000),
+                                2,
+                            )
+                            cam.hwaccel_backend = hwaccel or "software"
                             retrying_videotoolbox_format = False
                             if camera_clock is not None and camera_clock_retry_at:
                                 LOG.info("AI Port camera clock startup recovered camSuffix=%s", cam.device_id[-4:])
@@ -4850,6 +5583,11 @@ class AiPortService:
             except Exception as exc:
                 failure = str(exc)
                 network_timeout = isinstance(exc, (TimeoutError, ConnectionError))
+                reader_failure_code = (
+                    "reader_start_failed" if proc is None
+                    else "reader_read_timeout" if network_timeout
+                    else "reader_interrupted"
+                )
                 if camera_clock is not None and frames_this_run == 0:
                     details = type(exc).__name__
                 else:
@@ -4868,6 +5606,37 @@ class AiPortService:
                 for fd in probe_fds:
                     os.close(fd)
                 await terminate_process(proc)
+                if cam.analysis_reader_process is proc and proc is not None:
+                    cam.analysis_reader_process = None
+                    cam.analysis_reader_last_exit_at = datetime.now(UTC).isoformat()
+                    cam.analysis_reader_last_exit_code = proc.returncode
+                    current_task = asyncio.current_task()
+                    cancelled = bool(current_task and current_task.cancelling())
+                    if (
+                        not cancelled
+                        and self._cameras.get(cam.device_id) is cam
+                        and not cam.stopping_pipelines
+                        and cam.analysis_generation == task_generation
+                    ):
+                        cam.analysis_reader_last_failure = _analysis_reader_exit_reason(
+                            proc.returncode,
+                            frames_this_run,
+                            reader_failure_code,
+                        )
+                        cam.analysis_status = "reconnecting"
+                elif proc is None:
+                    current_task = asyncio.current_task()
+                    cancelled = bool(current_task and current_task.cancelling())
+                    if (
+                        not cancelled
+                        and self._cameras.get(cam.device_id) is cam
+                        and not cam.stopping_pipelines
+                        and cam.analysis_generation == task_generation
+                    ):
+                        cam.analysis_reader_last_failure = _analysis_reader_exit_reason(
+                            None, frames_this_run, reader_failure_code or "reader_start_failed"
+                        )
+                        cam.analysis_status = "reconnecting"
                 if feeder is not None:
                     await feeder
                 if snapshot_frames is not None:
@@ -4888,8 +5657,8 @@ class AiPortService:
             if frames_this_run == 0:
                 cam.analysis_status = "reconnecting"
                 cam.analysis_failure = "reader_disconnected"
-            if relay is not None:
-                cam.analysis_reader_restarts = max(cam.analysis_reader_restarts, relay.restarts)
+            if local is not None and local.overflowed:
+                cam.analysis_reader_queue_overflows += 1
             # The relay fed this hardware decoder, which produced no frame: it fell behind until
             # its queue overflowed, or it timed out while live video kept arriving. Either way the
             # network is fine. A cached GOP alone does not count: the camera's video may have stalled.

@@ -619,6 +619,157 @@ async def test_onvif_profile_refresh_accepts_only_json_camera_id() -> None:
     assert refreshed == ["CAM1", "rtsp://user:fixture@192.0.2.10/main"]
 
 
+async def test_analysis_defaults_update_requires_management_session_csrf_and_strict_body() -> None:
+    updates: list[dict[str, Any]] = []
+
+    async def update_defaults(body: dict[str, Any]) -> dict[str, Any]:
+        updates.append(body)
+        return {"ok": True, "restartedCameras": ["CAM1"]}
+
+    app = create_status_app(
+        lambda: {},
+        list,
+        analysis_defaults_update=update_defaults,
+        management_password="fixture-dashboard-password",
+        management_trusted_proxies=["127.0.0.1/32"],
+    )
+    async with TestClient(TestServer(app)) as client:
+        origin = f"https://{client.make_url('/').raw_authority}"
+        secure_origin = {"Origin": origin, "X-Forwarded-Proto": "https"}
+        unauthenticated = await client.post(
+            "/api/analysis/defaults",
+            json={"detectFps": 2.0},
+            headers=secure_origin,
+        )
+        assert unauthenticated.status == 401
+
+        login = await client.post(
+            "/api/management/session",
+            json={"password": "fixture-dashboard-password"},
+            headers=secure_origin,
+        )
+        assert login.status == 200
+        login_body = await login.json()
+        cookies = {"keystone_management": login.cookies["keystone_management"].value}
+        csrf_headers = {
+            **secure_origin,
+            "X-CSRF-Token": login_body["csrfToken"],
+        }
+        bad_csrf = await client.post(
+            "/api/analysis/defaults",
+            json={"detectFps": 2.0},
+            headers={**csrf_headers, "X-CSRF-Token": "wrong"},
+            cookies=cookies,
+        )
+        assert bad_csrf.status == 403
+
+        extra_target = await client.post(
+            "/api/analysis/defaults",
+            json={"detectFps": 2.0, "rtspUrl": "rtsp://example.invalid/stream"},
+            headers=csrf_headers,
+            cookies=cookies,
+        )
+        assert extra_target.status == 400
+        unsupported_provider = await client.post(
+            "/api/analysis/defaults",
+            json={"lprProvider": "camera_osd"},
+            headers=csrf_headers,
+            cookies=cookies,
+        )
+        assert unsupported_provider.status == 400
+
+        valid = await client.post(
+            "/api/analysis/defaults",
+            json={"detectFps": 2.0, "snapshotMaxWidth": 0, "lprProvider": "disabled"},
+            headers=csrf_headers,
+            cookies=cookies,
+        )
+        assert valid.status == 200
+        assert await valid.json() == {"ok": True, "restartedCameras": ["CAM1"]}
+
+    assert updates == [{"detectFps": 2.0, "snapshotMaxWidth": 0, "lprProvider": "disabled"}]
+
+
+async def test_camera_analysis_settings_write_requires_management_and_rejects_urls() -> None:
+    updates: list[dict[str, Any]] = []
+
+    async def update_profile(body: dict[str, Any]) -> dict[str, Any]:
+        updates.append(body)
+        return {"ok": True, "mode": "follow_protect", "readerRestarted": False}
+
+    app = create_status_app(
+        lambda: {},
+        list,
+        analysis_profile_update=update_profile,
+        management_password="fixture-dashboard-password",
+        management_trusted_proxies=["127.0.0.1/32"],
+    )
+    async with TestClient(TestServer(app)) as client:
+        origin = f"https://{client.make_url('/').raw_authority}"
+        secure_origin = {"Origin": origin, "X-Forwarded-Proto": "https"}
+        login = await client.post(
+            "/api/management/session",
+            json={"password": "fixture-dashboard-password"},
+            headers=secure_origin,
+        )
+        assert login.status == 200
+        login_body = await login.json()
+        cookies = {"keystone_management": login.cookies["keystone_management"].value}
+        csrf_headers = {
+            **secure_origin,
+            "X-CSRF-Token": login_body["csrfToken"],
+        }
+
+        unauthenticated = await client.post(
+            "/api/analysis/profile",
+            json={"deviceId": "CAM1", "profileToken": None},
+            headers=secure_origin,
+        )
+        assert unauthenticated.status == 401
+        arbitrary_url = await client.post(
+            "/api/analysis/profile",
+            json={"deviceId": "CAM1", "profileToken": None, "rtspUrl": "rtsp://example.invalid/main"},
+            headers=csrf_headers,
+            cookies=cookies,
+        )
+        assert arbitrary_url.status == 400
+        unsupported_osd = await client.post(
+            "/api/analysis/profile",
+            json={"deviceId": "CAM1", "profileToken": None, "lprProvider": "camera_osd"},
+            headers=csrf_headers,
+            cookies=cookies,
+        )
+        assert unsupported_osd.status == 400
+        valid = await client.post(
+            "/api/analysis/profile",
+            json={
+                "deviceId": "CAM1",
+                "profileToken": None,
+                "detectFps": 1.0,
+                "maxWidth": 640,
+                "snapshotMaxWidth": 1280,
+                "packageEnabled": False,
+                "lprProvider": "disabled",
+                "name": "Entry",
+            },
+            headers=csrf_headers,
+            cookies=cookies,
+        )
+        assert valid.status == 200
+        assert (await valid.json())["readerRestarted"] is False
+
+    assert updates == [{
+        "deviceId": "CAM1",
+        "profileToken": None,
+        "detectFps": 1.0,
+        "maxWidth": 640,
+        "snapshotMaxWidth": 1280,
+        "packageEnabled": False,
+        "lprProvider": "disabled",
+        "name": "Entry",
+    }]
+
+
 def test_dashboard_allowed_clients_env(tmp_path, monkeypatch) -> None:
     path = tmp_path / "config.yaml"
     path.write_text("web:\n  allowed_clients: [192.0.2.9]\n")

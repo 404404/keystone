@@ -57,6 +57,15 @@ def _rate(value: Any) -> float | None:
     return num / den if den else None
 
 
+def _aspect_ratio(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"(\d{1,5}):(\d{1,5})", value)
+    if match is None or int(match.group(1)) == 0 or int(match.group(2)) == 0:
+        return None
+    return value
+
+
 def parse_ffprobe_video(raw: bytes) -> dict[str, Any] | None:
     """Return measured stream parameters, with rates estimated from sampled packets."""
     try:
@@ -101,10 +110,16 @@ def parse_ffprobe_video(raw: bytes) -> dict[str, Any] | None:
     except (TypeError, ValueError):
         decoded_frames = None
     codec = stream.get("codec_name")
+    sample_aspect_ratio = stream.get("sample_aspect_ratio")
+    display_aspect_ratio = stream.get("display_aspect_ratio")
+    sample_aspect_ratio = _aspect_ratio(sample_aspect_ratio)
+    display_aspect_ratio = _aspect_ratio(display_aspect_ratio)
     return {
         "codec": codec if isinstance(codec, str) else None,
         "width": width,
         "height": height,
+        "sampleAspectRatio": sample_aspect_ratio,
+        "displayAspectRatio": display_aspect_ratio,
         "fps": fps,
         "bitrateKbps": bitrate,
         "sampleSeconds": round(duration, 2) if duration > 0 else None,
@@ -254,7 +269,7 @@ async def probe_paired_relay(
             "-show_streams",
             "-show_packets",
             "-show_entries",
-            "stream=codec_name,width,height,nb_read_frames:packet=pts_time,size",
+            "stream=codec_name,width,height,sample_aspect_ratio,display_aspect_ratio,nb_read_frames:packet=pts_time,size",
             "-of",
             "json",
             "-f",
@@ -343,7 +358,7 @@ async def _probe_rtsp_metadata(
         "-show_streams",
         "-show_packets",
         "-show_entries",
-        "stream=codec_name,width,height:packet=pts_time,size",
+        "stream=codec_name,width,height,sample_aspect_ratio,display_aspect_ratio:packet=pts_time,size",
         "-of",
         "json",
         rtsp_url,
@@ -417,7 +432,7 @@ async def verify_rtsp_profile_transport(
         "-show_streams",
         "-show_packets",
         "-show_entries",
-        "stream=codec_name,width,height:packet=pts_time,size,flags",
+        "stream=codec_name,width,height,sample_aspect_ratio,display_aspect_ratio:packet=pts_time,size,flags",
         "-of",
         "json",
         rtsp_url,

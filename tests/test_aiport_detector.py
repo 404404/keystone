@@ -11,6 +11,7 @@ from keystone.aiport_detector import (
     SmartDetectTracker,
     SmartLine,
     SnapshotRingBuffer,
+    YoloxDetector,
     crop_detection_jpeg,
     parse_protect_lines,
 )
@@ -48,6 +49,26 @@ def test_unavailable_crop_preserves_enter_event():
 
 def _person(x, y=0.25, w=0.13, h=0.5):
     return Detection("person", 0.92, tuple(round(v * 1000) for v in (x, y, w, h)), (x, y, x + w, y + h))
+
+
+async def test_yolox_ready_and_status_follow_initialized_session(tmp_path, monkeypatch):
+    detector = YoloxDetector(model_dir=tmp_path, auto_download=False)
+    assert detector.ready is False
+    assert detector.status()["state"] == "unloaded"
+
+    def load_session():
+        raise FileNotFoundError("private model path")
+
+    monkeypatch.setattr(detector, "_load_sync", load_session)
+    with pytest.raises(FileNotFoundError):
+        await detector.prepare()
+    assert detector.ready is False
+    assert detector.status()["state"] == "failed"
+    assert detector.status()["lastErrorType"] == "FileNotFoundError"
+
+    detector._session = object()
+    detector._load_state = "ready"
+    assert detector.ready is True
 
 
 def test_published_box_moves_at_detection_frame_cadence():

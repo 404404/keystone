@@ -43,6 +43,7 @@ from keystone.aiport_package import (
 from keystone.app import KeystoneRuntime
 from keystone.config import Config, EmbeddingsConfig, load_config
 from keystone.embedder import OllamaTextEmbedder
+from keystone.ort_runtime import guard_session
 
 
 def _make_jpeg(
@@ -52,6 +53,25 @@ def _make_jpeg(
     buf = BytesIO()
     img.save(buf, format="JPEG", quality=85)
     return buf.getvalue()
+
+
+async def test_dfine_status_distinguishes_unloaded_and_failed_models(tmp_path, monkeypatch):
+    detector = DFinePackageDetector(model_dir=tmp_path, auto_download=False)
+    assert detector.status()["state"] == "unloaded"
+    assert detector.status()["ready"] is False
+    assert detector.status()["provider"] is None
+
+    def fail_load():
+        raise FileNotFoundError("synthetic model missing")
+
+    monkeypatch.setattr(detector, "_load_sync", fail_load)
+    with pytest.raises(FileNotFoundError):
+        await detector.prepare()
+    assert detector.status()["state"] == "failed"
+    assert detector.status()["ready"] is False
+
+    detector._session = guard_session(object(), label="test:package", provider="CPUExecutionProvider")
+    assert detector.status()["provider"] == "CPUExecutionProvider"
 
 
 def _logit(prob: float) -> float:
@@ -643,6 +663,38 @@ def _make_service(
         embedder=embedder,
         package_detector=package_detector,
     )
+
+
+async def test_package_scan_failure_records_attempt_duration_and_count(tmp_path: Path):
+    class FailingPackageDetector:
+        ready = False
+
+        async def detect(self, image_bytes, *, filter_fn=None):
+            raise RuntimeError("synthetic package inference failure")
+
+        def status(self):
+            return {"ready": False, "state": "failed", "scansRun": 0}
+
+    svc = _make_service(tmp_path, package_detector=FailingPackageDetector())
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://127.0.0.1/test")
+    cam.tracker = SmartDetectTracker(
+        device_id="CAM1", snapshots=svc.snapshots, allowed_types=svc._tracker_types(cam)
+    )
+    svc._cameras[cam.device_id] = cam
+    svc._handle_smart_detect_settings(
+        {"deviceID": "CAM1", "objectTypes": ["person", "package"]}
+    )
+
+    await svc._maybe_scan_packages(
+        cam, [], _make_jpeg((320, 180)), 10.0, has_motion=True
+    )
+
+    status = svc.status()["pairedCameras"][0]
+    assert status["packageInferenceAttempts"] == 1
+    assert status["packageInferenceCount"] == 0
+    assert status["packageInferenceFailures"] == 1
+    assert status["packageInferenceLastMs"] is not None
+    assert status["packageInferenceP50Ms"] is not None
 
 
 def test_features_payload_advertises_package_and_package_maincam(tmp_path: Path):

@@ -36,6 +36,7 @@ from keystone.aiport_detector import (
 from keystone.aiport_flv import (
     build_clock_sync_tag,
     normalize_avc_sequence_header,
+    parse_ffmpeg_video_input,
     parse_flv_destination,
     redact_credentials,
 )
@@ -2027,6 +2028,146 @@ async def test_stderr_retains_only_last_4k():
     stream.feed_data(b"a" * 12000 + b"end")
     stream.feed_eof()
     assert await aiport._stderr_tail(stream) == b"a" * 4093 + b"end"
+
+
+def test_ffmpeg_input_media_observation_parses_only_media_properties():
+    parsed = parse_ffmpeg_video_input(
+        "  Stream #0:0: Video: h264 (High), yuv420p, 704x576 "
+        "[SAR 32:22 DAR 16:9], 0.8 fps, 25 tbr"
+    )
+    assert parsed == {
+        "codec": "h264",
+        "width": 704,
+        "height": 576,
+        "sampleAspectRatio": "32:22",
+        "displayAspectRatio": "16:9",
+        "fps": 0.8,
+    }
+    assert parse_ffmpeg_video_input("Input #0, rtsp, from 'rtsp://camera/private-token':") is None
+
+
+async def test_aiport_native_lpr_scans_use_shared_provider_adapter(tmp_path):
+    plate = PlateDetection(
+        text="ABC1234",
+        confidence=0.93,
+        det_score=0.9,
+        box_norm=(0.3, 0.4, 0.5, 0.5),
+        box_1000=(300, 400, 200, 100),
+        timestamp_ms=12_345,
+        vehicle_tracker_id=7,
+    )
+
+    class FakeLpr:
+        ready = True
+        plate_formats = ()
+        last_error = None
+
+        async def detect_plates_in_frame(
+            self, _frame, vehicle_regions, *, timestamp_ms, vehicle_tracker_ids
+        ):
+            assert vehicle_regions == [(0.1, 0.2, 0.7, 0.9)]
+            assert timestamp_ms == 12_345
+            assert vehicle_tracker_ids == [7]
+            return [plate]
+
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.lpr.enabled = True
+    cfg.resolve_defaults()
+    recognizer = FakeLpr()
+    svc = AiPortService(
+        cfg,
+        expected_fingerprint="0" * 64,
+        detector=_FakeDetector(),
+        lpr=recognizer,  # type: ignore[arg-type]
+    )
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url="rtsp://127.0.0.1/main")
+    cam.analysis_mode = "profile"
+    cam.analysis_profile_token = "minor-profile"
+
+    result = await svc._scan_plates(
+        cam,
+        b"jpeg",
+        12_345,
+        [(7, (0.1, 0.2, 0.7, 0.9))],
+    )
+
+    assert result == [plate]
+    assert cam.lpr_inference_runs == 1
+    assert cam.lpr_inference_last_ms is not None
+    assert len(cam.lpr_inference_times) == 1
+
+
+async def test_aiport_disabled_lpr_provider_does_not_invoke_shared_recognizer(tmp_path):
+    class FakeLpr:
+        called = False
+
+        async def detect_plates_in_frame(self, *_args, **_kwargs):
+            self.called = True
+            return []
+
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.lpr.enabled = True
+    cfg.resolve_defaults()
+    recognizer = FakeLpr()
+    service = AiPortService(
+        cfg,
+        expected_fingerprint="0" * 64,
+        detector=_FakeDetector(),
+        lpr=recognizer,  # type: ignore[arg-type]
+    )
+    camera = PairedCameraState(device_id="CAM_PROFILE", stream_url="rtsp://127.0.0.1/main")
+    camera.lpr_provider_override = "disabled"
+
+    result = await service._scan_plates(camera, b"jpeg", 12_345, [])
+
+    assert result == []
+    assert recognizer.called is False
+    assert camera.lpr_inference_runs == 0
+    assert camera.lpr_inference_failures == 0
+
+
+@pytest.mark.parametrize(
+    ("returncode", "frame_count", "failure_reason", "expected"),
+    [
+        (None, 0, None, "reader_disconnected"),
+        (0, 12, None, "reader_restarted"),
+        (1, 12, None, "reader_process_exit_nonzero"),
+        (-9, 0, None, "reader_process_exit_nonzero"),
+        (1, 0, "reader_read_timeout", "reader_read_timeout"),
+        (None, 0, "reader_start_failed", "reader_start_failed"),
+    ],
+)
+def test_analysis_reader_exit_reason_is_specific(
+    returncode, frame_count, failure_reason, expected
+):
+    assert aiport._analysis_reader_exit_reason(returncode, frame_count, failure_reason) == expected
+
+
+async def test_flv_relay_observes_input_not_output_media_and_redacts_source_url(caplog):
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(
+        b"Input #0, rtsp, from 'rtsp://user:secret@192.0.2.4:554/private':\n"
+        b"  Stream #0:0: Video: h264 (High), yuv420p, 704x576 [SAR 32:22 DAR 16:9], 0.8 fps\n"
+        b"Output #0, flv, to 'pipe:1':\n"
+        b"  Stream #0:0: Video: h264, yuv420p, 1280x720, 25 fps\n"
+    )
+    stderr.feed_eof()
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path="ffmpeg",
+        device_id="CAM_MEDIA",
+        rtsp_url="rtsp://user:secret@192.0.2.4:554/private",
+    )
+
+    await relay._drain_stderr(SimpleNamespace(stderr=stderr))
+
+    assert relay.input_observed is not None
+    assert relay.input_observed["width"] == 704
+    assert relay.input_observed["displayAspectRatio"] == "16:9"
+    assert relay.input_observed["fps"] == 0.8
+    assert "secret" not in caplog.text
+    assert "/private" not in caplog.text
 
 
 @pytest.mark.parametrize("backend", ["vaapi", "videotoolbox"])

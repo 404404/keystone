@@ -556,6 +556,11 @@ class KeystoneRuntime:
                     return {"ok": False}
                 return await self.aiport.update_analysis_profile(request)
 
+            async def update_analysis_defaults(request: dict[str, Any]) -> dict[str, Any]:
+                if self.aiport is None:
+                    return {"ok": False}
+                return await self.aiport.update_analysis_defaults(request)
+
             ui_app = create_status_app(
                 self.get_status,
                 lambda: list(self.worker.recent_events) if self.worker else [],
@@ -567,6 +572,9 @@ class KeystoneRuntime:
                 ),
                 analysis_profile_update=(
                     update_analysis_profile if self.config.aiport.enabled else None
+                ),
+                analysis_defaults_update=(
+                    update_analysis_defaults if self.config.aiport.enabled else None
                 ),
                 management_password=self.config.web.management_password,
                 management_trusted_proxies=self.config.web.management_trusted_proxies,
