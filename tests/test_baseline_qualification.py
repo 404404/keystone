@@ -57,8 +57,10 @@ def test_baseline_qualification_rejects_missing_status_file(tmp_path):
 def test_baseline_workflow_requires_the_complete_status_matrix():
     root = Path(__file__).resolve().parents[1]
     workflow = (root / ".github/workflows/phase1-baseline-qualification.yml").read_text()
+    push_entry = (root / ".github/workflows/baseline-push-v2.yml").read_text()
 
-    assert "codex/independent-analysis-camera-management" in workflow
+    assert "codex/onvif-independent-analysis-clean" in workflow
+    assert "codex/independent-analysis-camera-management" not in workflow
     assert "verify_baseline_qualification.py" in workflow
     for label in (
         "baseline-ruff",
@@ -74,3 +76,7 @@ def test_baseline_workflow_requires_the_complete_status_matrix():
     )[0]
     assert 'export PATH="$RUNNER_TEMP/bin:$PATH"' in install
     assert 'test "$(command -v ffmpeg)" = "$RUNNER_TEMP/bin/ffmpeg"' in install
+    assert "codex/independent-analysis-camera-management" in push_entry
+    assert "uses: ./.github/workflows/phase1-baseline-qualification.yml" in push_entry
+    assert "candidate_sha: ${{ github.sha }}" in push_entry
+    assert "baseline_sha: 6ebdb322f4e32b20f77bed5a690a3884baf63698" in push_entry

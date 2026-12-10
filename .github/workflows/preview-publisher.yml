@@ -21,6 +21,8 @@ jobs:
       source_sha: ${{ steps.validate.outputs.source_sha }}
       branch_preview_run_id: ${{ steps.validate.outputs.branch_preview_run_id }}
       branch_qualification_run_id: ${{ steps.validate.outputs.branch_qualification_run_id }}
+      branch_preview_workflow_id: ${{ steps.validate.outputs.branch_preview_workflow_id }}
+      branch_qualification_workflow_id: ${{ steps.validate.outputs.branch_qualification_workflow_id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,24 +45,77 @@ jobs:
           test "$(git rev-parse "refs/tags/$TAG_NAME^{commit}")" = "$source_sha"
           git fetch --no-tags origin "refs/heads/$BRANCH_NAME:refs/remotes/origin/$BRANCH_NAME"
           git merge-base --is-ancestor "$source_sha" "refs/remotes/origin/$BRANCH_NAME"
+          evidence="$RUNNER_TEMP/branch-qualification"
+          mkdir -p "$evidence"
 
-          preview_run_id="$(gh run list --repo "$REPOSITORY" --workflow preview-linux-amd64-push.yml \
-            --branch "$BRANCH_NAME" --commit "$source_sha" --status success \
-            --json databaseId,headSha,event --limit 20 \
-            | jq -r --arg sha "$source_sha" '[.[] | select(.headSha == $sha and .event == "push")][0].databaseId // empty')"
-          qualification_run_id="$(gh run list --repo "$REPOSITORY" \
-            --workflow phase1-baseline-qualification.yml --branch "$BRANCH_NAME" \
-            --commit "$source_sha" --status success --json databaseId,headSha,event --limit 20 \
-            | jq -r --arg sha "$source_sha" '[.[] | select(.headSha == $sha and .event == "push")][0].databaseId // empty')"
-          test -n "$preview_run_id" || { echo 'No successful Linux AMD64 Preview qualification exists for this exact source commit.'; exit 1; }
-          test -n "$qualification_run_id" || { echo 'No successful baseline qualification exists for this exact source commit.'; exit 1; }
+          resolve_run() {
+            local prefix="$1" workflow_file="$2" required_job="$3"
+            local workflow_path=".github/workflows/$workflow_file"
+            local workflow_json="$evidence/$prefix-workflow.json"
+            local runs_json="$evidence/$prefix-runs.json"
+            local jobs_json="$evidence/$prefix-jobs.json"
+            local workflow_id run_id
+
+            gh api "repos/$REPOSITORY/actions/workflows/$workflow_file" > "$workflow_json"
+            workflow_id="$(jq -er --arg path "$workflow_path" \
+              'select(.path == $path and .state == "active") | .id' "$workflow_json")"
+            gh api --method GET "repos/$REPOSITORY/actions/workflows/$workflow_id/runs" \
+              -f branch="$BRANCH_NAME" \
+              -f event=push \
+              -f head_sha="$source_sha" \
+              -F per_page=100 > "$runs_json"
+            run_id="$(python scripts/verify_preview_qualification.py resolve-run \
+              --workflow "$workflow_json" \
+              --runs "$runs_json" \
+              --workflow-path "$workflow_path" \
+              --repository "$REPOSITORY" \
+              --branch "$BRANCH_NAME" \
+              --source-sha "$source_sha")"
+            gh api "repos/$REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100 > "$jobs_json"
+            python scripts/verify_preview_qualification.py require-job \
+              --jobs "$jobs_json" --required-job "$required_job" --run-id "$run_id" >&2
+            printf '%s\t%s\n' "$workflow_id" "$run_id"
+          }
+
+          preview_result="$(resolve_run preview preview-linux-amd64-push-v2.yml preview-qualification)"
+          preview_workflow_id="${preview_result%%$'\t'*}"
+          preview_run_id="${preview_result#*$'\t'}"
+          qualification_result="$(resolve_run baseline baseline-push-v2.yml baseline-qualification)"
+          qualification_workflow_id="${qualification_result%%$'\t'*}"
+          qualification_run_id="${qualification_result#*$'\t'}"
+
+          artifact_name="baseline-qualification-$source_sha"
+          artifact_download="$evidence/baseline-artifact"
+          mkdir -p "$artifact_download"
+          gh run download "$qualification_run_id" --repo "$REPOSITORY" \
+            --name "$artifact_name" --dir "$artifact_download"
+          environment_file="$(find "$artifact_download" -type f -name environment.txt -print -quit)"
+          test -n "$environment_file"
+          baseline_evidence="${environment_file%/environment.txt}"
+          test "$(grep -Fxc "candidate=$source_sha" "$baseline_evidence/environment.txt")" -eq 1
+          test "$(grep -Fxc 'baseline=6ebdb322f4e32b20f77bed5a690a3884baf63698' \
+            "$baseline_evidence/environment.txt")" -eq 1
+          for result_log in \
+            baseline-ruff.log candidate-ruff.log baseline-full.log candidate-full.log \
+            baseline-timer-rerun.log candidate-timer-rerun.log; do
+            test -s "$baseline_evidence/$result_log"
+          done
+          python scripts/verify_baseline_qualification.py "$baseline_evidence/status.tsv"
+
           echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
           echo "branch_preview_run_id=$preview_run_id" >> "$GITHUB_OUTPUT"
           echo "branch_qualification_run_id=$qualification_run_id" >> "$GITHUB_OUTPUT"
+          echo "branch_preview_workflow_id=$preview_workflow_id" >> "$GITHUB_OUTPUT"
+          echo "branch_qualification_workflow_id=$qualification_workflow_id" >> "$GITHUB_OUTPUT"
           {
             printf 'Source commit: `%s`\n' "$source_sha"
-            printf 'Branch Linux AMD64 Preview qualification run: `%s`\n' "$preview_run_id"
-            printf 'Baseline qualification run: `%s`\n' "$qualification_run_id"
+            printf 'Branch Linux AMD64 V2 workflow: `%s` (`%s`)\n' \
+              '.github/workflows/preview-linux-amd64-push-v2.yml' "$preview_workflow_id"
+            printf 'Branch Linux AMD64 V2 run: `%s`\n' "$preview_run_id"
+            printf 'Baseline V2 workflow: `%s` (`%s`)\n' \
+              '.github/workflows/baseline-push-v2.yml' "$qualification_workflow_id"
+            printf 'Baseline V2 run: `%s`\n' "$qualification_run_id"
+            printf 'Baseline test artifact: `%s`\n' "$artifact_name"
           } >> "$GITHUB_STEP_SUMMARY"
 
   linux-amd64-preview-qualification:
@@ -345,6 +400,8 @@ jobs:
           IMAGE_ID: ${{ steps.verify-image.outputs.image_id }}
           BRANCH_PREVIEW_RUN_ID: ${{ needs.validate-release-ref.outputs.branch_preview_run_id }}
           BRANCH_QUALIFICATION_RUN_ID: ${{ needs.validate-release-ref.outputs.branch_qualification_run_id }}
+          BRANCH_PREVIEW_WORKFLOW_ID: ${{ needs.validate-release-ref.outputs.branch_preview_workflow_id }}
+          BRANCH_QUALIFICATION_WORKFLOW_ID: ${{ needs.validate-release-ref.outputs.branch_qualification_workflow_id }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/preview-release"
@@ -362,6 +419,8 @@ jobs:
             "imageId": "$IMAGE_ID",
             "branchLinuxAmd64PreviewRunId": "$BRANCH_PREVIEW_RUN_ID",
             "branchBaselineQualificationRunId": "$BRANCH_QUALIFICATION_RUN_ID",
+            "branchLinuxAmd64PreviewWorkflowId": "$BRANCH_PREVIEW_WORKFLOW_ID",
+            "branchBaselineQualificationWorkflowId": "$BRANCH_QUALIFICATION_WORKFLOW_ID",
             "publisherRunId": "$GITHUB_RUN_ID",
             "publisherRunAttempt": "$GITHUB_RUN_ATTEMPT"
           }

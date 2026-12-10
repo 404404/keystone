@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - codex/onvif-independent-analysis-clean
-      - codex/independent-analysis-camera-management
 
 permissions:
   contents: read

@@ -1,0 +1,21 @@
+name: Linux AMD64 Preview Push Qualification V2
+
+on:
+  push:
+    branches:
+      - codex/independent-analysis-camera-management
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-amd64-preview-push-v2-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  preview-qualification:
+    uses: ./.github/workflows/preview-linux-amd64.yml
+    with:
+      source_sha: ${{ github.sha }}
+    permissions:
+      contents: read

@@ -28,6 +28,39 @@ def test_preview_floating_tag_is_updated_only_after_digest_verification():
     assert "codex/independent-analysis-camera-management" in workflow
 
 
+def test_publisher_uses_only_exact_v2_push_workflow_identities_and_baseline_evidence():
+    workflow = (ROOT / ".github/workflows/preview-publisher.yml").read_text()
+
+    assert "preview-linux-amd64-push-v2.yml" in workflow
+    assert "baseline-push-v2.yml" in workflow
+    assert "gh api \"repos/$REPOSITORY/actions/workflows/$workflow_file\"" in workflow
+    assert "python scripts/verify_preview_qualification.py resolve-run" in workflow
+    assert "--workflow-path \"$workflow_path\"" in workflow
+    assert "--repository \"$REPOSITORY\"" in workflow
+    assert "--branch \"$BRANCH_NAME\"" in workflow
+    assert "--source-sha \"$source_sha\"" in workflow
+    assert "preview-qualification)\"" in workflow
+    assert "baseline-qualification)\"" in workflow
+    assert "--required-job \"$required_job\"" in workflow
+    assert "gh run download \"$qualification_run_id\"" in workflow
+    assert 'grep -Fxc "candidate=$source_sha"' in workflow
+    assert "baseline=6ebdb322f4e32b20f77bed5a690a3884baf63698" in workflow
+    assert "python scripts/verify_baseline_qualification.py" in workflow
+    for result_log in (
+        "baseline-ruff.log",
+        "candidate-ruff.log",
+        "baseline-full.log",
+        "candidate-full.log",
+        "baseline-timer-rerun.log",
+        "candidate-timer-rerun.log",
+    ):
+        assert result_log in workflow
+    assert 'branchLinuxAmd64PreviewWorkflowId' in workflow
+    assert 'branchBaselineQualificationWorkflowId' in workflow
+    assert "preview-linux-amd64-push.yml" not in workflow
+    assert "phase1-baseline-qualification.yml --branch" not in workflow
+
+
 def test_container_heredoc_is_interactive_and_requires_success_marker():
     ci = (ROOT / ".github/workflows/ci.yml").read_text()
     publisher = (ROOT / ".github/workflows/preview-publisher.yml").read_text()
@@ -58,14 +91,16 @@ def test_amd64_preview_gate_is_separate_from_cross_platform_compatibility_result
     cross_platform_push = (ROOT / ".github/workflows/ci-push.yml").read_text()
     docs = (ROOT / "docs/preview-linux-amd64-qualification.md").read_text()
 
-    assert "codex/independent-analysis-camera-management" in (
-        ROOT / ".github/workflows/preview-linux-amd64-push.yml"
-    ).read_text()
+    preview_entry = (ROOT / ".github/workflows/preview-linux-amd64-push-v2.yml").read_text()
+    assert "codex/independent-analysis-camera-management" in preview_entry
     assert "linux_amd64_preview: true" in preview
     for branch in ("main", "codex/onvif-independent-analysis", "codex/onvif-independent-analysis-clean"):
         assert f"- {branch}" in cross_platform_push
-    assert "codex/independent-analysis-camera-management" in cross_platform_push
-    assert "linux_amd64_preview: ${{ github.ref_name == 'codex/independent-analysis-camera-management' }}" in cross_platform_push
+    assert "codex/independent-analysis-camera-management" not in cross_platform_push
+    assert "codex/independent-analysis-camera-management" in (
+        ROOT / ".github/workflows/ci-push-v2.yml"
+    ).read_text()
+    assert "linux_amd64_preview: false" in cross_platform_push
     assert "fromJSON(inputs.linux_amd64_preview" in ci
     assert "if: ${{ !inputs.linux_amd64_preview || matrix.runner" not in ci
     assert "macos-test.result == 'success'" in ci
@@ -98,6 +133,9 @@ def test_push_workflows_do_not_require_workflow_call_inputs_for_concurrency():
     for path in (
         ".github/workflows/ci-push.yml",
         ".github/workflows/preview-linux-amd64-push.yml",
+        ".github/workflows/ci-push-v2.yml",
+        ".github/workflows/preview-linux-amd64-push-v2.yml",
+        ".github/workflows/baseline-push-v2.yml",
     ):
         workflow = (ROOT / path).read_text()
         concurrency = workflow.split("concurrency:", 1)[1].split("jobs:", 1)[0]
@@ -110,6 +148,34 @@ def test_push_workflows_do_not_require_workflow_call_inputs_for_concurrency():
     assert "workflow_call:" in ci
     assert "push:" not in ci_triggers
     assert "workflow_call:" in preview
-    assert "preview-linux-amd64-push.yml" in (
-        ROOT / ".github/workflows/preview-publisher.yml"
-    ).read_text()
+    publisher = (ROOT / ".github/workflows/preview-publisher.yml").read_text()
+    assert "preview-linux-amd64-push-v2.yml" in publisher
+    assert "baseline-push-v2.yml" in publisher
+
+
+def test_v2_push_entries_are_single_branch_and_do_not_duplicate_old_branch_runs():
+    branch = "codex/independent-analysis-camera-management"
+    entries = (
+        ".github/workflows/preview-linux-amd64-push-v2.yml",
+        ".github/workflows/baseline-push-v2.yml",
+        ".github/workflows/ci-push-v2.yml",
+    )
+    for path in entries:
+        workflow = (ROOT / path).read_text()
+        trigger = workflow.split("on:", 1)[1].split("permissions:", 1)[0]
+        assert "push:" in trigger
+        assert f"- {branch}" in trigger
+        assert trigger.count("- ") == 1
+        assert "workflow_dispatch:" not in trigger
+        assert "pull_request:" not in trigger
+        assert "permissions:\n  contents: read" in workflow
+        assert "secrets." not in workflow
+        assert "packages: write" not in workflow
+        assert "actions/checkout" not in workflow
+        assert "uses: ./.github/workflows/" in workflow
+    for path in (
+        ".github/workflows/preview-linux-amd64-push.yml",
+        ".github/workflows/phase1-baseline-qualification.yml",
+        ".github/workflows/ci-push.yml",
+    ):
+        assert branch not in (ROOT / path).read_text()

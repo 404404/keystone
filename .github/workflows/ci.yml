@@ -16,7 +16,7 @@ on:
 permissions:
   contents: read
 
-# Reusable full CI; push entry points live in ci-push.yml and preview-linux-amd64-push.yml.
+# Reusable full CI; branch push entry points live in ci-push*.yml and preview-linux-amd64-push*.yml.
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.source_sha || github.sha }}
   cancel-in-progress: true

@@ -1,0 +1,22 @@
+name: CI Push Qualification V2
+
+on:
+  push:
+    branches:
+      - codex/independent-analysis-camera-management
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-push-v2-${{ github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  full-ci:
+    uses: ./.github/workflows/ci.yml
+    with:
+      source_sha: ${{ github.sha }}
+      linux_amd64_preview: true
+    permissions:
+      contents: read

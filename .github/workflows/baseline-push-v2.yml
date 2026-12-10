@@ -1,0 +1,22 @@
+name: Baseline Regression Qualification V2
+
+on:
+  push:
+    branches:
+      - codex/independent-analysis-camera-management
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baseline-push-v2-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  baseline-qualification:
+    uses: ./.github/workflows/phase1-baseline-qualification.yml
+    with:
+      candidate_sha: ${{ github.sha }}
+      baseline_sha: 6ebdb322f4e32b20f77bed5a690a3884baf63698
+    permissions:
+      contents: read
