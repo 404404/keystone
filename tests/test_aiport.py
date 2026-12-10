@@ -1810,7 +1810,7 @@ def _analyzer_camera(tmp_path, lpr=None):
 async def test_analyzer_status_tracks_active_reader_freshness(tmp_path, monkeypatch):
     svc, cam = _analyzer_camera(tmp_path)
     cam.analysis_reader_started_mono = 250.0
-    cam.analysis_reader_process = SimpleNamespace(returncode=None)
+    cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=123)
     cam.analyzer_task = asyncio.create_task(asyncio.Event().wait())
     now = 279.0
     monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now))

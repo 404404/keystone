@@ -31,8 +31,7 @@ The development branch uses three V2 push entries: `preview-linux-amd64-push-v2.
 workflows with the exact pushed SHA. The old entries remain for their prior branches and no
 longer duplicate runs for this development branch. The CI V2 entry uses
 `linux_amd64_preview: true`; its Linux AMD64 results do not qualify macOS or Linux ARM. Those
-platforms remain **not run / unqualified**, never pass. Cross-platform compatibility remains
-unqualified.
+platforms remain **not run / unqualified**, never pass. Cross-platform compatibility remains unqualified.
 
 The Linux ARM matrix entry is not run by the Linux AMD64 Preview gate and remains unqualified.
 
