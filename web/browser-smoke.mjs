@@ -34,6 +34,7 @@ const state = {
           sourceMatched: true,
           playable: true,
           status: "playable",
+          eligibilityReason: null,
           viewCompatible: true,
           selected: false,
           active: false,
@@ -52,6 +53,8 @@ const state = {
         mode: "follow_protect",
         status: "active",
         readerRunning: true,
+        readerTaskRunning: true,
+        readerProcessAlive: true,
         declared: { width: 1920, height: 1080, fps: 25 },
         observed: { codec: "h264", width: 1920, height: 1080, fps: 25 },
         analysisResolution: { width: 960, height: 540 },
@@ -61,13 +64,36 @@ const state = {
         decoderBackend: "software",
         inferenceProvider: "CPUExecutionProvider",
         modelReady: true,
+        configuredAnalysisFps: null,
+        configuredAnalysisMaxWidth: null,
+        configuredSnapshotMaxWidth: null,
+        effectiveSnapshotMaxWidth: 0,
+        effectivePackageDetection: false,
+        effectiveLprProvider: "native",
+        configuredPackageDetection: null,
+        configuredLprProvider: null,
+        inferenceCount: 12,
+        inferenceFailures: 0,
       },
     }],
+    analysisDefaults: {
+      configured: {},
+      effective: {
+        detectFps: 1,
+        maxWidth: 640,
+        snapshotMaxWidth: 0,
+        packageEnabled: true,
+        lprProvider: "native",
+      },
+    },
+    packageDetection: { enabled: true, ready: false, state: "unloaded", scansRun: 0, scanIntervalSeconds: 2 },
+    licensePlateRecognition: true,
   },
   worker: { enabled: false },
 }
 
 let profileUpdate = null
+let profileUpdateCsrf = null
 const html = initialHtml.replace(
   "<!--keystone:initial-data-->",
   `<script id="keystone-initial-data" type="application/json">${JSON.stringify({
@@ -103,6 +129,7 @@ const server = createServer(async (request, response) => {
     const chunks = []
     for await (const chunk of request) chunks.push(chunk)
     profileUpdate = JSON.parse(Buffer.concat(chunks).toString("utf8"))
+    profileUpdateCsrf = request.headers["x-csrf-token"]
     response.writeHead(200, { "Content-Type": "application/json" })
     response.end(JSON.stringify({ ok: true, mode: "profile", status: "starting" }))
     return
@@ -125,24 +152,34 @@ const browser = await chromium.launch({ headless: true, args: ["--no-sandbox"] }
 try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
   await page.goto(`http://127.0.0.1:${address.port}/`, { waitUntil: "domcontentloaded" })
-  await page.getByText("Camera analysis management").waitFor()
-  const profileDetails = page.locator("details").filter({ hasText: "Analysis stream · ONVIF profiles" }).first()
-  await profileDetails.locator("summary").click()
-  await profileDetails.getByText("Fixture low profile", { exact: true }).first().waitFor()
-  await profileDetails.getByText("Playable", { exact: true }).first().waitFor()
+  await page.getByRole("heading", { name: "Settings" }).waitFor()
+  await page.getByRole("tab", { name: "Camera Settings" }).click()
+  await page.getByText("Fixture low profile", { exact: true }).waitFor()
+  await page.getByText("Playable", { exact: true }).first().waitFor()
 
-  await page.getByLabel("Dashboard management password").fill("fixture-only-password")
-  await page.getByRole("button", { name: "Sign in" }).first().click()
-  await page.getByRole("button", { name: "Sign out" }).waitFor()
+  await page.getByRole("button", { name: "Sign in to manage" }).click()
+  await page.getByLabel("Management password").fill("fixture-only-password")
+  await page.getByRole("button", { name: "Sign in", exact: true }).click()
+  await page.getByRole("button", { name: "Management session", exact: true }).waitFor()
   await page.getByLabel("Analysis Profile").selectOption("fixture-profile-token")
   const profileUpdateResponse = page.waitForResponse((response) => {
     const request = response.request()
     return new URL(response.url()).pathname === "/api/analysis/profile" && request.method() === "POST"
   })
-  await page.getByRole("button", { name: "Apply analysis settings" }).click()
+  await page.getByRole("button", { name: "Apply settings" }).click()
   await profileUpdateResponse
   assert.equal(profileUpdate?.profileToken, "fixture-profile-token")
   assert.equal(profileUpdate?.deviceId, "001122AABBCC")
+  assert.equal(profileUpdateCsrf, "fixture-csrf-token")
+
+  await page.getByRole("tab", { name: "Global Defaults" }).click()
+  await page.getByText("Global analysis defaults").waitFor()
+  await page.getByRole("tab", { name: "Models / Runtime" }).click()
+  await page.getByText("Object detector").waitFor()
+  await page.getByRole("tab", { name: "Diagnostics" }).click()
+  await page.getByText("Reader generation").waitFor()
+  await page.getByRole("tab", { name: "Camera Settings" }).click()
+  await page.getByText("Actual analysis frame:").waitFor()
 
   await page.setViewportSize({ width: 390, height: 844 })
   await page.waitForTimeout(150)

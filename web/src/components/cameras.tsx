@@ -1,6 +1,6 @@
 import type { LucideIcon } from "lucide-react"
-import { useEffect, useState } from "react"
-import { AudioLines, Car, Cctv, Package, PawPrint, RefreshCw, RectangleHorizontal, ScanFace, User } from "lucide-react"
+import { Fragment, useState } from "react"
+import { AudioLines, Car, ChevronDown, Cctv, Package, PawPrint, RefreshCw, RectangleHorizontal, ScanFace, User } from "lucide-react"
 import { cn } from "cn"
 
 import { SectionHead } from "@/components/services"
@@ -100,6 +100,8 @@ function videoParameters(video?: OnvifVideoParameters | null) {
   const resolution = video.width && video.height ? `${video.width}×${video.height}` : "—"
   const details: (string | null)[] = [(video.codec ?? video.encoding)?.toUpperCase() ?? null, resolution, video.fps ? `${video.fps} fps` : null]
   if (video.bitrateKbps) details.push(`${fmtInt(video.bitrateKbps)} kb/s`)
+  if (video.displayAspectRatio) details.push(`DAR ${video.displayAspectRatio}`)
+  if (video.sampleAspectRatio && video.sampleAspectRatio !== "1:1") details.push(`SAR ${video.sampleAspectRatio}`)
   if (typeof video.audio === "boolean") details.push(video.audio ? "audio" : "no audio")
   return details.filter(Boolean).join(" · ")
 }
@@ -124,65 +126,123 @@ function profileStatusLabel(status?: string) {
   }
 }
 
-type ProfileUpdate = {
+function profileEligibilityLabel(reason?: string | null) {
+  switch (reason) {
+    case "source_token_mismatch": return "The video source does not match the paired stream."
+    case "source_view_mismatch": return "Crop or orientation differs from the paired view."
+    case "source_view_unproven": return "The camera did not provide enough view configuration to verify this profile."
+    case "display_aspect_mismatch": return "The displayed aspect ratio differs from the paired stream."
+    case "display_aspect_unobserved": return "The media aspect ratio has not been observed yet."
+    case "paired_profile_unavailable": return "The paired profile could not be identified."
+    case "playback_not_verified": return "Playback has not been verified."
+    case "not_observed": return "No media packets or decoded frames were observed."
+    case "failed": return "The stream probe failed."
+    case "incompatible": return "The stream is incompatible with the analysis reader."
+    default: return reason ? `Not selectable: ${reason.replaceAll("_", " ")}.` : null
+  }
+}
+
+export type ProfileUpdate = {
   deviceId: string
   profileToken: string | null
   detectFps: number | null
   maxWidth: number | null
+  snapshotMaxWidth?: number | null
+  packageEnabled?: boolean | null
+  lprProvider?: "native" | "disabled" | null
+  name?: string | null
 }
 
-function ProfileDiscovery({ camera, refresh, updateProfile, authenticated }: {
+export type ProfileApplyResult = {
+  active?: boolean
+  mode?: string
+  readerRestarted?: boolean
+  status?: string
+}
+
+export function CameraAnalysisSettings({ camera, refresh, updateProfile, authenticated, globalDefaults }: {
   camera: CameraView
   refresh?: (deviceId: string) => Promise<void>
-  updateProfile?: (request: ProfileUpdate) => Promise<void>
+  updateProfile?: (request: ProfileUpdate) => Promise<ProfileApplyResult | void>
   authenticated: boolean
+  globalDefaults?: { detectFps?: number; maxWidth?: number; snapshotMaxWidth?: number }
 }) {
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState("")
-  const [selection, setSelection] = useState("")
-  const [detectFps, setDetectFps] = useState("")
-  const [maxWidth, setMaxWidth] = useState("")
   const discovery = camera.profileDiscovery
   const analysis = camera.analysisStream
   const status = discovery?.status ?? "not_requested"
   const label = DISCOVERY_LABEL[status] ?? "Discovery unavailable"
   const currentSelection = analysis?.mode === "profile" ? analysis.selectedProfileToken ?? "" : ""
-
-  useEffect(() => setSelection(currentSelection), [currentSelection])
-  useEffect(() => {
-    setDetectFps(analysis?.analysisFpsTarget ? String(analysis.analysisFpsTarget) : "")
-    setMaxWidth(analysis?.analysisMaxWidth ? String(analysis.analysisMaxWidth) : "")
-  }, [analysis?.analysisFpsTarget, analysis?.analysisMaxWidth])
+  const initial = {
+    selection: currentSelection,
+    detectFps: analysis?.configuredAnalysisFps == null ? "" : String(analysis.configuredAnalysisFps),
+    maxWidth: analysis?.configuredAnalysisMaxWidth == null ? "" : String(analysis.configuredAnalysisMaxWidth),
+    snapshotMaxWidth: analysis?.configuredSnapshotMaxWidth == null ? "" : String(analysis.configuredSnapshotMaxWidth),
+    packageEnabled: analysis?.configuredPackageDetection == null
+      ? "default"
+      : analysis.configuredPackageDetection ? "enabled" : "disabled",
+    lprProvider: analysis?.configuredLprProvider ?? "default",
+    friendlyName: analysis?.friendlyNameOverride ?? "",
+  }
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const [success, setSuccess] = useState("")
+  const [selection, setSelection] = useState(initial.selection)
+  const [detectFps, setDetectFps] = useState(initial.detectFps)
+  const [maxWidth, setMaxWidth] = useState(initial.maxWidth)
+  const [snapshotMaxWidth, setSnapshotMaxWidth] = useState(initial.snapshotMaxWidth)
+  const [packageEnabled, setPackageEnabled] = useState(initial.packageEnabled)
+  const [lprProvider, setLprProvider] = useState(initial.lprProvider)
+  const [friendlyName, setFriendlyName] = useState(initial.friendlyName)
+  const [savedDraft, setSavedDraft] = useState(() => JSON.stringify(initial))
+  const draftKey = JSON.stringify({ selection, detectFps, maxWidth, snapshotMaxWidth, packageEnabled, lprProvider, friendlyName })
+  const dirty = draftKey !== savedDraft
 
   async function perform(action: () => Promise<void>) {
     if (busy) return
     setBusy(true)
     setError("")
+    setSuccess("")
     try {
       await action()
-    } catch {
-      setError("The request failed. Check management access, pairing, and profile status.")
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "The request failed.")
     } finally {
       setBusy(false)
     }
   }
 
-  async function applySelection(profileToken: string | null) {
+  async function applySelection() {
     if (!updateProfile) return
-    await perform(() => updateProfile({
+    const request: ProfileUpdate = {
       deviceId: camera.id,
-      profileToken,
+      profileToken: selection || null,
       detectFps: detectFps ? Number(detectFps) : null,
       maxWidth: maxWidth ? Number(maxWidth) : null,
-    }))
+      snapshotMaxWidth: snapshotMaxWidth ? Number(snapshotMaxWidth) : null,
+      packageEnabled: packageEnabled === "default" ? null : packageEnabled === "enabled",
+      lprProvider: lprProvider === "default" ? null : lprProvider as "native" | "disabled",
+      name: friendlyName.trim() || null,
+    }
+    await perform(async () => {
+      const result = await updateProfile(request)
+      setSavedDraft(JSON.stringify({ selection, detectFps, maxWidth, snapshotMaxWidth, packageEnabled, lprProvider, friendlyName }))
+      setSuccess(result?.readerRestarted
+        ? result.active === false
+          ? "Settings saved. The analyzer reader is still starting."
+          : "Settings saved and the analyzer reader is active."
+        : "Settings saved without restarting the analyzer reader.")
+    })
   }
 
   return (
-    <details className="mt-1.5 text-[11px]">
-      <summary className="w-fit cursor-pointer text-muted-foreground hover:text-foreground">
-        Analysis stream · ONVIF profiles{discovery?.profiles?.length ? ` · ${discovery.profiles.length}` : ""}
-      </summary>
-      <div className="mt-2 max-w-[42rem] space-y-2 rounded-md border bg-muted/20 p-3 text-xs">
+    <div className="space-y-4 text-xs">
+      <div className="space-y-2 rounded-md border bg-muted/20 p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="font-medium">Protect stream and profile discovery</p>
+            <p className="text-[11px] text-muted-foreground">Protect stream settings and the paired recording path are read only here.</p>
+          </div>
+        </div>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-muted-foreground">{busy ? "Working…" : label}</span>
           <Button
@@ -193,7 +253,7 @@ function ProfileDiscovery({ camera, refresh, updateProfile, authenticated }: {
             onClick={() => { if (refresh) void perform(() => refresh(camera.id)) }}
           >
             <RefreshCw className={cn("size-3", busy && "animate-spin")} />
-            {authenticated ? "Refresh profiles" : "Sign in to refresh"}
+          {authenticated ? "Refresh profiles" : "Sign in to refresh"}
           </Button>
         </div>
         {discovery?.lastRefresh && (
@@ -227,6 +287,9 @@ function ProfileDiscovery({ camera, refresh, updateProfile, authenticated }: {
                     {profileStatusLabel(profile.status)}
                     {profile.active ? " · Active" : profile.selected ? " · Selected" : ""}
                   </p>
+                  {profileEligibilityLabel(profile.eligibilityReason) && (
+                    <p className="text-[10px] text-muted-foreground">{profileEligibilityLabel(profile.eligibilityReason)}</p>
+                  )}
                   {profile.playback && (
                     <p className="text-[10px] text-muted-foreground">
                       {profile.playback.transport ?? "transport unknown"}
@@ -257,14 +320,18 @@ function ProfileDiscovery({ camera, refresh, updateProfile, authenticated }: {
               : "No same-source Profile is ready for analysis. Discovery does not imply that a stream is playable."}
           </p>
         )}
-        <div className="space-y-2 rounded-md border bg-background p-3">
+      </div>
+      <div className="space-y-3 rounded-md border bg-background p-3">
           <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Analysis Stream</p>
           <p>{analysis?.mode === "profile" ? `Profile ${analysis.activeProfileToken ?? analysis.selectedProfileToken ?? "—"}` : "Follow Protect paired stream"} · {analysis?.status ?? "unknown"}</p>
+          {analysis?.statusReason && <p className="text-muted-foreground">Status reason: {analysis.statusReason.replaceAll("_", " ")}</p>}
           <p className="text-muted-foreground">
             Protect relay: {camera.channels.some((channel) => channel.connected) ? "streaming" : "idle"}
             {" · "}Analysis reader: {analysis?.readerRunning ? "running" : "stopped"}
+            {analysis?.readerPid ? ` · PID ${analysis.readerPid}` : ""}
+            {analysis?.readerLastFrameAgeSeconds != null ? ` · frame ${analysis.readerLastFrameAgeSeconds}s ago` : ""}
           </p>
-          <p><span className="text-muted-foreground">Actual input:</span> {videoParameters(analysis?.observed)}</p>
+          <p><span className="text-muted-foreground">Actual input:</span> {videoParameters(analysis?.observed)}{analysis?.observedSource ? ` · ${analysis.observedSource.replaceAll("_", " ")}` : ""}</p>
           <p>
             <span className="text-muted-foreground">Actual analysis frame:</span>{" "}
             {videoParameters(analysis?.analysisResolution)}
@@ -274,13 +341,20 @@ function ProfileDiscovery({ camera, refresh, updateProfile, authenticated }: {
           </p>
           <p className="text-muted-foreground">
             Analysis FPS {analysis?.analysisFpsObserved ?? "—"} observed · {analysis?.analysisFpsTarget ?? "—"} target
+            {" · "}inference {analysis?.inferenceFpsObserved ?? "—"} FPS
             {" · "}max width {analysis?.analysisMaxWidth ?? "—"}
             {" · "}{analysis?.decoderBackend ?? "unknown"} decode · {analysis?.inferenceProvider ?? "unknown"} inference
-            {" · "}model {analysis?.modelReady ? "ready" : "not ready"}
+            {" · "}model {analysis?.modelStatus?.state ?? (analysis?.modelReady ? "ready" : "unloaded")}
+          </p>
+          <p className="text-muted-foreground">
+            YOLOX runs {analysis?.inferenceCount ?? 0} · failures {analysis?.inferenceFailures ?? 0}
+            {" · "}P50/P95 {analysis?.inferenceP50Ms ?? "—"}/{analysis?.inferenceP95Ms ?? "—"} ms
+            {" · "}Package runs {analysis?.packageInferenceCount ?? 0} · failures {analysis?.packageInferenceFailures ?? 0}
+            {" · "}LPR runs {analysis?.lprInferenceCount ?? 0} · failures {analysis?.lprInferenceFailures ?? 0}
           </p>
           {analysis?.failure && <p className="text-destructive">Status reason: {analysis.failure}</p>}
           {analysis?.switchFailure && <p className="text-destructive">Last switch result: {analysis.switchFailure}</p>}
-          <div className="grid gap-2 sm:grid-cols-2">
+          <div className="grid gap-3 sm:grid-cols-2">
             <label className="space-y-1">
               <span className="text-muted-foreground">Analysis Profile</span>
               <select className="h-8 w-full rounded-lg border border-input bg-background px-2" value={selection} onChange={(event) => setSelection(event.target.value)} disabled={!authenticated || busy}>
@@ -288,48 +362,81 @@ function ProfileDiscovery({ camera, refresh, updateProfile, authenticated }: {
                 {currentSelection && !discovery?.profiles?.some((p) => p.token === currentSelection) && (
                   <option value={currentSelection} disabled>Saved selection · needs revalidation</option>
                 )}
-                {discovery?.profiles?.filter((p) => p.status === "playable" && p.viewCompatible === true).map((profile) => (
-                  <option key={profile.token} value={profile.token}>
-                    {profile.name} · {(profile.observed?.codec ?? profile.encoding ?? "?").toUpperCase()} {profile.observed?.width ?? profile.width}×{profile.observed?.height ?? profile.height}
+                {discovery?.profiles?.map((profile) => {
+                  const selectable = profile.status === "playable" && profile.viewCompatible === true && profile.sourceMatched !== false
+                  return (
+                  <option key={profile.token} value={profile.token} disabled={!selectable}>
+                    {profile.name} · {(profile.observed?.codec ?? profile.encoding ?? "?").toUpperCase()} {profile.observed?.width ?? profile.width}×{profile.observed?.height ?? profile.height}{selectable ? "" : ` · ${profile.eligibilityReason ?? "not selectable"}`}
                   </option>
-                ))}
+                )})}
               </select>
+              {discovery?.profiles?.filter((profile) => profile.eligibilityReason).map((profile) => (
+                <p key={profile.token} className="text-[10px] text-muted-foreground">{profile.name}: {profileEligibilityLabel(profile.eligibilityReason)}</p>
+              ))}
             </label>
             <div className="grid grid-cols-2 gap-2">
               <label className="space-y-1">
-                <span className="text-muted-foreground">Target FPS</span>
+                <span className="text-muted-foreground">Target FPS · default {globalDefaults?.detectFps ?? "—"}</span>
                 <Input type="number" min="0.1" max="30" step="0.1" value={detectFps} onChange={(event) => setDetectFps(event.target.value)} disabled={!authenticated || busy} />
               </label>
               <label className="space-y-1">
-                <span className="text-muted-foreground">Max width</span>
+                <span className="text-muted-foreground">Analysis max width · default {globalDefaults?.maxWidth ?? "—"}</span>
                 <Input type="number" min="320" max="7680" step="2" value={maxWidth} onChange={(event) => setMaxWidth(event.target.value)} disabled={!authenticated || busy} />
+              </label>
+              <label className="space-y-1">
+                <span className="text-muted-foreground">Snapshot max width · default {globalDefaults?.snapshotMaxWidth ?? "—"}</span>
+                <Input type="number" min="0" max="7680" step="2" value={snapshotMaxWidth} onChange={(event) => setSnapshotMaxWidth(event.target.value)} disabled={!authenticated || busy} />
+                <p className="text-[10px] text-muted-foreground">0 disables the separate larger event-snapshot output; blank inherits the default.</p>
+              </label>
+              <label className="space-y-1">
+                <span className="text-muted-foreground">Package detection</span>
+                <select className="h-8 w-full rounded-lg border border-input bg-background px-2" value={packageEnabled} onChange={(event) => setPackageEnabled(event.target.value)} disabled={!authenticated || busy}>
+                  <option value="default">Follow global default</option>
+                  <option value="enabled" disabled={!camera.analysisStream?.effectivePackageDetection && analysis?.configuredPackageDetection == null}>Enable where Protect allows</option>
+                  <option value="disabled">Disabled for this camera</option>
+                </select>
+                <p className="text-[10px] text-muted-foreground">Protect detection type and zone settings remain authoritative.</p>
+              </label>
+              <label className="space-y-1">
+                <span className="text-muted-foreground">LPR provider</span>
+                <select className="h-8 w-full rounded-lg border border-input bg-background px-2" value={lprProvider} onChange={(event) => setLprProvider(event.target.value)} disabled={!authenticated || busy}>
+                  <option value="default">Follow global default</option>
+                  <option value="native" disabled={analysis?.effectiveLprProvider === "unavailable"}>Native LPR</option>
+                  <option value="disabled">Disabled</option>
+                  <option value="camera_osd" disabled>Camera OSD OCR · experimental, unavailable</option>
+                  <option value="external" disabled>External Event · reserved</option>
+                </select>
+              </label>
+              <label className="space-y-1 sm:col-span-2">
+                <span className="text-muted-foreground">Friendly name override</span>
+                <Input maxLength={64} value={friendlyName} onChange={(event) => setFriendlyName(event.target.value)} disabled={!authenticated || busy} placeholder={camera.name} />
               </label>
             </div>
           </div>
-          <Button type="button" variant="outline" size="xs" disabled={!authenticated || !updateProfile || busy} onClick={() => void applySelection(selection || null)}>
-            Apply analysis settings
+          <Button type="button" variant="outline" size="sm" disabled={!authenticated || !updateProfile || busy || !dirty} onClick={() => void applySelection()}>
+            {busy ? "Validating and activating…" : "Apply settings"}
           </Button>
+          {success && <p role="status" className="text-emerald-700 dark:text-emerald-400">{success}</p>}
           <p className="text-[10px] text-muted-foreground">
-            Reader restarts: {analysis?.readerRestarts ?? 0} · failed switches: {analysis?.fallbackCount ?? 0}
+            Analyzer restarts: {analysis?.readerRestarts ?? 0} · input relay restarts: {analysis?.analysisInputRelayRestarts ?? 0}
+            {" · Protect relay restarts: "}{analysis?.protectRelayRestarts ?? 0}
+            {" · failed switches: "}{analysis?.fallbackCount ?? 0}
             {" · input mismatch: "}{analysis?.streamMismatch == null ? "unknown" : analysis.streamMismatch ? "yes" : "no"}
           </p>
-        </div>
       </div>
-    </details>
+    </div>
   )
 }
 
-export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplete, refreshProfiles, updateProfile, authenticated }: {
+export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplete }: {
   cameras: CameraView[]
   aiportEnabled: boolean
   range: HistoryRange | null
   incomplete: boolean
   cameraCounts: Record<string, number> | null
-  refreshProfiles?: (deviceId: string) => Promise<void>
-  updateProfile?: (request: ProfileUpdate) => Promise<void>
-  authenticated: boolean
 }) {
   const totals = cameraTotals(cameras)
+  const [expandedCamera, setExpandedCamera] = useState<string | null>(null)
   return (
     <section id="cameras" className="scroll-mt-28">
       <SectionHead
@@ -368,7 +475,8 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
             </TableHeader>
             <TableBody>
               {cameras.map((cam) => (
-                <TableRow key={cam.id || cam.name} className="h-14">
+                <Fragment key={cam.id || cam.name}>
+                <TableRow className="h-14">
                   <TableCell className="max-w-56 pl-4">
                     <div className="flex items-center gap-2.5">
                       <Tooltip>
@@ -380,9 +488,11 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
                         <TooltipContent>{STATE_COPY[cam.state]}</TooltipContent>
                       </Tooltip>
                       <div className="min-w-0">
-                        <p className="truncate font-medium">{cam.name}</p>
+                        <button type="button" className="truncate text-left font-medium hover:underline" aria-expanded={expandedCamera === cam.id} onClick={() => setExpandedCamera(expandedCamera === cam.id ? null : cam.id)}>
+                          <span className="inline-flex items-center gap-1"><ChevronDown className={cn("size-3 transition-transform", expandedCamera === cam.id && "rotate-180")} />{cam.name}</span>
+                        </button>
                         {cam.showId && <p className="truncate font-mono text-[11px] text-muted-foreground">{cam.id}</p>}
-                        {aiportEnabled && <ProfileDiscovery camera={cam} refresh={refreshProfiles} updateProfile={updateProfile} authenticated={authenticated} />}
+                        {aiportEnabled && <p className="truncate text-[10px] text-muted-foreground">{cam.analysisStream?.mode === "profile" ? "Independent analysis profile" : "Follow Protect"} · {cam.analysisStream?.status ?? "unknown"}</p>}
                       </div>
                     </div>
                   </TableCell>
@@ -416,6 +526,23 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
                       : fmtInt(cam.events + cam.audioEvents)}
                   </TableCell>
                 </TableRow>
+                {expandedCamera === cam.id && (
+                  <TableRow className="hover:bg-transparent">
+                    <TableCell colSpan={6} className="bg-muted/20 px-4 py-3">
+                      <div className="grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-4">
+                        <div><p className="text-[10px] uppercase tracking-wide text-muted-foreground">Protect declared</p><p>{cam.resolution}{cam.fps ? ` · ${cam.fps} fps` : ""}</p></div>
+                        <div><p className="text-[10px] uppercase tracking-wide text-muted-foreground">Active analysis input</p><p>{videoParameters(cam.analysisStream?.observed)}{cam.analysisStream?.observedSource ? ` · ${cam.analysisStream.observedSource.replaceAll("_", " ")}` : ""}</p></div>
+                        <div><p className="text-[10px] uppercase tracking-wide text-muted-foreground">Analysis output</p><p>{videoParameters(cam.analysisStream?.analysisResolution)}</p></div>
+                        <div><p className="text-[10px] uppercase tracking-wide text-muted-foreground">Reader health</p><p>{cam.analysisStream?.status ?? "Unknown"}{cam.analysisStream?.readerLastFrameAgeSeconds == null ? "" : ` · frame ${cam.analysisStream.readerLastFrameAgeSeconds}s ago`}</p></div>
+                        <div><p className="text-[10px] uppercase tracking-wide text-muted-foreground">Analysis FPS</p><p>{cam.analysisStream?.analysisFpsObserved ?? "—"} observed · {cam.analysisStream?.analysisFpsTarget ?? "—"} target</p></div>
+                        <div><p className="text-[10px] uppercase tracking-wide text-muted-foreground">Inference</p><p>{cam.analysisStream?.inferenceFpsObserved ?? "—"} FPS · {cam.analysisStream?.inferenceProvider ?? "Unknown"} · {cam.analysisStream?.modelStatus?.state ?? "Unknown"}</p></div>
+                        <div><p className="text-[10px] uppercase tracking-wide text-muted-foreground">Reader restarts / failed switches</p><p>{cam.analysisStream?.readerRestarts ?? 0} / {cam.analysisStream?.fallbackCount ?? 0}</p></div>
+                        {cam.analysisStream?.failure && <div className="text-destructive"><p className="text-[10px] uppercase tracking-wide">Failure</p><p>{cam.analysisStream.failure}</p></div>}
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                )}
+                </Fragment>
               ))}
             </TableBody>
           </Table>

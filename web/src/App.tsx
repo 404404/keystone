@@ -1,15 +1,15 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react"
+import { useEffect, useMemo, useState } from "react"
 
 import { Activity } from "@/components/activity"
 import { Cameras } from "@/components/cameras"
+import type { ProfileUpdate } from "@/components/cameras"
 import { EventSheet } from "@/components/event-sheet"
 import { Overview } from "@/components/overview"
+import { Settings } from "@/components/settings"
 import { ServiceSheet, Services } from "@/components/services"
 import { SiteFooter } from "@/components/site-footer"
 import { SiteHeader } from "@/components/site-header"
 import { TooltipProvider } from "@/components/ui/tooltip"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
 import { useActivityHistory } from "@/hooks/use-activity-history"
 import { useKeystoneData } from "@/hooks/use-keystone-data"
 import { useNow, useTheme } from "@/hooks/use-theme"
@@ -39,7 +39,6 @@ export default function App() {
   const [managementConfigured, setManagementConfigured] = useState(false)
   const [managementAuthenticated, setManagementAuthenticated] = useState(false)
   const [managementCsrf, setManagementCsrf] = useState("")
-  const [managementPassword, setManagementPassword] = useState("")
   const [managementError, setManagementError] = useState("")
   const openService = services.find((s) => s.id === openServiceId) ?? null
 
@@ -55,23 +54,22 @@ export default function App() {
       .catch(() => setManagementError("Management status is unavailable."))
   }, [])
 
-  async function loginManagement(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
+  async function loginManagement(password: string) {
     setManagementError("")
     try {
       const response = await fetch("api/management/session", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ password: managementPassword }),
+        body: JSON.stringify({ password }),
         cache: "no-store",
       })
       if (!response.ok) throw new Error("login failed")
       const session = await response.json() as { csrfToken: string }
-      setManagementPassword("")
       setManagementCsrf(session.csrfToken)
       setManagementAuthenticated(true)
     } catch {
       setManagementError("Sign in failed. Confirm HTTPS access and the management password.")
+      throw new Error("Management sign in failed")
     }
   }
 
@@ -100,21 +98,42 @@ export default function App() {
     history.refresh()
   }
 
-  async function updateAnalysisProfile(request: {
-    deviceId: string
-    profileToken: string | null
-    detectFps: number | null
-    maxWidth: number | null
-  }) {
+  async function updateAnalysisProfile(request: ProfileUpdate) {
     const response = await fetch("api/analysis/profile", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-CSRF-Token": managementCsrf },
       body: JSON.stringify(request),
       cache: "no-store",
     })
-    if (!response.ok) throw new Error(`Analysis profile returned HTTP ${response.status}`)
+    if (!response.ok) {
+      const message = (await response.text()).slice(0, 240) || `Analysis settings returned HTTP ${response.status}`
+      await data.refresh()
+      throw new Error(message)
+    }
+    const result = await response.json() as { active?: boolean; mode?: string; readerRestarted?: boolean; status?: string }
     await data.refresh()
     history.refresh()
+    return result
+  }
+
+  async function updateAnalysisDefaults(request: {
+    detectFps: number | null
+    maxWidth: number | null
+    snapshotMaxWidth: number | null
+    packageEnabled: boolean | null
+    lprProvider: "native" | "disabled" | null
+  }) {
+    const response = await fetch("api/analysis/defaults", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": managementCsrf },
+      body: JSON.stringify(request),
+      cache: "no-store",
+    })
+    if (!response.ok) throw new Error((await response.text()).slice(0, 240) || `Global defaults returned HTTP ${response.status}`)
+    const result = await response.json() as { restartedCameras?: string[] }
+    await data.refresh()
+    history.refresh()
+    return result
   }
 
   const appName = String(status.app || "Keystone")
@@ -141,6 +160,7 @@ export default function App() {
           sections={[
             { id: "services", label: "Services", tone: health.tone === "ok" ? undefined : health.tone },
             { id: "cameras", label: "Cameras" },
+            { id: "settings", label: "Settings" },
             { id: "activity", label: "Activity", count: history.counts?.all },
           ]}
         />
@@ -157,27 +177,6 @@ export default function App() {
             now={now}
             onOpenService={(s) => setOpenServiceId(s.id)}
           />
-          <section className="rounded-lg border bg-card p-4" aria-label="Dashboard management access">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="text-sm font-semibold">Camera analysis management</h2>
-                <p className="text-xs text-muted-foreground">
-                  {managementConfigured
-                    ? managementAuthenticated ? "Authenticated session · expires after eight hours" : "Profile refresh and analysis settings require an authenticated HTTPS session."
-                    : "Management actions are disabled until WEB_MANAGEMENT_PASSWORD is configured."}
-                </p>
-              </div>
-              {managementAuthenticated ? (
-                <Button type="button" variant="outline" size="sm" onClick={() => void logoutManagement()}>Sign out</Button>
-              ) : managementConfigured ? (
-                <form className="flex w-full max-w-md items-center gap-2" onSubmit={(event) => void loginManagement(event)}>
-                  <Input type="password" autoComplete="current-password" aria-label="Dashboard management password" value={managementPassword} onChange={(event) => setManagementPassword(event.target.value)} placeholder="Management password" />
-                  <Button type="submit" size="sm" disabled={!managementPassword}>Sign in</Button>
-                </form>
-              ) : null}
-            </div>
-            {managementError && <p className="mt-2 text-xs text-destructive">{managementError}</p>}
-          </section>
           <Services services={services} onOpen={(s) => setOpenServiceId(s.id)} />
           <Cameras
             cameras={cameras}
@@ -185,9 +184,18 @@ export default function App() {
             range={localHistory || history.fallback ? null : history.range}
             cameraCounts={history.cameraCounts}
             incomplete={history.incomplete}
+          />
+          <Settings
+            status={status}
+            cameras={cameras}
             refreshProfiles={data.connection === "live" && managementAuthenticated ? refreshOnvifProfiles : undefined}
             updateProfile={data.connection === "live" && managementAuthenticated ? updateAnalysisProfile : undefined}
+            updateDefaults={data.connection === "live" && managementAuthenticated ? updateAnalysisDefaults : undefined}
             authenticated={managementAuthenticated}
+            managementConfigured={managementConfigured}
+            managementError={managementError}
+            onLogin={loginManagement}
+            onLogout={logoutManagement}
           />
           <Activity
             history={history}
