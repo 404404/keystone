@@ -21,9 +21,10 @@ source SHA and requires all of these checks:
 - Baseline comparison against upstream main, with complete baseline/candidate Ruff and test
   results plus separate focused timer rerun results.
 
-The branch push also runs the regular cross-platform CI. Its macOS and Linux ARM results are
-recorded separately. A cancelled or missing cross-platform job is never reported as passing;
-those results are not substituted for the explicitly Linux AMD64 Preview gate.
+This branch is excluded from the regular cross-platform push matrix while this work is scoped
+to the RS820+ Linux AMD64 Preview. The `macos-test` job is explicitly skipped for that gate,
+and Linux ARM is not run. Neither result is reported as passing or substituted for the AMD64
+qualification. Cross-platform compatibility remains unqualified.
 
 ## Publisher rules
 

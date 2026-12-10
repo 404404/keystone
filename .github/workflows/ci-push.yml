@@ -2,7 +2,10 @@ name: Cross-platform CI
 
 on:
   push:
-    branches: [main, codex/onvif-independent-analysis, codex/onvif-independent-analysis-clean]
+    branches:
+      - main
+      - codex/onvif-independent-analysis
+      - codex/onvif-independent-analysis-clean
 
 permissions:
   contents: read

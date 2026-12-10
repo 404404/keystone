@@ -33,7 +33,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           TAG_NAME: ${{ github.ref_name }}
-          BRANCH_NAME: codex/onvif-independent-analysis-clean
+          BRANCH_NAME: codex/independent-analysis-camera-management
           EXPECTED_REPOSITORY: 404404/keystone
         run: |
           set -euo pipefail

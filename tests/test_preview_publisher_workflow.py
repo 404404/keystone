@@ -25,7 +25,7 @@ def test_preview_floating_tag_is_updated_only_after_digest_verification():
     assert verify < move_preview
     assert 'docker buildx imagetools create --tag "$IMAGE:preview" "$IMAGE@$INDEX_DIGEST"' in workflow
     assert 'needs.linux-amd64-preview-qualification.result == \'success\'' in workflow
-    assert "codex/onvif-independent-analysis-clean" in workflow
+    assert "codex/independent-analysis-camera-management" in workflow
 
 
 def test_container_heredoc_is_interactive_and_requires_success_marker():
@@ -55,18 +55,21 @@ def test_publisher_records_registry_index_platform_manifest_and_image_id_separat
 def test_amd64_preview_gate_is_separate_from_cross_platform_compatibility_results():
     preview = (ROOT / ".github/workflows/preview-linux-amd64.yml").read_text()
     ci = (ROOT / ".github/workflows/ci.yml").read_text()
+    cross_platform_push = (ROOT / ".github/workflows/ci-push.yml").read_text()
     docs = (ROOT / "docs/preview-linux-amd64-qualification.md").read_text()
 
-    assert "codex/onvif-independent-analysis-clean" in (
+    assert "codex/independent-analysis-camera-management" in (
         ROOT / ".github/workflows/preview-linux-amd64-push.yml"
     ).read_text()
     assert "linux_amd64_preview: true" in preview
+    assert "codex/independent-analysis-camera-management" not in cross_platform_push
     assert "fromJSON(inputs.linux_amd64_preview" in ci
     assert "if: ${{ !inputs.linux_amd64_preview || matrix.runner" not in ci
     assert "macos-test.result == 'success'" in ci
     assert "continue-on-error" not in preview + ci
     assert "not an upstream" in docs
-    assert "cancelled or missing cross-platform job" in docs
+    assert "Linux ARM is not run" in docs
+    assert "Cross-platform compatibility remains unqualified" in docs
     assert "exact SHA" in docs
 
 

@@ -2,7 +2,9 @@ name: Baseline Regression Qualification
 
 on:
   push:
-    branches: [codex/onvif-independent-analysis-clean]
+    branches:
+      - codex/onvif-independent-analysis-clean
+      - codex/independent-analysis-camera-management
   workflow_call:
     inputs:
       candidate_sha:
