@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import logging
 import math
+import secrets
 import re
 import threading
 import time
@@ -35,7 +37,7 @@ from dataclasses import dataclass, field, replace
 from io import BytesIO
 from itertools import count
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import numpy as np
 from PIL import Image
@@ -298,6 +300,65 @@ class PlateDetection:
             "timestamp": self.timestamp_ms,
             "vehicleTrackerId": self.vehicle_tracker_id,
         }
+
+
+PlateSource = Literal["native", "camera_osd", "external"]
+PlateLifecycle = Literal["observed", "confirmed", "disappeared", "duplicate"]
+
+
+@dataclass(frozen=True)
+class PlateObservation:
+    """Provider-neutral plate observation; only physical detector results carry a box."""
+
+    camera_id: str
+    profile_identity: str
+    text: str
+    confidence: float
+    observed_at_ms: int
+    source: PlateSource
+    physical_box_norm: tuple[float, float, float, float] | None = None
+    tracker_id: int | None = None
+    dedupe_key: str | None = None
+    lifecycle: PlateLifecycle = "observed"
+    native_detection: PlateDetection | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not self.camera_id or not self.profile_identity or not self.text:
+            raise ValueError("Plate observations require camera, profile and text identities")
+        if self.source not in {"native", "camera_osd", "external"}:
+            raise ValueError("Unsupported plate observation source")
+        if not math.isfinite(self.confidence) or not 0.0 <= self.confidence <= 1.0:
+            raise ValueError("Plate confidence must be between zero and one")
+        if self.observed_at_ms < 0:
+            raise ValueError("Plate observation timestamp must be non-negative")
+        if self.physical_box_norm is not None:
+            x1, y1, x2, y2 = self.physical_box_norm
+            if (
+                not all(math.isfinite(value) for value in (x1, y1, x2, y2))
+                or not 0 <= x1 < x2 <= 1
+                or not 0 <= y1 < y2 <= 1
+            ):
+                raise ValueError("Physical plate bounds must be normalized and ordered")
+
+
+class PlateProvider(Protocol):
+    """Adapter contract shared by native, camera OSD and future external providers."""
+
+    provider_id: PlateSource
+
+    @property
+    def ready(self) -> bool: ...
+
+    async def observe(
+        self,
+        image_bytes: bytes,
+        *,
+        camera_id: str,
+        profile_identity: str,
+        timestamp_ms: int,
+        vehicle_regions: Sequence[tuple[float, float, float, float]] | None = None,
+        vehicle_tracker_ids: Sequence[int | None] | None = None,
+    ) -> list[PlateObservation]: ...
 
 
 # --------------------------------------------------------------------------------------------
@@ -1026,6 +1087,7 @@ class LicensePlateRecognizer:
         self._downloader = downloader
         self._det_session: Any = None
         self._ocr_session: Any = None
+        self._load_state = "unloaded"
         self._det_input = "images"
         self._ocr_input = "input"
         self._grids: np.ndarray | None = None
@@ -1116,10 +1178,13 @@ class LicensePlateRecognizer:
     async def prepare(self) -> None:
         async with self._prepare_lock:
             if self.ready:
+                self._load_state = "ready"
                 return
+            self._load_state = "loading"
             try:
                 await asyncio.to_thread(self._load_sync)
                 self.last_error = None
+                self._load_state = "ready"
                 LOG.info(
                     "License plate recognition ready (detector=%s [%s], ocr=%s [%s], %d threads)",
                     self.detector_spec.key,
@@ -1130,6 +1195,7 @@ class LicensePlateRecognizer:
                 )
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
+                self._load_state = "failed"
                 raise
 
     # ---------------------------------------------------------------- inference
@@ -1421,6 +1487,7 @@ class LicensePlateRecognizer:
         return {
             "enabled": True,
             "ready": self.ready,
+            "state": "ready" if self.ready else self._load_state,
             "nativeProtect": bool(self.config.native_protect),
             "detector": f"{self.detector_spec.key} ({self.detector_spec.source}, {self.detector_spec.license})",
             "ocr": f"{self.ocr_spec.key} ({self.ocr_spec.source}, {self.ocr_spec.license})",
@@ -1433,6 +1500,59 @@ class LicensePlateRecognizer:
             "lastInferMs": self.last_infer_ms,
             "lastError": self.last_error,
         }
+
+
+class NativeLprProvider:
+    """Provider adapter over the existing shared recognizer and model sessions."""
+
+    provider_id: PlateSource = "native"
+
+    def __init__(self, recognizer: LicensePlateRecognizer) -> None:
+        self.recognizer = recognizer
+        self._dedupe_secret = secrets.token_bytes(32)
+
+    @property
+    def ready(self) -> bool:
+        return self.recognizer.ready
+
+    async def observe(
+        self,
+        image_bytes: bytes,
+        *,
+        camera_id: str,
+        profile_identity: str,
+        timestamp_ms: int,
+        vehicle_regions: Sequence[tuple[float, float, float, float]] | None = None,
+        vehicle_tracker_ids: Sequence[int | None] | None = None,
+    ) -> list[PlateObservation]:
+        detections = await self.recognizer.detect_plates_in_frame(
+            image_bytes,
+            vehicle_regions,
+            timestamp_ms=timestamp_ms,
+            vehicle_tracker_ids=vehicle_tracker_ids,
+        )
+        observations: list[PlateObservation] = []
+        for detection in detections:
+            dedupe_seed = "\0".join(
+                (camera_id, profile_identity, detection.text.casefold())
+            )
+            observations.append(
+                PlateObservation(
+                    camera_id=camera_id,
+                    profile_identity=profile_identity,
+                    text=detection.text,
+                    confidence=detection.confidence,
+                    observed_at_ms=detection.timestamp_ms or timestamp_ms,
+                    source=self.provider_id,
+                    physical_box_norm=detection.box_norm,
+                    tracker_id=detection.vehicle_tracker_id,
+                    dedupe_key=hmac.new(
+                        self._dedupe_secret, dedupe_seed.encode("utf-8"), hashlib.sha256
+                    ).hexdigest(),
+                    native_detection=detection,
+                )
+            )
+        return observations
 
 
 # --------------------------------------------------------------------------------------------

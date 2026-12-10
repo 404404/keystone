@@ -27,8 +27,10 @@ from keystone.lpr import (
     LPR_TRACKER_ID_BASE,
     OCR_ALPHABET,
     LicensePlateRecognizer,
+    NativeLprProvider,
     PlateDetection,
     PlateEventResult,
+    PlateObservation,
     StationaryPlateFilter,
     build_lpr_inference_payload,
     decode_plate_slots,
@@ -144,6 +146,81 @@ def _plate(text: str, conf: float, vid: int | None, ts: int = 1_796_230_000_000)
         timestamp_ms=ts,
         vehicle_tracker_id=vid,
     )
+
+
+async def test_native_provider_maps_results_to_provider_neutral_plate_observations():
+    plate = _plate("ABC1234", 0.94, 51)
+
+    class Recognizer:
+        ready = True
+
+        async def detect_plates_in_frame(
+            self, image, vehicle_regions, *, timestamp_ms, vehicle_tracker_ids
+        ):
+            assert image == b"frame"
+            assert vehicle_regions == [(0.1, 0.2, 0.8, 0.9)]
+            assert timestamp_ms == 1_796_230_000_100
+            assert vehicle_tracker_ids == [51]
+            return [plate]
+
+    provider = NativeLprProvider(Recognizer())  # type: ignore[arg-type]
+    observations = await provider.observe(
+        b"frame",
+        camera_id="CAM01",
+        profile_identity="minor-profile",
+        timestamp_ms=1_796_230_000_100,
+        vehicle_regions=[(0.1, 0.2, 0.8, 0.9)],
+        vehicle_tracker_ids=[51],
+    )
+
+    assert provider.ready is True
+    assert len(observations) == 1
+    observation = observations[0]
+    assert isinstance(observation, PlateObservation)
+    assert observation.camera_id == "CAM01"
+    assert observation.profile_identity == "minor-profile"
+    assert observation.text == "ABC1234"
+    assert observation.confidence == 0.94
+    assert observation.observed_at_ms == plate.timestamp_ms
+    assert observation.source == "native"
+    assert observation.physical_box_norm == plate.box_norm
+    assert observation.tracker_id == 51
+    assert observation.dedupe_key and "ABC1234" not in observation.dedupe_key
+    assert observation.native_detection is plate
+    repeated = await provider.observe(
+        b"frame",
+        camera_id="CAM01",
+        profile_identity="minor-profile",
+        timestamp_ms=1_796_230_000_100,
+        vehicle_regions=[(0.1, 0.2, 0.8, 0.9)],
+        vehicle_tracker_ids=[51],
+    )
+    assert repeated[0].dedupe_key == observation.dedupe_key
+    osd = PlateObservation(
+        camera_id="CAM01",
+        profile_identity="minor-profile",
+        text="ABC1234",
+        confidence=0.82,
+        observed_at_ms=1_796_230_000_101,
+        source="camera_osd",
+    )
+    assert osd.physical_box_norm is None
+    assert osd.tracker_id is None
+
+
+async def test_lpr_status_distinguishes_unloaded_and_failed_models(tmp_path, monkeypatch):
+    recognizer = LicensePlateRecognizer(LprConfig(model_dir=str(tmp_path), auto_download=False))
+    assert recognizer.status()["state"] == "unloaded"
+    assert recognizer.status()["ready"] is False
+
+    def fail_load():
+        raise FileNotFoundError("synthetic model missing")
+
+    monkeypatch.setattr(recognizer, "_load_sync", fail_load)
+    with pytest.raises(FileNotFoundError):
+        await recognizer.prepare()
+    assert recognizer.status()["state"] == "failed"
+    assert recognizer.status()["ready"] is False
 
 
 def test_stationary_plate_filter_matches_position_across_tracker_ids_and_crop_jitter():
