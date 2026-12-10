@@ -1,0 +1,20 @@
+name: Actions Trigger Diagnostic
+
+on:
+  push:
+    branches:
+      - codex/actions-trigger-diagnostic
+
+permissions:
+  contents: read
+
+jobs:
+  report-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report push event metadata
+        shell: bash
+        run: |
+          printf 'event=%s\n' "$GITHUB_EVENT_NAME"
+          printf 'ref=%s\n' "$GITHUB_REF"
+          printf 'sha=%s\n' "$GITHUB_SHA"
