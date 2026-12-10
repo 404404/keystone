@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime
 
 from keystone.aiport_profile_probe import (
     parse_ffprobe_video,
@@ -119,6 +120,9 @@ async def test_probe_rtsp_profile_returns_bounded_video_measurements(monkeypatch
         "rtsp://user:secret@192.0.2.10/profile2",
     )
 
+    assert observed is not None
+    observed_at = datetime.fromisoformat(observed.pop("observedAt"))
+    assert observed_at.tzinfo is not None
     assert observed == {
         "codec": "h265",
         "width": 640,
@@ -175,6 +179,7 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
     assert report["mediaPackets"] == 2
     assert report["keyFrameObserved"] is True
     assert report["decodedFrames"] == 1
+    assert report["observed"]["observedAt"].endswith("+00:00")
     assert "-show_packets" in probe_args
     assert "-show_frames" not in probe_args
     assert any("packet=pts_time,size,flags" in arg for arg in probe_args)

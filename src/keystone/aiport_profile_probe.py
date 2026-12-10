@@ -9,6 +9,7 @@ import re
 import shutil
 import signal
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,14 @@ from .ffmpeg_security import (
 _MAX_PROBE_OUTPUT_BYTES = 256 * 1024
 _MAX_PROBE_STDERR_BYTES = 64 * 1024
 _PROBE_INTERVAL_SECONDS = 2
+
+
+def _stamp_observation(observed: dict[str, Any] | None) -> dict[str, Any] | None:
+    if observed is None:
+        return None
+    return {**observed, "observedAt": datetime.now(UTC).isoformat()}
+
+
 # This only classifies diagnostics. The AIO's patched libavformat rejects the
 # response before following it; stderr inspection is not a security control.
 _REDIRECT_RE = re.compile(
@@ -289,7 +298,7 @@ async def probe_paired_relay(
         await asyncio.gather(feeder, return_exceptions=True)
         if process.returncode != 0:
             return None
-        return parse_ffprobe_video(output)
+        return _stamp_observation(parse_ffprobe_video(output))
     except (OSError, ValueError, TimeoutError):
         return None
     finally:
@@ -368,7 +377,7 @@ async def _probe_rtsp_metadata(
     )
     if status != "completed" or redirected or returncode != 0:
         return None
-    return parse_ffprobe_video(output)
+    return _stamp_observation(parse_ffprobe_video(output))
 
 
 async def verify_rtsp_profile_transport(
@@ -474,7 +483,7 @@ async def verify_rtsp_profile_transport(
         result["status"] = "incompatible"
         return result
     result["rtspNegotiated"] = True
-    result["observed"] = parse_ffprobe_video(output)
+    result["observed"] = _stamp_observation(parse_ffprobe_video(output))
     packets = payload.get("packets")
     if isinstance(packets, list):
         result["mediaPackets"] = len(packets)

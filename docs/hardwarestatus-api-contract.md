@@ -46,7 +46,7 @@ All timestamps are RFC 3339 UTC strings. Unknown measurements are `null`; they a
 | `observedPairedStream` | FFprobe sample of the original Protect shared relay | Codec, pixels, estimated frames/s, estimated kbit/s, sample duration | `null` until the paired relay can be sampled |
 | `declared` | ONVIF VideoEncoderConfiguration for the selected Profile, or Protect declaration when following Protect | Pixels, frames/s, kbit/s | Unknown component remains `null` |
 | `observed` | FFprobe measurements for the selected Profile, or paired shared relay when following Protect | Codec, pixels, estimated frames/s, estimated kbit/s, sample duration | `null` before measurement |
-| `observedAt` | Most recent profile refresh time that produced these observations | RFC 3339 UTC | `null` before a completed refresh |
+| `observedAt` | Capture time attached when the active reader or FFprobe actually observes stream metadata | RFC 3339 UTC | `null` when no media observation exists; use `profileDiscoveryTimestamp` for the ONVIF refresh time |
 | `profileDiscoveryStatus` | ONVIF refresh lifecycle | `not_requested`, `discovering`, `ready`, `partial`, `no_verified_profiles`, `unavailable` | `ready` means discovery and listed probes completed; it does not mean every Profile is playable |
 | `profileDiscoveryTimestamp` | Completion time of the most recent ONVIF refresh | RFC 3339 UTC | `null` before completion |
 | `availableProfiles[]` | Same-source ONVIF Media Profiles | See per-profile fields below | Empty list means no Profile passed source binding; it is not proof the camera has no other Profiles |
@@ -56,7 +56,7 @@ All timestamps are RFC 3339 UTC strings. Unknown measurements are `null`; they a
 | `availableProfiles[].selected` / `active` | Requested selection and current analyzer use | Boolean | `selected` may be true while `active` is false during startup or failure |
 | `availableProfiles[].declared` | ONVIF codec, dimensions, FPS, bitrate and audio capability | Pixels, frames/s, kbit/s | Unknown declaration component is `null` |
 | `availableProfiles[].observed` | FFprobe measurements from that Profile's RTSP URI | Codec, pixels, estimated frames/s and kbit/s | `null` when media was not observed |
-| `availableProfiles[].observedAt` | Refresh time for the profile measurement | RFC 3339 UTC | `null` when not measured |
+| `availableProfiles[].observedAt` | Capture time attached to that profile's actual FFprobe measurement | RFC 3339 UTC | `null` when its media parameters were not observed |
 | `availableProfiles[].playback` | Probe transport, media-packet, keyframe, decoded-frame and safe reason results | Counts and booleans | Does not contain raw FFmpeg output or URI |
 | `inputResolution` | Measured input dimensions from the active mode's recent FFprobe result | Pixels | `null` until measured |
 | `analysisResolution` | Dimensions parsed from the actual JPEG frame emitted to the detector | Pixels | `null` until a detector frame is read |

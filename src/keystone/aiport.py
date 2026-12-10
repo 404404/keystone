@@ -3755,7 +3755,6 @@ class AiPortService:
                 ),
                 "observedAt": (
                     ((paired_observed if option.matches_paired_stream else option.observed) or {}).get("observedAt")
-                    or cam.profile_last_refresh
                 ),
                 "playback": option.playback,
             }
@@ -3846,7 +3845,7 @@ class AiPortService:
             "lastSwitch": cam.analysis_last_switch,
             "declared": declared,
             "observed": observed,
-            "observedAt": (observed or {}).get("observedAt") or cam.profile_last_refresh,
+            "observedAt": (observed or {}).get("observedAt"),
             "observedSource": observed_source,
             "protectDeclared": {
                 "encoding": None,

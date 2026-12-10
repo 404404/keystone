@@ -230,6 +230,11 @@ async def test_profile_refresh_keeps_analyzer_input_and_hides_rtsp_uri(tmp_path:
         assert status["profileDiscovery"]["profiles"][0]["observed"] is None
         assert status["analysisStream"]["schemaVersion"] == 1
         assert status["analysisStream"]["profileDiscoveryStatus"] == "partial"
+        assert status["analysisStream"]["observed"] is not None
+        assert status["analysisStream"]["observedAt"] is None
+        assert status["analysisStream"]["profileDiscoveryTimestamp"] is not None
+        assert status["analysisStream"]["availableProfiles"][0]["observed"] is None
+        assert status["analysisStream"]["availableProfiles"][0]["observedAt"] is None
         assert "profileToken" not in status["analysisStream"]["availableProfiles"][0]
         assert cam.stream_url == stream_url
         assert cam.relay is relay
