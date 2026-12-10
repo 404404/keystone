@@ -445,6 +445,7 @@ export interface AiPortStatus {
   adopted?: boolean
   model?: string
   mac?: string
+  licensePlateRecognition?: boolean
   lastError?: string | null
   totalSmartEvents?: number
   totalAudioEvents?: number

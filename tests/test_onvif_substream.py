@@ -719,7 +719,16 @@ async def test_candidate_that_fails_to_activate_restores_the_previous_analysis_s
             view_compatible=True,
         ),
         OnvifProfileStream(
-            OnvifProfile("profile-low", "H264", 1280, 720, 15, 1024, "source-camera"),
+            OnvifProfile(
+                "profile-low",
+                "H264",
+                1280,
+                720,
+                15,
+                1024,
+                "source-camera",
+                source_config_token="source-config",
+            ),
             "rtsp://fixture-user:fixture-secret@127.0.0.1:554/sub",
             playback={"status": "playable", "decodedFrames": 1},
             view_compatible=True,

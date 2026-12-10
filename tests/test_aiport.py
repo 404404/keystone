@@ -1807,9 +1807,11 @@ def _analyzer_camera(tmp_path, lpr=None):
     return svc, cam
 
 
-async def test_analyzer_status_warns_after_three_minutes_without_a_frame(tmp_path, monkeypatch):
+async def test_analyzer_status_tracks_active_reader_freshness(tmp_path, monkeypatch):
     svc, cam = _analyzer_camera(tmp_path)
-    cam.stream_requested_at = 100.0
+    cam.analysis_reader_started_mono = 250.0
+    cam.analysis_reader_process = SimpleNamespace(returncode=None)
+    cam.analyzer_task = asyncio.create_task(asyncio.Event().wait())
     now = 279.0
     monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now))
     assert not svc.status()["pairedCameras"][0]["analyzerStalled"]

@@ -2,11 +2,9 @@
 
 Status: **not qualified** for the current development branch.
 
-The frozen formal candidate `0a22d7c4f471b09501916a51ed0b2bea21a1d3b6` has no AMD64 or baseline
-qualification runs. A separate minimal push diagnostic completed successfully, proving that a
-push can trigger a registered workflow in this repository. The cause of the older workflow
-non-trigger remains unresolved. Do not treat missing runs as success or publish an image until a
-new exact candidate SHA has complete V2 AMD64 and baseline result sets.
+The V2 push entries have triggered on this branch. Qualification is bound to the exact current
+candidate SHA and requires complete successful AMD64 and baseline result sets; failed or missing
+checks do not qualify. The reason earlier workflow files did not trigger remains unresolved.
 
 This qualification is for the standalone Linux AMD64 AIO Preview. It is not an upstream
 release qualification, a multi-platform release qualification, or production approval.
@@ -35,6 +33,8 @@ longer duplicate runs for this development branch. The CI V2 entry uses
 `linux_amd64_preview: true`; its Linux AMD64 results do not qualify macOS or Linux ARM. Those
 platforms remain **not run / unqualified**, never pass. Cross-platform compatibility remains
 unqualified.
+
+The Linux ARM matrix entry is not run by the Linux AMD64 Preview gate and remains unqualified.
 
 ## Publisher rules
 

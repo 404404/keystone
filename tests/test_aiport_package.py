@@ -689,7 +689,7 @@ async def test_package_scan_failure_records_attempt_duration_and_count(tmp_path:
         cam, [], _make_jpeg((320, 180)), 10.0, has_motion=True
     )
 
-    status = svc.status()["pairedCameras"][0]
+    status = svc.status()["pairedCameras"][0]["analysisStream"]
     assert status["packageInferenceAttempts"] == 1
     assert status["packageInferenceCount"] == 0
     assert status["packageInferenceFailures"] == 1
