@@ -59,11 +59,14 @@ jobs:
             local jobs_json="$evidence/$prefix-jobs.json"
             local run_id
 
-            gh api --method GET "repos/$REPOSITORY/actions/runs" \
+            if ! gh api --method GET "repos/$REPOSITORY/actions/runs" \
               -f branch="$branch_name" \
               -f event=push \
               -f head_sha="$source_sha" \
-              -F per_page=100 > "$runs_json" || return 1
+              -F per_page=100 > "$runs_json"; then
+              echo "::error::Actions qualification run-list lookup failed" >&2
+              return 1
+            fi
             run_id="$(python scripts/verify_preview_qualification.py resolve-run \
               --runs "$runs_json" \
               --workflow-path "$workflow_path" \
@@ -72,7 +75,11 @@ jobs:
               --repository "$REPOSITORY" \
               --branch "$branch_name" \
               --source-sha "$source_sha")" || return 1
-            gh api "repos/$REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100 > "$jobs_json" || return 1
+            if ! gh api "repos/$REPOSITORY/actions/runs/$run_id/jobs" \
+              -F per_page=100 > "$jobs_json"; then
+              echo "::error::Actions qualification job-results lookup failed" >&2
+              return 1
+            fi
             python scripts/verify_preview_qualification.py require-job \
               --jobs "$jobs_json" --required-job "$required_job" --run-id "$run_id" >&2 || return 1
             printf '%s\t%s\n' "$workflow_id" "$run_id"
@@ -102,8 +109,11 @@ jobs:
           artifact_name="baseline-qualification-$source_sha"
           artifact_download="$evidence/baseline-artifact"
           mkdir -p "$artifact_download"
-          gh run download "$qualification_run_id" --repo "$REPOSITORY" \
-            --name "$artifact_name" --dir "$artifact_download"
+          if ! gh run download "$qualification_run_id" --repo "$REPOSITORY" \
+            --name "$artifact_name" --dir "$artifact_download"; then
+            echo "::error::Baseline qualification artifact download failed" >&2
+            exit 1
+          fi
           environment_file="$(find "$artifact_download" -type f -name environment.txt -print -quit)"
           test -n "$environment_file"
           baseline_evidence="${environment_file%/environment.txt}"

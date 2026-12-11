@@ -49,6 +49,9 @@ def test_publisher_uses_only_exact_v2_push_workflow_identities_and_baseline_evid
     assert "--source-sha \"$source_sha\"" in workflow
     assert "--required-job \"$required_job\"" in workflow
     assert "gh run download \"$qualification_run_id\"" in workflow
+    assert "Actions qualification run-list lookup failed" in workflow
+    assert "Actions qualification job-results lookup failed" in workflow
+    assert "Baseline qualification artifact download failed" in workflow
     assert 'grep -Fxc "candidate=$source_sha"' in workflow
     assert "baseline=6ebdb322f4e32b20f77bed5a690a3884baf63698" in workflow
     assert "python scripts/verify_baseline_qualification.py" in workflow
