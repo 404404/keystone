@@ -34,16 +34,19 @@ def test_publisher_uses_only_exact_v2_push_workflow_identities_and_baseline_evid
 
     assert "preview-linux-amd64-push-v2.yml" in workflow
     assert "baseline-push-v2.yml" in workflow
-    assert "gh api \"repos/$REPOSITORY/actions/workflows/$workflow_file\"" in workflow
+    assert 'gh api --method GET "repos/$REPOSITORY/actions/runs"' in workflow
+    assert "actions/workflows/$workflow_file" not in workflow
+    assert "'Linux AMD64 Preview Push Qualification V2' 448331458 required-result" in workflow
+    assert "'Baseline Regression Qualification V2' 448331457 compare" in workflow
     assert "python scripts/verify_preview_qualification.py resolve-run" in workflow
     assert "--workflow-path \"$workflow_path\"" in workflow
+    assert "--workflow-name \"$workflow_name\"" in workflow
+    assert "--workflow-id \"$workflow_id\"" in workflow
     assert "--repository \"$REPOSITORY\"" in workflow
     assert "--branch \"$branch_name\"" in workflow
     assert 'BRANCH_NAMES: codex/independent-analysis-camera-management codex/b2-r-reader-diagnostics' in workflow
     assert 'for branch_name in "${branch_names[@]}"' in workflow
     assert "--source-sha \"$source_sha\"" in workflow
-    assert 'preview-qualification "$branch_name")' in workflow
-    assert 'baseline-qualification "$branch_name")' in workflow
     assert "--required-job \"$required_job\"" in workflow
     assert "gh run download \"$qualification_run_id\"" in workflow
     assert 'grep -Fxc "candidate=$source_sha"' in workflow

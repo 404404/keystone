@@ -48,25 +48,27 @@ jobs:
           mkdir -p "$evidence"
 
           resolve_run() {
-            local prefix="$1" workflow_file="$2" required_job="$3" branch_name="$4"
+            local prefix="$1"
+            local workflow_file="$2"
+            local workflow_name="$3"
+            local workflow_id="$4"
+            local required_job="$5"
+            local branch_name="$6"
             local workflow_path=".github/workflows/$workflow_file"
-            local workflow_json="$evidence/$prefix-workflow.json"
             local runs_json="$evidence/$prefix-runs.json"
             local jobs_json="$evidence/$prefix-jobs.json"
-            local workflow_id run_id
+            local run_id
 
-            gh api "repos/$REPOSITORY/actions/workflows/$workflow_file" > "$workflow_json" || return 1
-            workflow_id="$(jq -er --arg path "$workflow_path" \
-              'select(.path == $path and .state == "active") | .id' "$workflow_json")" || return 1
-            gh api --method GET "repos/$REPOSITORY/actions/workflows/$workflow_id/runs" \
+            gh api --method GET "repos/$REPOSITORY/actions/runs" \
               -f branch="$branch_name" \
               -f event=push \
               -f head_sha="$source_sha" \
               -F per_page=100 > "$runs_json" || return 1
             run_id="$(python scripts/verify_preview_qualification.py resolve-run \
-              --workflow "$workflow_json" \
               --runs "$runs_json" \
               --workflow-path "$workflow_path" \
+              --workflow-name "$workflow_name" \
+              --workflow-id "$workflow_id" \
               --repository "$REPOSITORY" \
               --branch "$branch_name" \
               --source-sha "$source_sha")" || return 1
@@ -83,8 +85,10 @@ jobs:
           for branch_name in "${branch_names[@]}"; do
             git fetch --no-tags origin "refs/heads/$branch_name:refs/remotes/origin/$branch_name" || continue
             git merge-base --is-ancestor "$source_sha" "refs/remotes/origin/$branch_name" || continue
-            if preview_result="$(resolve_run preview preview-linux-amd64-push-v2.yml preview-qualification "$branch_name")" \
-              && qualification_result="$(resolve_run baseline baseline-push-v2.yml baseline-qualification "$branch_name")"; then
+            if preview_result="$(resolve_run preview preview-linux-amd64-push-v2.yml \
+              'Linux AMD64 Preview Push Qualification V2' 448331458 required-result "$branch_name")" \
+              && qualification_result="$(resolve_run baseline baseline-push-v2.yml \
+              'Baseline Regression Qualification V2' 448331457 compare "$branch_name")"; then
               selected_branch="$branch_name"
               break
             fi

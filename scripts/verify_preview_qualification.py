@@ -21,22 +21,30 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 
 def select_qualification_run(
-    workflow: dict[str, Any],
     runs_response: dict[str, Any],
     *,
     workflow_path: str,
+    workflow_name: str,
+    workflow_id: int,
     repository: str,
     branch: str,
     source_sha: str,
 ) -> int:
     """Return the latest completed push run for the exact V2 workflow and SHA."""
-    workflow_id = workflow.get("id")
     if (
-        workflow.get("path") != workflow_path
-        or workflow.get("state") != "active"
+        not isinstance(workflow_path, str)
+        or not workflow_path.startswith(".github/workflows/")
+        or not workflow_name
         or not isinstance(workflow_id, int)
+        or isinstance(workflow_id, bool)
+        or workflow_id <= 0
+        or not repository
+        or not branch
+        or not isinstance(source_sha, str)
+        or len(source_sha) != 40
+        or any(char not in "0123456789abcdef" for char in source_sha)
     ):
-        raise ValueError("the required V2 workflow identity is missing or inactive")
+        raise ValueError("the required V2 workflow identity or candidate SHA is invalid")
 
     runs = runs_response.get("workflow_runs")
     if not isinstance(runs, list):
@@ -48,7 +56,9 @@ def select_qualification_run(
             continue
         head_repository = run.get("head_repository")
         if (
-            run.get("workflow_id") == workflow_id
+            run.get("path") == workflow_path
+            and run.get("name") == workflow_name
+            and run.get("workflow_id") == workflow_id
             and run.get("event") == "push"
             and run.get("head_branch") == branch
             and run.get("head_sha") == source_sha
@@ -103,9 +113,10 @@ def main() -> int:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     resolve = subparsers.add_parser("resolve-run")
-    resolve.add_argument("--workflow", type=Path, required=True)
     resolve.add_argument("--runs", type=Path, required=True)
     resolve.add_argument("--workflow-path", required=True)
+    resolve.add_argument("--workflow-name", required=True)
+    resolve.add_argument("--workflow-id", type=int, required=True)
     resolve.add_argument("--repository", required=True)
     resolve.add_argument("--branch", required=True)
     resolve.add_argument("--source-sha", required=True)
@@ -119,9 +130,10 @@ def main() -> int:
     try:
         if args.command == "resolve-run":
             run_id = select_qualification_run(
-                _read_json(args.workflow),
                 _read_json(args.runs),
                 workflow_path=args.workflow_path,
+                workflow_name=args.workflow_name,
+                workflow_id=args.workflow_id,
                 repository=args.repository,
                 branch=args.branch,
                 source_sha=args.source_sha,
