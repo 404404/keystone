@@ -230,7 +230,7 @@ try {
   await page.getByRole("tab", { name: "Models / Runtime" }).click()
   await page.getByText("Object detector").waitFor()
   await page.getByRole("tab", { name: "Diagnostics" }).click()
-  await page.getByText("Reader generation").waitFor()
+  await page.getByText("Reader generation", { exact: true }).waitFor()
   await page.getByRole("tab", { name: "Camera Settings" }).click()
   await page.getByText("Actual analysis frame:").waitFor()
 
