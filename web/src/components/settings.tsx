@@ -235,9 +235,21 @@ function Diagnostics({ cameras }: { cameras: CameraView[] }) {
               <Stat label="Reader" value={a?.status ?? "Unknown"} />
               <Stat label="Reader generation" value={a?.readerGeneration ?? "Unknown"} />
               <Stat label="Reader restarts" value={a?.readerRestarts ?? "Unknown"} />
+              <Stat label="Reader output" value={a?.readerOutputCondition ?? "Unknown"} />
+              <Stat label="Reader loop stage" value={a?.readerLoopStage == null ? "Unknown" : `${a.readerLoopStage} · ${a.readerLoopStageAgeSeconds ?? "—"}s`} />
+              <Stat label="Active frame operation" value={a?.readerActiveOperation ?? "None"} />
+              <Stat label="Current processing time" value={a?.readerProcessingDurationMs == null ? "Unknown" : `${a.readerProcessingDurationMs}ms`} />
+              <Stat label="FFmpeg output frame age" value={a?.readerOutputFrameAgeSeconds == null ? "Unknown" : `${a.readerOutputFrameAgeSeconds}s`} />
+              <Stat label="Current reader FPS" value={a?.readerCurrentGenerationFps == null ? "Unknown" : `${a.readerCurrentGenerationFps} FPS`} />
+              <Stat label="FFmpeg stdout wait" value={a?.readerStdoutReadWaitSeconds == null ? "Unknown" : `${a.readerStdoutReadWaitSeconds}s`} />
+              <Stat label="Last reader exit" value={a?.readerLastExitSource ?? "Unknown"} />
+              <Stat label="Reconnect to first frame" value={a?.readerLastReconnectDurationMs == null ? "Unknown" : `${a.readerLastReconnectDurationMs}ms`} />
+              <Stat label="Current recovery wait" value={a?.readerRecoveryWaitSeconds == null ? "None" : `${a.readerRecoveryWaitSeconds}s`} />
               <Stat label="Last reader failure" value={a?.readerLastFailure ?? "None"} />
               <Stat label="Failed switches" value={a?.fallbackCount ?? "Unknown"} />
               <Stat label="Last frame age" value={a?.readerLastFrameAgeSeconds == null ? "Unknown" : `${a.readerLastFrameAgeSeconds}s`} />
+              <Stat label="Relay video tag age" value={a?.readerSourceVideoTagAgeSeconds == null ? "Not observable" : `${a.readerSourceVideoTagAgeSeconds}s`} />
+              <Stat label="Relay decoder queue" value={a?.readerRelayQueueDepth == null ? "Not applicable" : `${a.readerRelayQueueDepth} / ${a.readerRelayQueueCapacity ?? "—"} · ${a.readerRelayQueueBytes ?? "—"} bytes`} />
               <Stat label="Queue overflows" value={a?.readerQueueOverflows ?? "Unknown"} />
               <Stat label="Frames analyzed" value={a?.frameCount ?? "Unknown"} />
               <Stat label="Events emitted" value={a?.eventCount ?? "Unknown"} />
@@ -249,6 +261,7 @@ function Diagnostics({ cameras }: { cameras: CameraView[] }) {
               <Stat label="LPR scans · failures" value={`${a?.lprInferenceCount ?? "—"} · ${a?.lprInferenceFailures ?? "—"}`} />
               <Stat label="LPR P50 / P95" value={`${a?.lprInferenceP50Ms ?? "—"} / ${a?.lprInferenceP95Ms ?? "—"} ms`} />
             </dl>
+            <p className="text-xs text-muted-foreground">Reader restarts counts Reader generations, including normal process exits; use exit source and initiator to distinguish supervisor cleanup from process exit.</p>
             {a?.failure && <p className="text-xs text-destructive">Failure: {a.failure}</p>}
             {a?.switchFailure && <p className="text-xs text-destructive">Last switch: {a.switchFailure}</p>}
           </article>

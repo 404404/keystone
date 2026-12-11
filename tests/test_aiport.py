@@ -12,6 +12,7 @@ import socket
 import ssl
 import struct
 import sys
+from collections import deque
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -1617,7 +1618,10 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
                 await asyncio.sleep(0.01)
         video = relay.subscribe_local()
         audio = relay.subscribe_local(video=False, audio=True)
+        assert video.queue_depth == 1 and video.queued_bytes > 0
+        assert video.queue_capacity == 256
         bootstrap = await asyncio.wait_for(video.read(), 1)
+        assert video.queue_depth == 0 and video.queued_bytes == 0
         assert bootstrap[4] == 0x01
         tags = _standard_flv_tags(bootstrap)
         assert len(tags) >= 3 and {kind for kind, _, _ in tags} == {9}
@@ -1805,6 +1809,136 @@ def _analyzer_camera(tmp_path, lpr=None):
     cam.tracker = SmartDetectTracker(device_id=cam.device_id, snapshots=svc.snapshots)
     svc._cameras[cam.device_id] = cam
     return svc, cam
+
+
+async def test_reader_diagnostics_report_low_fps_for_same_live_process(tmp_path):
+    svc, cam = _analyzer_camera(tmp_path)
+    stop = asyncio.Event()
+    cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=4321)
+    cam.analyzer_task = asyncio.create_task(stop.wait())
+    cam.analysis_reader_generation = 7
+    cam.analysis_reader_current_run_frames = 3
+    cam.analysis_reader_current_frame_times.extend([160.0, 180.0, 200.0])
+    cam.analysis_reader_current_output_frame_mono = 200.0
+    cam.analysis_reader_current_output_frame_at = "2026-12-11T00:00:00+00:00"
+    cam.analysis_reader_loop_stage = "waiting_for_stdout"
+    cam.analysis_reader_loop_stage_started_mono = 200.0
+    cam.analysis_reader_stdout_wait_started_mono = 200.0
+    cam.latest_frame_at = 200.0
+    cam.analysis_frame_times.extend([160.0, 180.0, 200.0])
+
+    state = svc._analysis_stream_status(cam, 200.5)
+
+    assert state["status"] == "degraded"
+    assert state["readerPid"] == 4321
+    assert state["readerGeneration"] == 7
+    assert state["readerCurrentGenerationFrameCount"] == 3
+    assert state["readerCurrentGenerationFps"] == 0.05
+    assert state["readerOutputCondition"] == "output_recent"
+    assert state["analysisFpsWindowSampleCount"] == 3
+    assert state["analysisFpsWindowSpanSeconds"] == 40.0
+    cam.analyzer_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cam.analyzer_task
+
+
+@pytest.mark.parametrize(
+    ("samples", "expected"),
+    [([], None), ([1.0], None), ([1.0, 1.0], None), ([10.0, 20.0, 30.0], 0.1)],
+)
+def test_sampled_fps_handles_empty_and_non_advancing_windows(samples, expected):
+    assert aiport._sampled_fps(deque(samples)) == expected
+
+
+async def test_reader_diagnostics_report_live_process_without_current_generation_frames(tmp_path):
+    svc, cam = _analyzer_camera(tmp_path)
+    stop = asyncio.Event()
+    cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=2468)
+    cam.analyzer_task = asyncio.create_task(stop.wait())
+    cam.analysis_reader_started_mono = 85.0
+    cam.analysis_reader_generation = 9
+    cam.analysis_reader_current_run_frames = 0
+    cam.analysis_reader_loop_stage = "waiting_for_stdout"
+    cam.analysis_reader_loop_stage_started_mono = 119.0
+    cam.analysis_reader_stdout_wait_started_mono = 115.0
+    cam.analysis_reader_last_unexpected_exit_mono = 110.0
+
+    state = svc._analysis_stream_status(cam, 120.0)
+
+    assert state["readerProcessAlive"] is True
+    assert state["readerTaskRunning"] is True
+    assert state["readerCurrentGenerationFrameCount"] == 0
+    assert state["readerOutputCondition"] == "waiting_for_first_frame_timeout"
+    assert state["readerRecoveryWaitSeconds"] == 10.0
+    cam.analyzer_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cam.analyzer_task
+
+
+async def test_reader_diagnostics_identify_inference_consumer_stall(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: 500.0))
+    cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=2468)
+    cam.analyzer_task = asyncio.current_task()
+    cam.analysis_reader_current_run_frames = 2
+    cam.analysis_reader_current_output_frame_mono = 480.0
+    cam.analysis_reader_loop_stage = "waiting_for_stdout"
+    cam.analysis_reader_loop_stage_started_mono = 119.0
+
+    async with svc._reader_operation(cam, "yolox"):
+        state = svc._analysis_stream_status(cam, 501.0)
+        assert state["readerLoopStage"] == "inference"
+        assert state["readerActiveOperation"] == "yolox"
+        assert state["readerProcessingDurationMs"] == 1000.0
+        assert state["readerOutputCondition"] == "frame_consumer_inference_busy"
+
+    assert cam.analysis_reader_loop_stage == "processing_frame"
+    assert cam.analysis_reader_current_operation is None
+
+
+@pytest.mark.parametrize(
+    ("mode", "queue_depth", "overflowed", "source_tag_age", "expected"),
+    [
+        ("direct_rtsp", None, False, None, "ffmpeg_output_frame_stale"),
+        ("shared_flv", 256, True, 1.0, "relay_decoder_backpressure"),
+        ("shared_flv", 0, False, 20.0, "relay_video_input_stale"),
+    ],
+)
+async def test_reader_output_stall_diagnostics_keep_input_visibility_explicit(
+    tmp_path, mode, queue_depth, overflowed, source_tag_age, expected
+):
+    svc, cam = _analyzer_camera(tmp_path)
+    stop = asyncio.Event()
+    cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=7654)
+    cam.analyzer_task = asyncio.create_task(stop.wait())
+    cam.analysis_reader_current_run_frames = 1
+    cam.analysis_reader_current_output_frame_mono = 100.0
+    cam.analysis_reader_loop_stage = "waiting_for_stdout"
+    cam.analysis_reader_loop_stage_started_mono = 119.0
+    cam.analysis_reader_stdout_wait_started_mono = 115.0
+    cam.analysis_reader_input_mode = mode
+    if mode == "shared_flv":
+        cam.analysis_reader_subscription = SimpleNamespace(
+            live_mono=120.0 - source_tag_age,
+            live=True,
+            queue_depth=queue_depth,
+            queue_capacity=256,
+            queued_bytes=1024,
+            overflowed=overflowed,
+        )
+
+    state = svc._analysis_stream_status(cam, 120.0)
+
+    assert state["readerOutputCondition"] == expected
+    if mode == "direct_rtsp":
+        assert state["readerInputPacketVisibility"] == "not_exposed_by_ffmpeg_pipe"
+        assert state["readerSourceVideoTagAgeSeconds"] is None
+    else:
+        assert state["readerInputPacketVisibility"] == "relay_video_tags_observed"
+        assert state["readerRelayQueueDepth"] == queue_depth
+    cam.analyzer_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cam.analyzer_task
 
 
 async def test_analyzer_status_tracks_active_reader_freshness(tmp_path, monkeypatch):
@@ -2146,6 +2280,139 @@ def test_analysis_reader_exit_reason_is_specific(
     returncode, frame_count, failure_reason, expected
 ):
     assert aiport._analysis_reader_exit_reason(returncode, frame_count, failure_reason) == expected
+
+
+@pytest.mark.parametrize(
+    ("stderr", "expected"),
+    [
+        (b"", "no_stderr"),
+        (b"401 Unauthorized", "authentication_rejected"),
+        (b"Connection reset by peer", "network_connectivity"),
+        (b"Error while decoding stream", "decode_error"),
+        (b"End of file", "stream_ended"),
+        (b"unclassified diagnostic", "other"),
+    ],
+)
+def test_analysis_reader_stderr_category_is_bounded(stderr, expected):
+    assert aiport._analysis_reader_stderr_category(stderr) == expected
+
+
+@pytest.mark.parametrize(
+    ("returncode", "expected"),
+    [(None, None), (0, None), (-9, 9), (-15, 15), (1, None)],
+)
+def test_analysis_reader_exit_signal(returncode, expected):
+    assert aiport._analysis_reader_exit_signal(returncode) == expected
+
+
+async def test_analyzer_normal_eof_records_sanitized_reader_diagnostics(
+    tmp_path, monkeypatch, caplog
+):
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    svc.config.aiport.snapshot_max_width = 0
+    chunks = iter([_make_jpeg(), b""])
+
+    async def read(_size):
+        return next(chunks)
+
+    monkeypatch.setattr(svc.detector, "detect", AsyncMock(return_value=[]))
+    stdout = SimpleNamespace(read=read)
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(
+        b"401 Unauthorized rtsp://unit:unit-test-secret@192.0.2.4/private\n"
+    )
+    stderr.feed_eof()
+    proc = SimpleNamespace(
+        stdout=stdout,
+        stderr=stderr,
+        returncode=0,
+        wait=AsyncMock(return_value=0),
+        pid=4321,
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+
+    async def stop_after_exit(_delay):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(asyncio, "sleep", stop_after_exit)
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        with pytest.raises(asyncio.CancelledError):
+            await svc._analyze_camera_loop(cam)
+
+    state = svc.status()["pairedCameras"][0]["analysisStream"]
+    assert state["readerLastExitInitiator"] == "ffmpeg_stdout_eof"
+    assert state["readerLastExitCode"] == 0
+    assert state["readerLastExitGeneration"] == 1
+    assert state["readerLastExitPid"] == 4321
+    assert state["readerLastExitSignal"] is None
+    assert state["readerLastExitSource"] == "process_exited_before_cleanup"
+    assert state["readerLastCleanupRequested"] is False
+    assert state["readerLastRunFrames"] == 1
+    assert state["readerLastRunSeconds"] is not None
+    assert state["readerLastOutputFrameAgeAtStopSeconds"] is not None
+    assert state["readerCurrentGenerationFrameCount"] == 1
+    assert state["readerOutputFrameAgeSeconds"] is not None
+    assert state["readerStdoutChunkCount"] == 1
+    assert state["readerStdoutReadWaitSeconds"] is None
+    assert state["readerInputMode"] == "direct_rtsp"
+    assert state["readerInputPacketVisibility"] == "not_exposed_by_ffmpeg_pipe"
+    assert state["readerLastStderrCategory"] == "authentication_rejected"
+    assert state["readerLastException"] is None
+    assert state["readerLastExitAt"] is not None
+    assert "unit-test-secret" not in caplog.text
+    assert "192.0.2.4/private" not in caplog.text
+    assert "stderrCategory=authentication_rejected" in caplog.text
+
+
+async def test_analyzer_controlled_reader_cancellation_records_signal_without_warning(
+    tmp_path, monkeypatch, caplog
+):
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    launched = asyncio.Event()
+    never = asyncio.Event()
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
+
+    async def read(_size):
+        await never.wait()
+
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=read),
+        stderr=stderr,
+        returncode=None,
+        pid=9876,
+    )
+
+    def terminate():
+        proc.returncode = -15
+
+    proc.terminate = terminate
+    proc.wait = AsyncMock(side_effect=lambda: proc.returncode)
+
+    async def launch(*_args, **_kwargs):
+        launched.set()
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    task = asyncio.create_task(svc._analyze_camera_loop(cam))
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        await asyncio.wait_for(launched.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    state = svc.status()["pairedCameras"][0]["analysisStream"]
+    assert state["readerLastExitInitiator"] == "task_cancelled"
+    assert state["readerLastExitCode"] == -15
+    assert state["readerLastExitSignal"] == 15
+    assert state["readerLastExitPid"] == 9876
+    assert state["readerLastExitSource"] == "supervisor_requested_termination"
+    assert state["readerLastCleanupRequested"] is True
+    assert state["readerLastCleanupDurationMs"] is not None
+    assert state["readerLastOutputFrameAgeAtStopSeconds"] is None
+    assert "analyzer reader exited" not in caplog.text
 
 
 async def test_flv_relay_observes_input_not_output_media_and_redacts_source_url(caplog):

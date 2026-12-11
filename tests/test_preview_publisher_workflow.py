@@ -26,6 +26,7 @@ def test_preview_floating_tag_is_updated_only_after_digest_verification():
     assert 'docker buildx imagetools create --tag "$IMAGE:preview" "$IMAGE@$INDEX_DIGEST"' in workflow
     assert 'needs.linux-amd64-preview-qualification.result == \'success\'' in workflow
     assert "codex/independent-analysis-camera-management" in workflow
+    assert "codex/b2-r-reader-diagnostics" in workflow
 
 
 def test_publisher_uses_only_exact_v2_push_workflow_identities_and_baseline_evidence():
@@ -37,10 +38,12 @@ def test_publisher_uses_only_exact_v2_push_workflow_identities_and_baseline_evid
     assert "python scripts/verify_preview_qualification.py resolve-run" in workflow
     assert "--workflow-path \"$workflow_path\"" in workflow
     assert "--repository \"$REPOSITORY\"" in workflow
-    assert "--branch \"$BRANCH_NAME\"" in workflow
+    assert "--branch \"$branch_name\"" in workflow
+    assert 'BRANCH_NAMES: codex/independent-analysis-camera-management codex/b2-r-reader-diagnostics' in workflow
+    assert 'for branch_name in "${branch_names[@]}"' in workflow
     assert "--source-sha \"$source_sha\"" in workflow
-    assert "preview-qualification)\"" in workflow
-    assert "baseline-qualification)\"" in workflow
+    assert 'preview-qualification "$branch_name")' in workflow
+    assert 'baseline-qualification "$branch_name")' in workflow
     assert "--required-job \"$required_job\"" in workflow
     assert "gh run download \"$qualification_run_id\"" in workflow
     assert 'grep -Fxc "candidate=$source_sha"' in workflow
@@ -93,11 +96,15 @@ def test_amd64_preview_gate_is_separate_from_cross_platform_compatibility_result
 
     preview_entry = (ROOT / ".github/workflows/preview-linux-amd64-push-v2.yml").read_text()
     assert "codex/independent-analysis-camera-management" in preview_entry
+    assert "codex/b2-r-reader-diagnostics" in preview_entry
     assert "linux_amd64_preview: true" in preview
     for branch in ("main", "codex/onvif-independent-analysis", "codex/onvif-independent-analysis-clean"):
         assert f"- {branch}" in cross_platform_push
     assert "codex/independent-analysis-camera-management" not in cross_platform_push
     assert "codex/independent-analysis-camera-management" in (
+        ROOT / ".github/workflows/ci-push-v2.yml"
+    ).read_text()
+    assert "codex/b2-r-reader-diagnostics" in (
         ROOT / ".github/workflows/ci-push-v2.yml"
     ).read_text()
     assert "linux_amd64_preview: false" in cross_platform_push
@@ -153,8 +160,11 @@ def test_push_workflows_do_not_require_workflow_call_inputs_for_concurrency():
     assert "baseline-push-v2.yml" in publisher
 
 
-def test_v2_push_entries_are_single_branch_and_do_not_duplicate_old_branch_runs():
-    branch = "codex/independent-analysis-camera-management"
+def test_v2_push_entries_match_only_qualified_development_branches():
+    branches = (
+        "codex/independent-analysis-camera-management",
+        "codex/b2-r-reader-diagnostics",
+    )
     entries = (
         ".github/workflows/preview-linux-amd64-push-v2.yml",
         ".github/workflows/baseline-push-v2.yml",
@@ -164,8 +174,9 @@ def test_v2_push_entries_are_single_branch_and_do_not_duplicate_old_branch_runs(
         workflow = (ROOT / path).read_text()
         trigger = workflow.split("on:", 1)[1].split("permissions:", 1)[0]
         assert "push:" in trigger
-        assert f"- {branch}" in trigger
-        assert trigger.count("- ") == 1
+        for branch in branches:
+            assert f"- {branch}" in trigger
+        assert trigger.count("- ") == len(branches)
         assert "workflow_dispatch:" not in trigger
         assert "pull_request:" not in trigger
         assert "permissions:\n  contents: read" in workflow
@@ -178,4 +189,4 @@ def test_v2_push_entries_are_single_branch_and_do_not_duplicate_old_branch_runs(
         ".github/workflows/phase1-baseline-qualification.yml",
         ".github/workflows/ci-push.yml",
     ):
-        assert branch not in (ROOT / path).read_text()
+        assert all(branch not in (ROOT / path).read_text() for branch in branches)

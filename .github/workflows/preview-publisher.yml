@@ -21,6 +21,7 @@ jobs:
       source_sha: ${{ steps.validate.outputs.source_sha }}
       branch_preview_run_id: ${{ steps.validate.outputs.branch_preview_run_id }}
       branch_qualification_run_id: ${{ steps.validate.outputs.branch_qualification_run_id }}
+      qualified_branch: ${{ steps.validate.outputs.qualified_branch }}
       branch_preview_workflow_id: ${{ steps.validate.outputs.branch_preview_workflow_id }}
       branch_qualification_workflow_id: ${{ steps.validate.outputs.branch_qualification_workflow_id }}
     steps:
@@ -35,7 +36,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           TAG_NAME: ${{ github.ref_name }}
-          BRANCH_NAME: codex/independent-analysis-camera-management
+          BRANCH_NAMES: codex/independent-analysis-camera-management codex/b2-r-reader-diagnostics
           EXPECTED_REPOSITORY: 404404/keystone
         run: |
           set -euo pipefail
@@ -43,44 +44,54 @@ jobs:
           [[ "$TAG_NAME" =~ ^preview-([0-9a-f]{40})$ ]]
           source_sha="${BASH_REMATCH[1]}"
           test "$(git rev-parse "refs/tags/$TAG_NAME^{commit}")" = "$source_sha"
-          git fetch --no-tags origin "refs/heads/$BRANCH_NAME:refs/remotes/origin/$BRANCH_NAME"
-          git merge-base --is-ancestor "$source_sha" "refs/remotes/origin/$BRANCH_NAME"
           evidence="$RUNNER_TEMP/branch-qualification"
           mkdir -p "$evidence"
 
           resolve_run() {
-            local prefix="$1" workflow_file="$2" required_job="$3"
+            local prefix="$1" workflow_file="$2" required_job="$3" branch_name="$4"
             local workflow_path=".github/workflows/$workflow_file"
             local workflow_json="$evidence/$prefix-workflow.json"
             local runs_json="$evidence/$prefix-runs.json"
             local jobs_json="$evidence/$prefix-jobs.json"
             local workflow_id run_id
 
-            gh api "repos/$REPOSITORY/actions/workflows/$workflow_file" > "$workflow_json"
+            gh api "repos/$REPOSITORY/actions/workflows/$workflow_file" > "$workflow_json" || return 1
             workflow_id="$(jq -er --arg path "$workflow_path" \
-              'select(.path == $path and .state == "active") | .id' "$workflow_json")"
+              'select(.path == $path and .state == "active") | .id' "$workflow_json")" || return 1
             gh api --method GET "repos/$REPOSITORY/actions/workflows/$workflow_id/runs" \
-              -f branch="$BRANCH_NAME" \
+              -f branch="$branch_name" \
               -f event=push \
               -f head_sha="$source_sha" \
-              -F per_page=100 > "$runs_json"
+              -F per_page=100 > "$runs_json" || return 1
             run_id="$(python scripts/verify_preview_qualification.py resolve-run \
               --workflow "$workflow_json" \
               --runs "$runs_json" \
               --workflow-path "$workflow_path" \
               --repository "$REPOSITORY" \
-              --branch "$BRANCH_NAME" \
-              --source-sha "$source_sha")"
-            gh api "repos/$REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100 > "$jobs_json"
+              --branch "$branch_name" \
+              --source-sha "$source_sha")" || return 1
+            gh api "repos/$REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100 > "$jobs_json" || return 1
             python scripts/verify_preview_qualification.py require-job \
-              --jobs "$jobs_json" --required-job "$required_job" --run-id "$run_id" >&2
+              --jobs "$jobs_json" --required-job "$required_job" --run-id "$run_id" >&2 || return 1
             printf '%s\t%s\n' "$workflow_id" "$run_id"
           }
 
-          preview_result="$(resolve_run preview preview-linux-amd64-push-v2.yml preview-qualification)"
+          read -r -a branch_names <<< "$BRANCH_NAMES"
+          selected_branch=""
+          preview_result=""
+          qualification_result=""
+          for branch_name in "${branch_names[@]}"; do
+            git fetch --no-tags origin "refs/heads/$branch_name:refs/remotes/origin/$branch_name" || continue
+            git merge-base --is-ancestor "$source_sha" "refs/remotes/origin/$branch_name" || continue
+            if preview_result="$(resolve_run preview preview-linux-amd64-push-v2.yml preview-qualification "$branch_name")" \
+              && qualification_result="$(resolve_run baseline baseline-push-v2.yml baseline-qualification "$branch_name")"; then
+              selected_branch="$branch_name"
+              break
+            fi
+          done
+          test -n "$selected_branch"
           preview_workflow_id="${preview_result%%$'\t'*}"
           preview_run_id="${preview_result#*$'\t'}"
-          qualification_result="$(resolve_run baseline baseline-push-v2.yml baseline-qualification)"
           qualification_workflow_id="${qualification_result%%$'\t'*}"
           qualification_run_id="${qualification_result#*$'\t'}"
 
@@ -105,10 +116,12 @@ jobs:
           echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
           echo "branch_preview_run_id=$preview_run_id" >> "$GITHUB_OUTPUT"
           echo "branch_qualification_run_id=$qualification_run_id" >> "$GITHUB_OUTPUT"
+          echo "qualified_branch=$selected_branch" >> "$GITHUB_OUTPUT"
           echo "branch_preview_workflow_id=$preview_workflow_id" >> "$GITHUB_OUTPUT"
           echo "branch_qualification_workflow_id=$qualification_workflow_id" >> "$GITHUB_OUTPUT"
           {
             printf 'Source commit: `%s`\n' "$source_sha"
+            printf 'Qualified development branch: `%s`\n' "$selected_branch"
             printf 'Branch Linux AMD64 V2 workflow: `%s` (`%s`)\n' \
               '.github/workflows/preview-linux-amd64-push-v2.yml' "$preview_workflow_id"
             printf 'Branch Linux AMD64 V2 run: `%s`\n' "$preview_run_id"

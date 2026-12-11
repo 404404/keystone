@@ -424,6 +424,18 @@ class LocalFlvSubscription:
         self.late_from_ms = 0
         self.late_until_ms = 0
 
+    @property
+    def queue_depth(self) -> int:
+        return self._queue.qsize()
+
+    @property
+    def queued_bytes(self) -> int:
+        return self._queued_bytes
+
+    @property
+    def queue_capacity(self) -> int:
+        return self._queue.maxsize
+
     def frame_timing(self, media_ms: float, now_mono: float) -> tuple[int, int] | None:
         """Return a decoded frame's FLV time and how long it waited to be decoded.
 

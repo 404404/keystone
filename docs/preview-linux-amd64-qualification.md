@@ -25,11 +25,11 @@ source SHA and requires all of these checks:
 - Baseline comparison against upstream main, with complete baseline/candidate Ruff and test
   results plus separate focused timer rerun results.
 
-The development branch uses three V2 push entries: `preview-linux-amd64-push-v2.yml`,
+The qualified development branches use three V2 push entries: `preview-linux-amd64-push-v2.yml`,
 `baseline-push-v2.yml`, and `ci-push-v2.yml`. They match only
-`codex/independent-analysis-camera-management` and call the existing reusable qualification
-workflows with the exact pushed SHA. The old entries remain for their prior branches and no
-longer duplicate runs for this development branch. The CI V2 entry uses
+`codex/independent-analysis-camera-management` and `codex/b2-r-reader-diagnostics`, and call the
+existing reusable qualification workflows with the exact pushed SHA. The old entries remain for
+their prior branches and do not duplicate V2 runs. The CI V2 entry uses
 `linux_amd64_preview: true`; its Linux AMD64 results do not qualify macOS or Linux ARM. Those
 platforms remain **not run / unqualified**, never pass. Cross-platform compatibility remains unqualified.
 
@@ -37,9 +37,10 @@ The Linux ARM matrix entry is not run by the Linux AMD64 Preview gate and remain
 
 ## Publisher rules
 
-The Publisher accepts only a `preview-<40-character-source-SHA>` tag on the development branch
-after successful runs from the exact V2 workflow paths, event, branch, repository, workflow IDs,
-and SHA. It requires the V2 gate jobs and verifies the baseline artifact records both exact
+The Publisher accepts only a `preview-<40-character-source-SHA>` tag when the source commit is an
+ancestor of one of the two qualified development branches and has successful runs from the exact
+V2 workflow paths, push event, repository, workflow IDs, selected branch, and SHA. It requires the
+V2 gate jobs and verifies the baseline artifact records both exact
 revisions and the complete comparison status/log set. It then reruns Linux AMD64 and baseline
 qualification for the tag's exact SHA. It refuses an existing `sha-<SHA>` package tag, builds
 only `linux/amd64`, and records the registry index digest, platform manifest digest, and local

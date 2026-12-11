@@ -23,7 +23,7 @@ import time
 import uuid
 import zlib
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from io import BytesIO
@@ -69,6 +69,7 @@ from .aiport_detector import (
 )
 from .aiport_flv import (
     FlvStreamRelay,
+    LocalFlvSubscription,
     VaapiTranscode,
     redact_credentials,
     redact_stream_urls,
@@ -140,6 +141,41 @@ def _analysis_reader_exit_reason(
     if returncode not in (None, 0):
         return "reader_process_exit_nonzero"
     return "reader_restarted" if frame_count else "reader_disconnected"
+
+
+def _analysis_reader_stderr_category(stderr: bytes | str) -> str:
+    """Return a bounded, credential-free category for FFmpeg stderr."""
+    text = stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else stderr
+    text = text.lower()
+    if not text.strip():
+        return "no_stderr"
+    if re.search(
+        r"\b401\b|unauthorized|authentication failed|authorization failed", text
+    ):
+        return "authentication_rejected"
+    if re.search(r"timed out|timeout", text):
+        return "network_timeout"
+    if re.search(
+        r"connection refused|connection reset|network is unreachable|no route to host", text
+    ):
+        return "network_connectivity"
+    if re.search(r"server returned [45]\d\d|method \w+ failed: [45]\d\d", text):
+        return "upstream_protocol_error"
+    if re.search(r"invalid data|error while decoding|decode error|corrupt input", text):
+        return "decode_error"
+    if re.search(r"end of file|input/output error|broken pipe", text):
+        return "stream_ended"
+    return "other"
+
+
+def _analysis_reader_exit_signal(returncode: int | None) -> int | None:
+    return -returncode if returncode is not None and returncode < 0 else None
+
+
+def _sampled_fps(samples: deque[float]) -> float | None:
+    if len(samples) < 2 or samples[-1] <= samples[0]:
+        return None
+    return round((len(samples) - 1) / (samples[-1] - samples[0]), 2)
 
 
 def _lookup_configured_camera_name(
@@ -343,6 +379,40 @@ class PairedCameraState:
     analysis_reader_first_frame_ms: float | None = None
     analysis_reader_last_exit_at: str | None = None
     analysis_reader_last_exit_code: int | None = None
+    analysis_reader_last_exit_generation: int | None = None
+    analysis_reader_last_exit_pid: int | None = None
+    analysis_reader_last_exit_signal: int | None = None
+    analysis_reader_last_exit_initiator: str | None = None
+    analysis_reader_last_run_seconds: float | None = None
+    analysis_reader_last_run_frames: int | None = None
+    analysis_reader_last_output_frame_age_at_stop_seconds: float | None = None
+    analysis_reader_last_stderr_category: str | None = None
+    analysis_reader_last_exception: str | None = None
+    analysis_reader_last_restart_at: str | None = None
+    analysis_reader_last_warning_mono: float | None = None
+    analysis_reader_last_exit_source: str | None = None
+    analysis_reader_last_cleanup_duration_ms: float | None = None
+    analysis_reader_last_cleanup_requested: bool | None = None
+    analysis_reader_last_reconnect_duration_ms: float | None = None
+    analysis_reader_last_reconnect_at: str | None = None
+    analysis_reader_last_unexpected_exit_mono: float = 0.0
+    analysis_reader_input_mode: str | None = None
+    analysis_reader_subscription: LocalFlvSubscription | None = field(default=None, repr=False)
+    analysis_reader_last_stdout_chunk_at: str | None = None
+    analysis_reader_last_stdout_chunk_mono: float = 0.0
+    analysis_reader_last_stdout_read_wait_ms: float | None = None
+    analysis_reader_last_stdout_chunk_bytes: int | None = None
+    analysis_reader_stdout_chunks: int = 0
+    analysis_reader_stdout_bytes_since_frame: int = 0
+    analysis_reader_pending_output_bytes: int = 0
+    analysis_reader_current_run_frames: int = 0
+    analysis_reader_current_output_frame_at: str | None = None
+    analysis_reader_current_output_frame_mono: float = 0.0
+    analysis_reader_current_frame_times: deque[float] = field(default_factory=deque, repr=False)
+    analysis_reader_loop_stage: str | None = None
+    analysis_reader_loop_stage_started_mono: float = 0.0
+    analysis_reader_current_operation: str | None = None
+    analysis_reader_stdout_wait_started_mono: float = 0.0
     analysis_reader_last_failure: str | None = None
     analysis_reader_queue_overflows: int = 0
     analysis_inference_times: deque[tuple[float, float]] = field(
@@ -3631,11 +3701,11 @@ class AiPortService:
         frame_times = cam.analysis_frame_times
         while frame_times and now - frame_times[0] > 60:
             frame_times.popleft()
-        observed_fps = (
-            round((len(frame_times) - 1) / (frame_times[-1] - frame_times[0]), 2)
-            if len(frame_times) > 1 and frame_times[-1] > frame_times[0]
-            else None
-        )
+        observed_fps = _sampled_fps(frame_times)
+        reader_frame_times = cam.analysis_reader_current_frame_times
+        while reader_frame_times and now - reader_frame_times[0] > 60:
+            reader_frame_times.popleft()
+        reader_fps = _sampled_fps(reader_frame_times)
         target_fps = self._effective_analysis_fps(cam)
         frame_stale_after = max(10.0, min(45.0, 3.0 / max(target_fps, 0.1)))
         frame_fresh = frame_age is not None and frame_age <= frame_stale_after
@@ -3645,6 +3715,72 @@ class AiPortService:
             and sample_span >= max(10.0, 3.0 / max(target_fps, 0.1))
             and observed_fps < target_fps * 0.75
         )
+        reader_output_frame_age = (
+            max(0.0, now - cam.analysis_reader_current_output_frame_mono)
+            if cam.analysis_reader_current_output_frame_mono > 0
+            else None
+        )
+        reader_stdout_chunk_age = (
+            max(0.0, now - cam.analysis_reader_last_stdout_chunk_mono)
+            if cam.analysis_reader_last_stdout_chunk_mono > 0
+            else None
+        )
+        reader_output_wait = (
+            max(0.0, now - cam.analysis_reader_stdout_wait_started_mono)
+            if cam.analysis_reader_stdout_wait_started_mono > 0
+            else None
+        )
+        reader_stage_age = (
+            max(0.0, now - cam.analysis_reader_loop_stage_started_mono)
+            if cam.analysis_reader_loop_stage_started_mono > 0
+            else None
+        )
+        local_subscription = cam.analysis_reader_subscription
+        source_tag_age = (
+            max(0.0, now - local_subscription.live_mono)
+            if local_subscription is not None and local_subscription.live and local_subscription.live_mono > 0
+            else None
+        )
+        if not process_alive:
+            reader_output_condition = "process_not_running"
+        elif not task_running:
+            reader_output_condition = "task_not_running"
+        elif cam.analysis_reader_current_run_frames == 0:
+            reader_output_condition = (
+                "waiting_for_first_frame_timeout"
+                if cam.analysis_reader_started_mono > 0
+                and now - cam.analysis_reader_started_mono >= 30.0
+                else "waiting_for_first_frame"
+            )
+        elif reader_output_frame_age is not None and reader_output_frame_age > frame_stale_after:
+            if cam.analysis_reader_loop_stage == "inference":
+                reader_output_condition = "frame_consumer_inference_busy"
+            elif cam.analysis_reader_loop_stage == "processing_frame":
+                reader_output_condition = "frame_processing_slow"
+            elif local_subscription is not None and (
+                local_subscription.overflowed
+                or local_subscription.queue_depth >= local_subscription.queue_capacity
+            ):
+                reader_output_condition = "relay_decoder_backpressure"
+            elif local_subscription is not None and not local_subscription.live:
+                reader_output_condition = "relay_live_video_not_observed"
+            elif local_subscription is not None and source_tag_age is not None and source_tag_age > frame_stale_after:
+                reader_output_condition = "relay_video_input_stale"
+            elif cam.analysis_reader_loop_stage == "waiting_for_stdout":
+                if (
+                    cam.analysis_reader_stdout_bytes_since_frame > 0
+                    and reader_stdout_chunk_age is not None
+                    and reader_stdout_chunk_age <= frame_stale_after
+                ):
+                    reader_output_condition = "ffmpeg_output_incomplete_frame"
+                elif reader_output_wait is not None and reader_output_wait >= 30.0:
+                    reader_output_condition = "ffmpeg_stdout_wait_timeout"
+                else:
+                    reader_output_condition = "ffmpeg_output_frame_stale"
+            else:
+                reader_output_condition = "ffmpeg_output_frame_stale"
+        else:
+            reader_output_condition = "output_recent"
         if cam.analysis_blocked:
             health_status = "failed" if cam.analysis_failure else "revalidating"
         elif task_running and process_alive and not frame_fresh:
@@ -3828,14 +3964,70 @@ class AiPortService:
             "readerRunning": process_alive,
             "readerProcessAlive": process_alive,
             "readerTaskRunning": task_running,
-            "readerPid": process.pid if process_alive else None,
+            "readerPid": getattr(process, "pid", None) if process_alive else None,
             "readerGeneration": cam.analysis_reader_generation,
             "readerStartedAt": cam.analysis_reader_started_at,
+            "readerLastRestartAt": cam.analysis_reader_last_restart_at,
             "readerLastExitAt": cam.analysis_reader_last_exit_at,
             "readerLastExitCode": cam.analysis_reader_last_exit_code,
+            "readerLastExitGeneration": cam.analysis_reader_last_exit_generation,
+            "readerLastExitPid": cam.analysis_reader_last_exit_pid,
+            "readerLastExitSignal": cam.analysis_reader_last_exit_signal,
+            "readerLastExitInitiator": cam.analysis_reader_last_exit_initiator,
+            "readerLastExitSource": cam.analysis_reader_last_exit_source,
+            "readerLastCleanupRequested": cam.analysis_reader_last_cleanup_requested,
+            "readerLastCleanupDurationMs": cam.analysis_reader_last_cleanup_duration_ms,
+            "readerLastReconnectDurationMs": cam.analysis_reader_last_reconnect_duration_ms,
+            "readerLastReconnectAt": cam.analysis_reader_last_reconnect_at,
+            "readerRecoveryWaitSeconds": (
+                round(max(0.0, now - cam.analysis_reader_last_unexpected_exit_mono), 2)
+                if cam.analysis_reader_last_unexpected_exit_mono > 0
+                else None
+            ),
+            "readerLastRunSeconds": cam.analysis_reader_last_run_seconds,
+            "readerLastRunFrames": cam.analysis_reader_last_run_frames,
+            "readerLastOutputFrameAgeAtStopSeconds": (
+                cam.analysis_reader_last_output_frame_age_at_stop_seconds
+            ),
+            "readerLastStderrCategory": cam.analysis_reader_last_stderr_category,
+            "readerLastException": cam.analysis_reader_last_exception,
             "readerLastFailure": cam.analysis_reader_last_failure,
             "readerFirstFrameLatencyMs": cam.analysis_reader_first_frame_ms,
             "readerLastFrameAgeSeconds": round(frame_age, 2) if frame_age is not None else None,
+            "readerCurrentGenerationFrameCount": cam.analysis_reader_current_run_frames,
+            "readerCurrentGenerationFps": reader_fps,
+            "readerOutputFrameAt": cam.analysis_reader_current_output_frame_at,
+            "readerOutputFrameAgeSeconds": (
+                round(reader_output_frame_age, 2) if reader_output_frame_age is not None else None
+            ),
+            "readerOutputCondition": reader_output_condition,
+            "readerLoopStage": cam.analysis_reader_loop_stage,
+            "readerLoopStageAgeSeconds": round(reader_stage_age, 2) if reader_stage_age is not None else None,
+            "readerActiveOperation": cam.analysis_reader_current_operation,
+            "readerProcessingDurationMs": (
+                round(reader_stage_age * 1000, 2)
+                if reader_stage_age is not None
+                and cam.analysis_reader_loop_stage in {"inference", "processing_frame"}
+                else None
+            ),
+            "readerStdoutChunkAgeSeconds": (
+                round(reader_stdout_chunk_age, 2) if reader_stdout_chunk_age is not None else None
+            ),
+            "readerStdoutChunkAt": cam.analysis_reader_last_stdout_chunk_at,
+            "readerStdoutReadWaitSeconds": (
+                round(reader_output_wait, 2) if reader_output_wait is not None else None
+            ),
+            "readerStdoutLastReadWaitMs": cam.analysis_reader_last_stdout_read_wait_ms,
+            "readerStdoutLastChunkBytes": cam.analysis_reader_last_stdout_chunk_bytes,
+            "readerStdoutChunkCount": cam.analysis_reader_stdout_chunks,
+            "readerStdoutBytesSinceFrame": cam.analysis_reader_stdout_bytes_since_frame,
+            "readerPendingOutputBytes": cam.analysis_reader_pending_output_bytes,
+            "readerInputMode": cam.analysis_reader_input_mode,
+            "readerInputPacketVisibility": self._reader_input_packet_visibility(cam),
+            "readerSourceVideoTagAgeSeconds": round(source_tag_age, 2) if source_tag_age is not None else None,
+            "readerRelayQueueDepth": local_subscription.queue_depth if local_subscription else None,
+            "readerRelayQueueBytes": local_subscription.queued_bytes if local_subscription else None,
+            "readerRelayQueueCapacity": local_subscription.queue_capacity if local_subscription else None,
             "readerRestarts": cam.analysis_reader_restarts,
             "analysisInputRelayRestarts": cam.analysis_relay_restarts + (relay.restarts if relay else 0),
             "protectRelayRestarts": cam.relay.restarts if cam.relay else 0,
@@ -3881,6 +4073,10 @@ class AiPortService:
             "friendlyNameOverride": cam.friendly_name_override,
             "analysisFpsObserved": observed_fps,
             "analysisFpsWindowSeconds": 60,
+            "analysisFpsWindowSampleCount": len(frame_times),
+            "analysisFpsWindowSpanSeconds": round(sample_span, 2),
+            "analysisFpsDegradedThreshold": round(target_fps * 0.75, 2),
+            "analysisFrameStaleThresholdSeconds": round(frame_stale_after, 2),
             "inferenceFpsObserved": inference_fps,
             "inferenceCount": cam.analysis_inference_runs,
             "inferenceFailures": cam.analysis_inference_failures,
@@ -3909,6 +4105,14 @@ class AiPortService:
             "streamMismatch": any(mismatch_fields.values()) if mismatch_fields else None,
             "streamMismatchFields": mismatch_fields or None,
         }
+
+    @staticmethod
+    def _reader_input_packet_visibility(cam: PairedCameraState) -> str | None:
+        if cam.analysis_reader_input_mode == "direct_rtsp":
+            return "not_exposed_by_ffmpeg_pipe"
+        if cam.analysis_reader_input_mode == "shared_flv":
+            return "relay_video_tags_observed"
+        return None
 
     @staticmethod
     def _analysis_profile_id(
@@ -4902,7 +5106,8 @@ class AiPortService:
             return None  # every visible person already has a sharp frontal face this event
         cam.last_face_scan = now_mono
         try:
-            faces = await asyncio.to_thread(recognizer.detect_faces_in_frame, frame, regions)
+            async with self._reader_operation(cam, "face"):
+                faces = await asyncio.to_thread(recognizer.detect_faces_in_frame, frame, regions)
         except Exception as exc:
             LOG.debug("AI Port face scan failed for %s: %s", cam.device_id, exc)
             return None
@@ -4994,14 +5199,15 @@ class AiPortService:
                 if cam.analysis_mode == "profile" and cam.analysis_profile_token
                 else "follow_protect_paired"
             )
-            observations = await provider.observe(
-                frame,
-                camera_id=cam.device_id,
-                profile_identity=profile_identity,
-                timestamp_ms=wall_ms,
-                vehicle_regions=[box for _, box in candidates] or None,
-                vehicle_tracker_ids=[tid for tid, _ in candidates] or None,
-            )
+            async with self._reader_operation(cam, "lpr"):
+                observations = await provider.observe(
+                    frame,
+                    camera_id=cam.device_id,
+                    profile_identity=profile_identity,
+                    timestamp_ms=wall_ms,
+                    vehicle_regions=[box for _, box in candidates] or None,
+                    vehicle_tracker_ids=[tid for tid, _ in candidates] or None,
+                )
             plates = [
                 observation.native_detection
                 for observation in observations
@@ -5123,9 +5329,10 @@ class AiPortService:
         infer_started = time.monotonic()
         cam.package_inference_attempts += 1
         try:
-            verified = await self.package_detector.detect(
-                frame, filter_fn=cam.tracker.matches_zone
-            )
+            async with self._reader_operation(cam, "package"):
+                verified = await self.package_detector.detect(
+                    frame, filter_fn=cam.tracker.matches_zone
+                )
         except Exception as exc:
             infer_finished = time.monotonic()
             cam.package_inference_last_ms = round((infer_finished - infer_started) * 1000, 2)
@@ -5210,6 +5417,23 @@ class AiPortService:
             if self._active_detections == 0:
                 self._detection_idle.set()
 
+    @contextlib.asynccontextmanager
+    async def _reader_operation(self, cam: PairedCameraState, operation: str) -> AsyncIterator[None]:
+        """Expose an in-flight frame consumer operation without changing its scheduling."""
+        process = cam.analysis_reader_process
+        active = process is not None and process.returncode is None
+        if active:
+            cam.analysis_reader_loop_stage = "inference"
+            cam.analysis_reader_loop_stage_started_mono = time.monotonic()
+            cam.analysis_reader_current_operation = operation
+        try:
+            yield
+        finally:
+            if active and cam.analysis_reader_process is process:
+                cam.analysis_reader_current_operation = None
+                cam.analysis_reader_loop_stage = "processing_frame"
+                cam.analysis_reader_loop_stage_started_mono = time.monotonic()
+
     async def wait_for_detection_idle(self) -> None:
         while self._active_detections:
             await self._detection_idle.wait()
@@ -5219,7 +5443,8 @@ class AiPortService:
     ) -> list[Detection]:
         started = time.monotonic()
         try:
-            detections = await self.detector.detect(frame)
+            async with self._reader_operation(cam, "yolox"):
+                detections = await self.detector.detect(frame)
         except Exception:
             cam.analysis_inference_failures += 1
             raise
@@ -5311,6 +5536,11 @@ class AiPortService:
             network_timeout = False
             rc = None
             reader_failure_code: str | None = None
+            exit_initiator: str | None = None
+            reader_generation: int | None = None
+            exception_class: str | None = None
+            stderr_tail = b""
+            last_output_frame_mono: float | None = None
             read_started_at = None
             try:
                 if snapshot_width:
@@ -5355,12 +5585,31 @@ class AiPortService:
                     ),
                     **({"pass_fds": pass_fds} if pass_fds else {}),
                 )
-                if cam.analysis_reader_generation:
+                previous_generation = cam.analysis_reader_generation
+                if previous_generation:
                     cam.analysis_reader_restarts += 1
                 cam.analysis_reader_generation += 1
+                reader_generation = cam.analysis_reader_generation
                 cam.analysis_reader_process = proc
                 cam.analysis_reader_started_at = datetime.now(UTC).isoformat()
                 cam.analysis_reader_started_mono = time.monotonic()
+                cam.analysis_reader_input_mode = "shared_flv" if local is not None else "direct_rtsp"
+                cam.analysis_reader_subscription = local
+                cam.analysis_reader_loop_stage = "starting"
+                cam.analysis_reader_loop_stage_started_mono = cam.analysis_reader_started_mono
+                cam.analysis_reader_current_operation = None
+                cam.analysis_reader_stdout_wait_started_mono = 0.0
+                cam.analysis_reader_current_run_frames = 0
+                cam.analysis_reader_current_output_frame_at = None
+                cam.analysis_reader_current_output_frame_mono = 0.0
+                cam.analysis_reader_current_frame_times.clear()
+                cam.analysis_reader_stdout_chunks = 0
+                cam.analysis_reader_stdout_bytes_since_frame = 0
+                cam.analysis_reader_pending_output_bytes = 0
+                cam.analysis_reader_last_stdout_chunk_at = None
+                cam.analysis_reader_last_stdout_chunk_mono = 0.0
+                if previous_generation:
+                    cam.analysis_reader_last_restart_at = cam.analysis_reader_started_at
                 cam.analysis_reader_first_frame_ms = None
                 cam.analysis_output_resolution = None
                 cam.analysis_output_measured_at = None
@@ -5388,15 +5637,30 @@ class AiPortService:
                 run_timeline_start_ms = cam.analyzer_timeline_ms
 
                 while self._cameras.get(cam.device_id) is cam:
+                    cam.analysis_reader_loop_stage = "waiting_for_stdout"
+                    cam.analysis_reader_loop_stage_started_mono = time.monotonic()
                     read_started_at = time.monotonic()
+                    cam.analysis_reader_stdout_wait_started_mono = read_started_at
                     chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=30.0)
                     if not chunk:
+                        exit_initiator = "ffmpeg_stdout_eof"
                         rc = await asyncio.wait_for(proc.wait(), timeout=2.0)
                         break
-                    read_wait_ms += (time.monotonic() - read_started_at) * 1000
+                    chunk_read_wait_ms = (time.monotonic() - read_started_at) * 1000
+                    read_wait_ms += chunk_read_wait_ms
                     read_started_at = None
+                    chunk_mono = time.monotonic()
+                    cam.analysis_reader_stdout_wait_started_mono = 0.0
+                    cam.analysis_reader_last_stdout_chunk_at = datetime.now(UTC).isoformat()
+                    cam.analysis_reader_last_stdout_chunk_mono = chunk_mono
+                    cam.analysis_reader_last_stdout_read_wait_ms = round(chunk_read_wait_ms, 2)
+                    cam.analysis_reader_last_stdout_chunk_bytes = len(chunk)
+                    cam.analysis_reader_stdout_chunks += 1
+                    cam.analysis_reader_stdout_bytes_since_frame += len(chunk)
                     buf.extend(chunk)
                     for frame in iter_jpeg_frames(buf):
+                        cam.analysis_reader_loop_stage = "processing_frame"
+                        cam.analysis_reader_loop_stage_started_mono = time.monotonic()
                         if frames_this_run == 0:
                             cam.analysis_reader_first_frame_ms = round(
                                 max(0.0, (time.monotonic() - cam.analysis_reader_started_mono) * 1000),
@@ -5420,8 +5684,28 @@ class AiPortService:
                             except (OSError, ValueError):
                                 pass
                         cam.analysis_frame_times.append(now_mono := time.monotonic())
+                        cam.analysis_reader_current_frame_times.append(now_mono)
+                        while (
+                            cam.analysis_reader_current_frame_times
+                            and now_mono - cam.analysis_reader_current_frame_times[0] > 60
+                        ):
+                            cam.analysis_reader_current_frame_times.popleft()
                         while cam.analysis_frame_times and now_mono - cam.analysis_frame_times[0] > 60:
                             cam.analysis_frame_times.popleft()
+                        last_output_frame_mono = now_mono
+                        cam.analysis_reader_current_run_frames = frames_this_run
+                        frame_observed_at = datetime.now(UTC).isoformat()
+                        cam.analysis_reader_current_output_frame_at = frame_observed_at
+                        cam.analysis_reader_current_output_frame_mono = now_mono
+                        cam.analysis_reader_stdout_bytes_since_frame = 0
+                        if cam.analysis_reader_last_unexpected_exit_mono:
+                            cam.analysis_reader_last_reconnect_duration_ms = round(
+                                max(0.0, now_mono - cam.analysis_reader_last_unexpected_exit_mono)
+                                * 1000,
+                                2,
+                            )
+                            cam.analysis_reader_last_reconnect_at = frame_observed_at
+                            cam.analysis_reader_last_unexpected_exit_mono = 0.0
                         if snapshot_frames is not None:
                             snapshot_frames.advance(frames_this_run)
                         backoff = 1.0
@@ -5577,61 +5861,122 @@ class AiPortService:
                                 tracked_wall_ms = cam.tracker.last_frame_wall_ms
                                 assert tracked_wall_ms is not None
                                 await self._run_lpr(cam, frame, tracked_wall_ms)
+                    cam.analysis_reader_pending_output_bytes = len(buf)
             except asyncio.CancelledError:
+                exit_initiator = "task_cancelled"
                 raise
             except Exception as exc:
                 failure = str(exc)
+                exception_class = type(exc).__name__
                 network_timeout = isinstance(exc, (TimeoutError, ConnectionError))
                 reader_failure_code = (
                     "reader_start_failed" if proc is None
                     else "reader_read_timeout" if network_timeout
                     else "reader_interrupted"
                 )
+                exit_initiator = reader_failure_code
                 if camera_clock is not None and frames_this_run == 0:
                     details = type(exc).__name__
                 else:
-                    details = redact_credentials(failure) or type(exc).__name__
+                    details = redact_stream_urls(
+                        redact_credentials(failure), stream_url=analysis_url
+                    ) or type(exc).__name__
                 LOG.warning(
-                    "AI Port analyzer for %s interrupted (%s)", cam.device_id, details
+                    "AI Port analyzer for camSuffix=%s interrupted (%s)",
+                    cam.device_id[-4:],
+                    details,
                 )
             finally:
                 if frames_this_run:
                     cam.analyzer_disconnected_at = (
                         read_started_at if read_started_at is not None else time.monotonic()
                     )
+                if read_started_at is not None:
+                    cam.analysis_reader_last_stdout_read_wait_ms = round(
+                        max(0.0, time.monotonic() - read_started_at) * 1000,
+                        2,
+                    )
+                cam.analysis_reader_stdout_wait_started_mono = 0.0
                 cam.hwaccel_backend = None
                 if local is not None:
                     local.close()
                 for fd in probe_fds:
                     os.close(fd)
+                current_task = asyncio.current_task()
+                cancelled = bool(current_task and current_task.cancelling())
+                still_current = self._cameras.get(cam.device_id) is cam
+                same_generation = cam.analysis_generation == task_generation
+                if cancelled:
+                    exit_initiator = "task_cancelled"
+                elif not still_current:
+                    exit_initiator = "pairing_removed"
+                elif cam.stopping_pipelines:
+                    exit_initiator = "pipeline_stop"
+                elif not same_generation:
+                    exit_initiator = "analysis_generation_changed"
+                elif exit_initiator is None:
+                    exit_initiator = "reader_process_exit"
+                run_seconds = (
+                    max(0.0, time.monotonic() - cam.analysis_reader_started_mono)
+                    if proc is not None
+                    else 0.0
+                )
+                last_output_frame_age_at_stop = (
+                    max(0.0, time.monotonic() - last_output_frame_mono)
+                    if last_output_frame_mono is not None
+                    else None
+                )
+                cam.analysis_reader_loop_stage = "cleaning_up"
+                cam.analysis_reader_loop_stage_started_mono = time.monotonic()
+                cam.analysis_reader_current_operation = None
+                cleanup_requested = bool(proc is not None and proc.returncode is None)
+                cleanup_started_mono = time.monotonic()
                 await terminate_process(proc)
+                cleanup_duration_ms = round((time.monotonic() - cleanup_started_mono) * 1000, 2)
+                unexpected_exit = (
+                    not cancelled
+                    and still_current
+                    and not cam.stopping_pipelines
+                    and same_generation
+                )
+                owns_reader = cam.analysis_reader_process is proc
+                exit_code = proc.returncode if proc is not None else None
+                exit_signal = _analysis_reader_exit_signal(exit_code)
+                if owns_reader and proc is not None:
+                    cam.analysis_reader_last_exit_source = (
+                        "supervisor_requested_termination"
+                        if cleanup_requested
+                        else "process_exited_before_cleanup"
+                    )
+                    cam.analysis_reader_last_cleanup_requested = cleanup_requested
+                    cam.analysis_reader_last_cleanup_duration_ms = cleanup_duration_ms
+                    cam.analysis_reader_last_exit_initiator = exit_initiator
+                    cam.analysis_reader_last_exit_generation = reader_generation
+                    cam.analysis_reader_last_exit_pid = getattr(proc, "pid", None)
+                    cam.analysis_reader_last_exit_signal = exit_signal
+                    cam.analysis_reader_last_run_seconds = round(run_seconds, 2)
+                    cam.analysis_reader_last_run_frames = frames_this_run
+                    cam.analysis_reader_last_output_frame_age_at_stop_seconds = (
+                        round(last_output_frame_age_at_stop, 2)
+                        if last_output_frame_age_at_stop is not None
+                        else None
+                    )
+                    cam.analysis_reader_last_exception = exception_class
                 if cam.analysis_reader_process is proc and proc is not None:
                     cam.analysis_reader_process = None
                     cam.analysis_reader_last_exit_at = datetime.now(UTC).isoformat()
-                    cam.analysis_reader_last_exit_code = proc.returncode
-                    current_task = asyncio.current_task()
-                    cancelled = bool(current_task and current_task.cancelling())
-                    if (
-                        not cancelled
-                        and self._cameras.get(cam.device_id) is cam
-                        and not cam.stopping_pipelines
-                        and cam.analysis_generation == task_generation
-                    ):
+                    cam.analysis_reader_last_exit_code = exit_code
+                    if unexpected_exit:
+                        cam.analysis_reader_last_unexpected_exit_mono = time.monotonic()
                         cam.analysis_reader_last_failure = _analysis_reader_exit_reason(
                             proc.returncode,
                             frames_this_run,
                             reader_failure_code,
                         )
                         cam.analysis_status = "reconnecting"
-                elif proc is None:
-                    current_task = asyncio.current_task()
-                    cancelled = bool(current_task and current_task.cancelling())
-                    if (
-                        not cancelled
-                        and self._cameras.get(cam.device_id) is cam
-                        and not cam.stopping_pipelines
-                        and cam.analysis_generation == task_generation
-                    ):
+                elif proc is None and owns_reader:
+                    if unexpected_exit:
+                        cam.analysis_reader_last_unexpected_exit_mono = time.monotonic()
                         cam.analysis_reader_last_failure = _analysis_reader_exit_reason(
                             None, frames_this_run, reader_failure_code or "reader_start_failed"
                         )
@@ -5648,9 +5993,38 @@ class AiPortService:
                 elif probe_read is not None:
                     probe_read.close()
                 if stderr_task is not None:
-                    tail = await stderr_task
-                    failure += " " + tail.decode(errors="replace")
-
+                    stderr_tail = await stderr_task
+                    failure += " " + stderr_tail.decode(errors="replace")
+                stderr_category = _analysis_reader_stderr_category(stderr_tail or failure)
+                if owns_reader and proc is not None:
+                    cam.analysis_reader_last_stderr_category = stderr_category
+                if cam.analysis_reader_subscription is local:
+                    cam.analysis_reader_subscription = None
+                if cam.analysis_reader_process is None:
+                    cam.analysis_reader_loop_stage = "reconnecting" if unexpected_exit else "stopped"
+                    cam.analysis_reader_loop_stage_started_mono = time.monotonic()
+                warning_now = time.monotonic()
+                last_warning = cam.analysis_reader_last_warning_mono
+                if unexpected_exit and owns_reader and (
+                    last_warning is None or warning_now - last_warning >= 30.0
+                ):
+                    cam.analysis_reader_last_warning_mono = warning_now
+                    LOG.warning(
+                        "AI Port analyzer reader %s camSuffix=%s pid=%s generation=%s initiator=%s "
+                        "exitCode=%s exitSignal=%s runSeconds=%.2f frames=%s stderrCategory=%s "
+                        "exception=%s",
+                        "exited" if proc is not None else "start_failed",
+                        cam.device_id[-4:],
+                        getattr(proc, "pid", None) if proc is not None else None,
+                        reader_generation,
+                        exit_initiator,
+                        exit_code,
+                        exit_signal,
+                        run_seconds,
+                        frames_this_run,
+                        stderr_category,
+                        exception_class,
+                    )
             if self._cameras.get(cam.device_id) is not cam:
                 break
             if frames_this_run == 0:

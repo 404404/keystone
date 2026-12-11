@@ -340,9 +340,42 @@ export interface AnalysisStreamStatus {
   readerStartedAt?: string | null
   readerLastExitAt?: string | null
   readerLastExitCode?: number | null
+  readerLastExitSource?: string | null
+  readerLastExitInitiator?: string | null
+  readerLastExitSignal?: number | null
+  readerLastCleanupRequested?: boolean | null
+  readerLastCleanupDurationMs?: number | null
+  readerLastReconnectDurationMs?: number | null
+  readerLastReconnectAt?: string | null
+  readerRecoveryWaitSeconds?: number | null
+  readerLastRunSeconds?: number | null
+  readerLastRunFrames?: number | null
   readerLastFailure?: string | null
   readerFirstFrameLatencyMs?: number | null
   readerLastFrameAgeSeconds?: number | null
+  readerCurrentGenerationFrameCount?: number
+  readerCurrentGenerationFps?: number | null
+  readerOutputFrameAt?: string | null
+  readerOutputFrameAgeSeconds?: number | null
+  readerOutputCondition?: string | null
+  readerLoopStage?: string | null
+  readerLoopStageAgeSeconds?: number | null
+  readerActiveOperation?: string | null
+  readerProcessingDurationMs?: number | null
+  readerStdoutChunkAgeSeconds?: number | null
+  readerStdoutChunkAt?: string | null
+  readerStdoutReadWaitSeconds?: number | null
+  readerStdoutLastReadWaitMs?: number | null
+  readerStdoutLastChunkBytes?: number | null
+  readerStdoutChunkCount?: number
+  readerStdoutBytesSinceFrame?: number
+  readerPendingOutputBytes?: number
+  readerInputMode?: string | null
+  readerInputPacketVisibility?: string | null
+  readerSourceVideoTagAgeSeconds?: number | null
+  readerRelayQueueDepth?: number | null
+  readerRelayQueueBytes?: number | null
+  readerRelayQueueCapacity?: number | null
   readerRestarts?: number
   analysisInputRelayRestarts?: number
   protectRelayRestarts?: number
@@ -394,6 +427,10 @@ export interface AnalysisStreamStatus {
   analysisFpsTarget?: number | null
   analysisFpsObserved?: number | null
   analysisFpsWindowSeconds?: number
+  analysisFpsWindowSampleCount?: number
+  analysisFpsWindowSpanSeconds?: number
+  analysisFpsDegradedThreshold?: number
+  analysisFrameStaleThresholdSeconds?: number
   inferenceFpsObserved?: number | null
   inferenceCount?: number
   inferenceFailures?: number

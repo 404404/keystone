@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - codex/independent-analysis-camera-management
+      - codex/b2-r-reader-diagnostics
 
 permissions:
   contents: read
