@@ -75,7 +75,7 @@ jobs:
               --repository "$REPOSITORY" \
               --branch "$branch_name" \
               --source-sha "$source_sha")" || return 1
-            if ! gh api "repos/$REPOSITORY/actions/runs/$run_id/jobs" \
+            if ! gh api --method GET "repos/$REPOSITORY/actions/runs/$run_id/jobs" \
               -F per_page=100 > "$jobs_json"; then
               echo "::error::Actions qualification job-results lookup failed" >&2
               return 1
