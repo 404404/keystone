@@ -76,6 +76,15 @@ from .aiport_flv import (
     terminate_process,
 )
 from .aiport_package import DFinePackageDetector, PackageCameraState
+from .aiport_pipeline import (
+    FRAME_PROCESS_COMPLETED,
+    FRAME_PROCESS_EXPIRED,
+    FRAME_PROCESS_GENERATION_INVALIDATED,
+    AnalysisFrame,
+    BoundedAnalysisFrameBuffer,
+    analysis_frame_is_fresh,
+    bound_jpeg_buffer,
+)
 from .aiport_profile_probe import (
     ProfileRefreshCoolingDown,
     probe_paired_relay,
@@ -308,6 +317,8 @@ class PairedCameraState:
     latest_frame: bytes = b""
     latest_frame_at: float = 0.0  # monotonic seconds when the analyzer stored latest_frame
     snapshot_frames: AnalyzerSnapshotFrames | None = None  # running analyzer's snapshot_max_width output
+    analysis_snapshot_dropped_oversize: int = 0
+    analysis_snapshot_dropped_for_limit: int = 0
     snapshot_tasks: set[asyncio.Task[bytes | None]] = field(default_factory=set)
     stopping_pipelines: bool = False
     events_emitted: int = 0
@@ -408,7 +419,29 @@ class PairedCameraState:
     analysis_reader_current_run_frames: int = 0
     analysis_reader_current_output_frame_at: str | None = None
     analysis_reader_current_output_frame_mono: float = 0.0
-    analysis_reader_current_frame_times: deque[float] = field(default_factory=deque, repr=False)
+    analysis_reader_current_frame_times: deque[float] = field(
+        default_factory=lambda: deque(maxlen=ANALYZER_FPS_SAMPLE_LIMIT), repr=False
+    )
+    analysis_frame_buffer: BoundedAnalysisFrameBuffer | None = field(default=None, repr=False)
+    analysis_consumer_stage: str | None = None
+    analysis_consumer_stage_started_mono: float = 0.0
+    analysis_consumer_active_sequence: int | None = None
+    analysis_consumer_active_started_mono: float = 0.0
+    analysis_consumer_active_frame_received_mono: float = 0.0
+    analysis_consumer_last_completed_mono: float = 0.0
+    analysis_consumer_last_frame_age_ms: float | None = None
+    analysis_consumer_last_processing_ms: float | None = None
+    analysis_consumer_frame_times: deque[float] = field(
+        default_factory=lambda: deque(maxlen=ANALYZER_FPS_SAMPLE_LIMIT), repr=False
+    )
+    analysis_consumer_queue_waits_ms: deque[tuple[float, float]] = field(
+        default_factory=lambda: deque(maxlen=512), repr=False
+    )
+    analysis_consumer_processing_ms: deque[tuple[float, float]] = field(
+        default_factory=lambda: deque(maxlen=512), repr=False
+    )
+    analysis_pipeline_last_drop_mono: float = 0.0
+    analysis_consumer_last_error: str | None = None
     analysis_reader_loop_stage: str | None = None
     analysis_reader_loop_stage_started_mono: float = 0.0
     analysis_reader_current_operation: str | None = None
@@ -436,7 +469,9 @@ class PairedCameraState:
     lpr_inference_last_ms: float | None = None
     analysis_fallback_count: int = 0
     analysis_last_switch: str | None = None
-    analysis_frame_times: deque[float] = field(default_factory=deque, repr=False)
+    analysis_frame_times: deque[float] = field(
+        default_factory=lambda: deque(maxlen=ANALYZER_FPS_SAMPLE_LIMIT), repr=False
+    )
 
     def record_analyzer_lag(self, lag_ms: int, now: float) -> None:
         lags = self.analyzer_lags
@@ -461,6 +496,8 @@ ANALYSIS_SWITCH_READY_TIMEOUT_S = 15.0
 # The dashboard reports the longest analysis delay of this window.
 ANALYZER_LAG_WINDOW_S = 300.0
 ANALYZER_OVERFLOW_WARN_INTERVAL_S = 600.0
+# Covers 60 seconds at the supported 30 FPS ceiling; remains hard-bounded above that.
+ANALYZER_FPS_SAMPLE_LIMIT = 2048
 SOURCE_SNAPSHOT_TIMEOUT_S = 8.0
 # The session has no read timeout and heartbeats start only after the upgrade, so bound the handshake.
 WS_HANDSHAKE_TIMEOUT_S = 30.0
@@ -686,21 +723,38 @@ class AnalyzerSnapshotFrames:
     """Snapshot-resolution JPEGs from the analyzer's second ffmpeg output, paired by frame order.
 
     ffmpeg splits each sampled frame into both outputs, so the Nth JPEG here is the Nth detector
-    frame. Frames stay until the analyzer moves past them (``advance``); ffmpeg blocks on the
-    detector pipe, which bounds how many can pile up.
+    frame. Only a small cache is retained; the analyzer identifies frames that are in flight or
+    waiting in its bounded queue.
     """
+
+    MAX_FRAMES = 4
+    MAX_BYTES = 8 * 1024 * 1024
 
     def __init__(self) -> None:
         read_fd, self.write_fd = os.pipe()
         self._read_file = os.fdopen(read_fd, "rb", buffering=0)
         self._frames: dict[int, bytes] = {}
         self.latest = b""  # newest complete JPEG, kept after advance() drops it
+        self._latest_sequence = 0
+        self._bytes = 0
+        self._needed: set[int] = set()
+        self._active_sequence: int | None = None
+        self.dropped_oversize = 0
+        self.dropped_for_limit = 0
         self._count = 0
         self._next = 1  # oldest detector frame the analyzer may still ask for
         self._done = False
         self._arrived = asyncio.Event()
         self._transport: asyncio.ReadTransport | None = None
         self._task: asyncio.Task[None] | None = None
+
+    @property
+    def cached_frames(self) -> int:
+        return len(self._frames)
+
+    @property
+    def cached_bytes(self) -> int:
+        return self._bytes
 
     async def start(self) -> None:
         """Start reading once ffmpeg holds its own copy of the write end."""
@@ -725,8 +779,17 @@ class AnalyzerSnapshotFrames:
     def advance(self, index: int) -> None:
         """Drop frames before 1-based detector frame ``index``; the analyzer never looks back."""
         while self._next < index:
-            self._frames.pop(self._next, None)
+            self._drop(self._next)
             self._next += 1
+        self._needed = {sequence for sequence in self._needed if sequence >= index}
+        self._prune()
+
+    def retain(self, sequences: tuple[int, ...], active_sequence: int | None) -> None:
+        """Retain snapshots only for the in-flight frame and currently queued candidates."""
+        self._needed = set(sequences)
+        self._active_sequence = active_sequence
+        self._next = min(self._needed, default=self._count + 1)
+        self._prune()
 
     def close(self) -> None:
         self._close_writer()
@@ -737,6 +800,11 @@ class AnalyzerSnapshotFrames:
         else:
             self._read_file.close()
 
+    async def wait_closed(self) -> None:
+        self.close()
+        if self._task is not None:
+            await asyncio.gather(self._task, return_exceptions=True)
+
     async def _read(self, stream: asyncio.StreamReader) -> None:
         buf = bytearray()
         try:
@@ -744,10 +812,10 @@ class AnalyzerSnapshotFrames:
                 buf.extend(chunk)
                 for frame in iter_jpeg_frames(buf):
                     self._count += 1
-                    self.latest = frame
-                    if self._count >= self._next:
-                        self._frames[self._count] = frame
+                    self._store(self._count, frame)
                     self._arrived.set()
+                if bound_jpeg_buffer(buf):
+                    self.dropped_oversize += 1
         finally:
             self._done = True
             self._arrived.set()
@@ -756,6 +824,74 @@ class AnalyzerSnapshotFrames:
         if self.write_fd >= 0:
             os.close(self.write_fd)
             self.write_fd = -1
+
+    def _store(self, sequence: int, frame: bytes) -> None:
+        if len(frame) > self.MAX_BYTES:
+            self.latest = b""
+            self._latest_sequence = 0
+            self.dropped_oversize += 1
+            return
+        if (
+            sequence < self._next
+            and sequence not in self._needed
+            and sequence != self._active_sequence
+        ):
+            if self._latest_sequence < sequence:
+                self.latest = b""
+                self._latest_sequence = 0
+            return
+        previous = self._frames.pop(sequence, None)
+        if previous is not None:
+            self._bytes -= len(previous)
+        while self._frames and (
+            len(self._frames) >= self.MAX_FRAMES
+            or self._bytes + len(frame) > self.MAX_BYTES
+        ):
+            victim = next(
+                (
+                    index for index in self._frames
+                    if index != self._active_sequence and index not in self._needed
+                ),
+                None,
+            )
+            if victim is None:
+                self.latest = b""
+                self._latest_sequence = 0
+                self.dropped_for_limit += 1
+                return
+            self._drop(victim)
+            self.dropped_for_limit += 1
+        self._frames[sequence] = frame
+        self._bytes += len(frame)
+        # Keep the live preview reference inside the same count/byte-bounded cache.
+        self.latest = frame
+        self._latest_sequence = sequence
+
+    def _drop(self, sequence: int) -> None:
+        frame = self._frames.pop(sequence, None)
+        if frame is not None:
+            self._bytes -= len(frame)
+        if self._latest_sequence == sequence:
+            self.latest = b""
+            self._latest_sequence = 0
+
+    def _prune(self) -> None:
+        for sequence in tuple(self._frames):
+            if sequence < self._next and sequence not in self._needed:
+                self._drop(sequence)
+        while self._frames and (
+            len(self._frames) > self.MAX_FRAMES or self._bytes > self.MAX_BYTES
+        ):
+            victim = next(
+                (
+                    index for index in self._frames
+                    if index != self._active_sequence and index not in self._needed
+                ),
+                None,
+            )
+            if victim is None:
+                break
+            self._drop(victim)
 
 
 class AiPortService:
@@ -861,6 +997,8 @@ class AiPortService:
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._task: asyncio.Task[None] | None = None
         self._camera_names_task: asyncio.Task[None] | None = None
+        self._event_loop_lag_task: asyncio.Task[None] | None = None
+        self._event_loop_lag_samples: deque[tuple[float, float]] = deque(maxlen=60)
         self._protect_camera_names: dict[str, str] = {}
         self._protect_camera_display_names: dict[str, str] = {}
         self._state_epoch = 0
@@ -1586,6 +1724,9 @@ class AiPortService:
             timeout=aiohttp.ClientTimeout(total=20, sock_connect=10),
         )
         self._task = asyncio.create_task(self._run_loop(), name="keystone-aiport")
+        self._event_loop_lag_task = asyncio.create_task(
+            self._sample_event_loop_lag(), name="keystone-aiport-event-loop-lag",
+        )
         if self.config.controller.api_key:
             self._camera_names_task = asyncio.create_task(
                 poll_protect_camera_names(self.config, self._update_camera_names),
@@ -1598,6 +1739,10 @@ class AiPortService:
         self._stopping = True
         async with self._lock:
             self._state_epoch += 1
+        if self._event_loop_lag_task is not None:
+            self._event_loop_lag_task.cancel()
+            await join_cancelled_task(self._event_loop_lag_task)
+            self._event_loop_lag_task = None
         if self._camera_names_task is not None:
             self._camera_names_task.cancel()
             await join_cancelled_task(self._camera_names_task)
@@ -1637,6 +1782,17 @@ class AiPortService:
         self.connected = False
         self.authenticated = False
         return cleanup_ok
+
+    async def _sample_event_loop_lag(self) -> None:
+        """Keep a bounded, service-wide one-second event-loop scheduling lag sample."""
+        deadline = time.monotonic() + 1.0
+        while True:
+            await asyncio.sleep(max(0.0, deadline - time.monotonic()))
+            now = time.monotonic()
+            self._event_loop_lag_samples.append((now, max(0.0, (now - deadline) * 1000)))
+            deadline += 1.0
+            if deadline <= now:
+                deadline = now + 1.0
 
     def _ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
         host = self.config.controller.host
@@ -3706,14 +3862,28 @@ class AiPortService:
         while reader_frame_times and now - reader_frame_times[0] > 60:
             reader_frame_times.popleft()
         reader_fps = _sampled_fps(reader_frame_times)
+        consumer_frame_times = cam.analysis_consumer_frame_times
+        while consumer_frame_times and now - consumer_frame_times[0] > 60:
+            consumer_frame_times.popleft()
+        consumer_fps = _sampled_fps(consumer_frame_times)
         target_fps = self._effective_analysis_fps(cam)
         frame_stale_after = max(10.0, min(45.0, 3.0 / max(target_fps, 0.1)))
-        frame_fresh = frame_age is not None and frame_age <= frame_stale_after
+        reader_fresh = frame_age is not None and frame_age <= frame_stale_after
+        consumer_age = (
+            max(0.0, now - cam.analysis_consumer_last_completed_mono)
+            if cam.analysis_consumer_last_completed_mono > 0
+            else None
+        )
+        consumer_fresh = consumer_age is not None and consumer_age <= frame_stale_after
         sample_span = frame_times[-1] - frame_times[0] if len(frame_times) > 1 else 0.0
-        sustained_low_fps = bool(
-            observed_fps is not None
-            and sample_span >= max(10.0, 3.0 / max(target_fps, 0.1))
-            and observed_fps < target_fps * 0.75
+        consumer_sample_span = (
+            consumer_frame_times[-1] - consumer_frame_times[0]
+            if len(consumer_frame_times) > 1 else 0.0
+        )
+        sustained_low_consumer_fps = bool(
+            consumer_fps is not None
+            and consumer_sample_span >= max(10.0, 3.0 / max(target_fps, 0.1))
+            and consumer_fps < target_fps * 0.75
         )
         reader_output_frame_age = (
             max(0.0, now - cam.analysis_reader_current_output_frame_mono)
@@ -3729,6 +3899,23 @@ class AiPortService:
             max(0.0, now - cam.analysis_reader_stdout_wait_started_mono)
             if cam.analysis_reader_stdout_wait_started_mono > 0
             else None
+        )
+        consumer_stage_age = (
+            max(0.0, now - cam.analysis_consumer_stage_started_mono)
+            if cam.analysis_consumer_stage_started_mono > 0 else None
+        )
+        consumer_inflight_age = (
+            max(0.0, now - cam.analysis_consumer_active_started_mono)
+            if cam.analysis_consumer_active_started_mono > 0 else None
+        )
+        frame_buffer = cam.analysis_frame_buffer
+        queue_age = frame_buffer.oldest_age(now) if frame_buffer is not None else None
+        latest_pipeline_drop = max(
+            cam.analysis_pipeline_last_drop_mono,
+            frame_buffer.last_drop_mono if frame_buffer is not None else 0.0,
+        )
+        recent_processing_drop = bool(
+            latest_pipeline_drop > 0 and now - latest_pipeline_drop <= 60.0
         )
         reader_stage_age = (
             max(0.0, now - cam.analysis_reader_loop_stage_started_mono)
@@ -3753,9 +3940,9 @@ class AiPortService:
                 else "waiting_for_first_frame"
             )
         elif reader_output_frame_age is not None and reader_output_frame_age > frame_stale_after:
-            if cam.analysis_reader_loop_stage == "inference":
+            if cam.analysis_consumer_stage == "inference":
                 reader_output_condition = "frame_consumer_inference_busy"
-            elif cam.analysis_reader_loop_stage == "processing_frame":
+            elif cam.analysis_consumer_stage == "processing_frame":
                 reader_output_condition = "frame_processing_slow"
             elif local_subscription is not None and (
                 local_subscription.overflowed
@@ -3783,10 +3970,14 @@ class AiPortService:
             reader_output_condition = "output_recent"
         if cam.analysis_blocked:
             health_status = "failed" if cam.analysis_failure else "revalidating"
-        elif task_running and process_alive and not frame_fresh:
+        elif task_running and process_alive and not consumer_fresh:
             uptime = now - cam.analysis_reader_started_mono if cam.analysis_reader_started_mono else 0.0
-            health_status = "starting" if frame_age is None and uptime < 30.0 else "stalled"
-        elif task_running and process_alive and sustained_low_fps:
+            health_status = (
+                "starting"
+                if cam.analysis_consumer_last_completed_mono <= 0 and uptime < 30.0
+                else "stalled"
+            )
+        elif task_running and process_alive and (sustained_low_consumer_fps or recent_processing_drop):
             health_status = "degraded"
         elif task_running and process_alive:
             health_status = "active"
@@ -3799,6 +3990,19 @@ class AiPortService:
             health_status = "failed"
         else:
             health_status = "stopped"
+        if cam.analysis_blocked:
+            reader_health = "failed" if cam.analysis_failure else "revalidating"
+        elif not task_running:
+            reader_health = "stopped"
+        elif not process_alive:
+            reader_health = "reconnecting"
+        elif not reader_fresh:
+            uptime = now - cam.analysis_reader_started_mono if cam.analysis_reader_started_mono else 0.0
+            reader_health = "starting" if cam.analysis_reader_current_run_frames == 0 and uptime < 30.0 else "stalled"
+        elif reader_fps is not None and reader_fps < target_fps * 0.75 and sample_span >= 10.0:
+            reader_health = "degraded"
+        else:
+            reader_health = "active"
         analysis_active = health_status in {"active", "degraded"} and not cam.analysis_blocked
         active_input_observed = getattr(relay, "input_observed", None) if relay else None
         paired_relay_observed = getattr(cam.relay, "input_observed", None) if cam.relay else None
@@ -3917,6 +4121,9 @@ class AiPortService:
             else None
         )
         sorted_inference = sorted(inference_samples)
+        event_loop_lag_samples = self._event_loop_lag_samples
+        while event_loop_lag_samples and now - event_loop_lag_samples[0][0] > 60.0:
+            event_loop_lag_samples.popleft()
 
         def inference_percentile(fraction: float) -> float | None:
             if not sorted_inference:
@@ -3925,9 +4132,13 @@ class AiPortService:
             return round(sorted_inference[index], 2)
 
         if health_status == "stalled":
-            status_reason = "frame_stale"
+            status_reason = (
+                "analysis_consumer_stale" if reader_health == "active" else "frame_stale"
+            )
         elif health_status == "degraded":
-            status_reason = "analysis_fps_below_target"
+            status_reason = (
+                "processing_overload" if recent_processing_drop else "analysis_fps_below_target"
+            )
         elif process_alive and not task_running:
             status_reason = "reader_task_stopped"
         elif health_status in {"failed", "reconnecting"}:
@@ -3956,7 +4167,17 @@ class AiPortService:
                 else None
             ),
             "status": health_status,
+            "readerHealthStatus": reader_health,
+            "analysisHealthStatus": health_status,
             "statusReason": status_reason,
+            "analysisEventLoopLagScope": "service",
+            "analysisEventLoopLagLastMs": (
+                round(event_loop_lag_samples[-1][1], 2) if event_loop_lag_samples else None
+            ),
+            "analysisEventLoopLagP95Ms": self._duration_percentile(
+                event_loop_lag_samples, now, 0.95,
+            ),
+            "analysisEventLoopLagSampleCount": len(event_loop_lag_samples),
             "failure": cam.analysis_failure or (
                 "reader_task_stopped" if process_alive and not task_running else None
             ),
@@ -3996,6 +4217,7 @@ class AiPortService:
             "readerLastFrameAgeSeconds": round(frame_age, 2) if frame_age is not None else None,
             "readerCurrentGenerationFrameCount": cam.analysis_reader_current_run_frames,
             "readerCurrentGenerationFps": reader_fps,
+            "readerOutputFpsObserved": reader_fps,
             "readerOutputFrameAt": cam.analysis_reader_current_output_frame_at,
             "readerOutputFrameAgeSeconds": (
                 round(reader_output_frame_age, 2) if reader_output_frame_age is not None else None
@@ -4005,10 +4227,73 @@ class AiPortService:
             "readerLoopStageAgeSeconds": round(reader_stage_age, 2) if reader_stage_age is not None else None,
             "readerActiveOperation": cam.analysis_reader_current_operation,
             "readerProcessingDurationMs": (
-                round(reader_stage_age * 1000, 2)
-                if reader_stage_age is not None
-                and cam.analysis_reader_loop_stage in {"inference", "processing_frame"}
+                round(consumer_stage_age * 1000, 2)
+                if consumer_stage_age is not None
+                and cam.analysis_consumer_stage in {"inference", "processing_frame"}
                 else None
+            ),
+            "analysisConsumerStage": cam.analysis_consumer_stage,
+            "analysisConsumerStageAgeSeconds": (
+                round(consumer_stage_age, 2) if consumer_stage_age is not None else None
+            ),
+            "analysisConsumerActiveSequence": cam.analysis_consumer_active_sequence,
+            "analysisConsumerInflightAgeSeconds": (
+                round(consumer_inflight_age, 2) if consumer_inflight_age is not None else None
+            ),
+            "analysisConsumerActiveFrameAgeSeconds": (
+                round(max(0.0, now - cam.analysis_consumer_active_frame_received_mono), 3)
+                if cam.analysis_consumer_active_frame_received_mono > 0 else None
+            ),
+            "analysisConsumerLastFrameAgeMs": cam.analysis_consumer_last_frame_age_ms,
+            "analysisConsumerLastCompletedAgeSeconds": (
+                round(consumer_age, 2) if consumer_age is not None else None
+            ),
+            "analysisConsumerLastError": cam.analysis_consumer_last_error,
+            "analysisFrameQueuePolicy": "latest_biased_fifo",
+            "analysisQueueCapacityFrames": (
+                frame_buffer.max_frames if frame_buffer is not None else None
+            ),
+            "analysisQueueCapacityBytes": (
+                frame_buffer.max_bytes if frame_buffer is not None else None
+            ),
+            "analysisQueuePeakDepth": (
+                frame_buffer.peak_pending_count if frame_buffer is not None else 0
+            ),
+            "analysisQueuePeakBytes": (
+                frame_buffer.peak_pending_bytes if frame_buffer is not None else 0
+            ),
+            "analysisQueueMaxFrameAgeSeconds": (
+                frame_buffer.max_age_seconds if frame_buffer is not None else None
+            ),
+            "analysisQueueDepth": frame_buffer.pending_count if frame_buffer is not None else 0,
+            "analysisQueueBytes": frame_buffer.pending_bytes if frame_buffer is not None else 0,
+            "analysisQueueOldestAgeSeconds": (
+                round(queue_age, 3) if queue_age is not None else None
+            ),
+            "analysisFramesReceived": frame_buffer.offered if frame_buffer is not None else 0,
+            "analysisFramesQueued": frame_buffer.enqueued if frame_buffer is not None else 0,
+            "analysisFramesDequeued": frame_buffer.dequeued if frame_buffer is not None else 0,
+            "analysisFramesInFlight": int(cam.analysis_consumer_active_sequence is not None),
+            "analysisFramesCompleted": frame_buffer.completed if frame_buffer is not None else 0,
+            "analysisFramesDropped": (
+                sum(frame_buffer.dropped.values()) if frame_buffer is not None else 0
+            ),
+            "analysisFramesDroppedByReason": (
+                dict(frame_buffer.dropped) if frame_buffer is not None else {}
+            ),
+            "analysisSnapshotCacheFrames": (
+                cam.snapshot_frames.cached_frames if cam.snapshot_frames is not None else 0
+            ),
+            "analysisSnapshotCacheBytes": (
+                cam.snapshot_frames.cached_bytes if cam.snapshot_frames is not None else 0
+            ),
+            "analysisSnapshotDropsOversize": (
+                cam.snapshot_frames.dropped_oversize
+                if cam.snapshot_frames is not None else cam.analysis_snapshot_dropped_oversize
+            ),
+            "analysisSnapshotDropsForLimit": (
+                cam.snapshot_frames.dropped_for_limit
+                if cam.snapshot_frames is not None else cam.analysis_snapshot_dropped_for_limit
             ),
             "readerStdoutChunkAgeSeconds": (
                 round(reader_stdout_chunk_age, 2) if reader_stdout_chunk_age is not None else None
@@ -4072,6 +4357,23 @@ class AiPortService:
             "configuredLprProvider": cam.lpr_provider_override,
             "friendlyNameOverride": cam.friendly_name_override,
             "analysisFpsObserved": observed_fps,
+            "analysisConsumerFpsObserved": consumer_fps,
+            "analysisConsumerFpsWindowSeconds": 60,
+            "analysisConsumerFpsWindowSampleCount": len(consumer_frame_times),
+            "analysisConsumerFpsWindowSpanSeconds": round(consumer_sample_span, 2),
+            "analysisConsumerProcessingLastMs": cam.analysis_consumer_last_processing_ms,
+            "analysisConsumerQueueWaitP50Ms": self._duration_percentile(
+                cam.analysis_consumer_queue_waits_ms, now, 0.50,
+            ),
+            "analysisConsumerQueueWaitP95Ms": self._duration_percentile(
+                cam.analysis_consumer_queue_waits_ms, now, 0.95,
+            ),
+            "analysisConsumerProcessingP50Ms": self._duration_percentile(
+                cam.analysis_consumer_processing_ms, now, 0.50,
+            ),
+            "analysisConsumerProcessingP95Ms": self._duration_percentile(
+                cam.analysis_consumer_processing_ms, now, 0.95,
+            ),
             "analysisFpsWindowSeconds": 60,
             "analysisFpsWindowSampleCount": len(frame_times),
             "analysisFpsWindowSpanSeconds": round(sample_span, 2),
@@ -5423,16 +5725,16 @@ class AiPortService:
         process = cam.analysis_reader_process
         active = process is not None and process.returncode is None
         if active:
-            cam.analysis_reader_loop_stage = "inference"
-            cam.analysis_reader_loop_stage_started_mono = time.monotonic()
+            cam.analysis_consumer_stage = "inference"
+            cam.analysis_consumer_stage_started_mono = time.monotonic()
             cam.analysis_reader_current_operation = operation
         try:
             yield
         finally:
             if active and cam.analysis_reader_process is process:
                 cam.analysis_reader_current_operation = None
-                cam.analysis_reader_loop_stage = "processing_frame"
-                cam.analysis_reader_loop_stage_started_mono = time.monotonic()
+                cam.analysis_consumer_stage = "processing_frame"
+                cam.analysis_consumer_stage_started_mono = time.monotonic()
 
     async def wait_for_detection_idle(self) -> None:
         while self._active_detections:
@@ -5542,9 +5844,14 @@ class AiPortService:
             stderr_tail = b""
             last_output_frame_mono: float | None = None
             read_started_at = None
+            stdout_read_task: asyncio.Task[bytes] | None = None
+            frame_buffer: BoundedAnalysisFrameBuffer | None = None
+            consumer_task: asyncio.Task[None] | None = None
             try:
                 if snapshot_width:
                     snapshot_frames = cam.snapshot_frames = AnalyzerSnapshotFrames()
+                    cam.analysis_snapshot_dropped_oversize = 0
+                    cam.analysis_snapshot_dropped_for_limit = 0
                 args = build_analyzer_ffmpeg_args(
                     ffmpeg_path=self.config.ffmpeg_path,
                     stream_url=analysis_url,
@@ -5606,6 +5913,7 @@ class AiPortService:
                 cam.analysis_reader_stdout_chunks = 0
                 cam.analysis_reader_stdout_bytes_since_frame = 0
                 cam.analysis_reader_pending_output_bytes = 0
+                cam.analysis_pipeline_last_drop_mono = 0.0
                 cam.analysis_reader_last_stdout_chunk_at = None
                 cam.analysis_reader_last_stdout_chunk_mono = 0.0
                 if previous_generation:
@@ -5629,26 +5937,326 @@ class AiPortService:
                     probe_task = asyncio.create_task(camera_clock.read_probe(probe_stream, cam.device_id))
                 assert proc.stdout is not None
                 if (stderr := getattr(proc, "stderr", None)) is not None:
-                    read_stderr = camera_clock.read_stderr if camera_clock else _stderr_tail
-                    stderr_task = asyncio.create_task(read_stderr(stderr))
+                    stderr_task = asyncio.create_task(
+                        camera_clock.read_stderr(stderr, sequence_frames=True)
+                        if camera_clock else _stderr_tail(stderr)
+                    )
                 buf = bytearray()
                 last_forced_infer = 0.0
                 read_wait_ms = 0.0
                 run_timeline_start_ms = cam.analyzer_timeline_ms
+                frame_buffer = cam.analysis_frame_buffer = BoundedAnalysisFrameBuffer()
+                cam.analysis_consumer_frame_times.clear()
+                cam.analysis_consumer_queue_waits_ms.clear()
+                cam.analysis_consumer_processing_ms.clear()
+                cam.analysis_consumer_last_completed_mono = 0.0
+                cam.analysis_consumer_last_frame_age_ms = None
+                cam.analysis_consumer_last_processing_ms = None
+                cam.analysis_consumer_last_error = None
+                cam.analysis_consumer_stage = "waiting_for_frame"
+                cam.analysis_consumer_stage_started_mono = time.monotonic()
+                run_state: dict[str, int | None] = {"source_sequence": 0, "active_sequence": None}
 
+                def frame_is_current(frame: AnalysisFrame) -> bool:
+                    return (
+                        frame.camera_id == cam.device_id
+                        and self._cameras.get(cam.device_id) is cam
+                        and cam.analysis_generation == frame.analysis_generation
+                        and cam.analysis_reader_generation == frame.reader_generation
+                    )
+
+                def update_frame_retention(
+                    *,
+                    state=run_state,
+                    buffer=frame_buffer,
+                    snapshots=snapshot_frames,
+                    reader_clock=camera_clock,
+                ) -> None:
+                    assert buffer is not None
+                    needed = list(buffer.pending_sequences)
+                    active = state["active_sequence"]
+                    if active is not None:
+                        needed.append(active)
+                    if snapshots is not None:
+                        snapshots.retain(tuple(needed), active)
+                    if reader_clock is not None:
+                        reader_clock.discard_frame_timestamps_before(
+                            min(needed, default=(state["source_sequence"] or 0) + 1)
+                        )
+
+                async def process_frame(
+                    frame: AnalysisFrame,
+                    *,
+                    reader_clock=camera_clock,
+                    subscription=local,
+                    snapshots=snapshot_frames,
+                ) -> str:
+                    nonlocal baseline_seeded, last_forced_infer, read_clock_epoch
+                    nonlocal read_clock_offset_ms
+                    if not frame_is_current(frame):
+                        return FRAME_PROCESS_GENERATION_INVALIDATED
+                    now_mono = frame.received_mono
+                    read_wall_ms = wall_ms = frame.received_wall_ms
+                    stream_ms = frame.stream_ms
+                    media_clock = reader_clock
+                    clock_epoch = None
+                    if reader_clock is not None:
+                        if subscription is not None and subscription.camera_clock is not None:
+                            media_clock = subscription.camera_clock
+                        wall_ms, clock_epoch = await media_clock.frame_timestamp_for_sequence(
+                            frame.source_sequence,
+                            wall_ms,
+                            int(now_mono * 1000),
+                            pts_source=reader_clock if media_clock is not reader_clock else None,
+                        )
+                        stream_ms = max(0, stream_ms + wall_ms - read_wall_ms)
+                        if not analysis_frame_is_fresh(frame, time.monotonic()):
+                            return FRAME_PROCESS_EXPIRED
+                        if frame.source_sequence == 10:
+                            LOG.info(
+                                "AI Port camera clock cam=%s samples=%d valid=%s correctionMs=%d originMonoMs=%s",
+                                cam.device_id, media_clock.samples,
+                                media_clock.calibrated and not reader_clock.failed,
+                                read_wall_ms - wall_ms, media_clock.origin_mono_ms,
+                            )
+                    if clock_epoch is None:
+                        wall_offset_ms = read_wall_ms - int(now_mono * 1000)
+                        if read_clock_offset_ms is None:
+                            read_clock_offset_ms = wall_offset_ms
+                        elif abs(wall_offset_ms - read_clock_offset_ms) > CLOCK_STEP_TOLERANCE_MS:
+                            read_clock_epoch = object()
+                            read_clock_offset_ms = wall_offset_ms
+                        clock_epoch = read_clock_epoch
+                        if frame.relay_timing is not None:
+                            # Preserve the source-frame timeline while analysis catches up.
+                            behind_ms = max(0, stream_ms - frame.relay_timing[0])
+                            if (last_wall_ms := cam.tracker.last_frame_wall_ms) is not None:
+                                behind_ms = min(behind_ms, max(0, read_wall_ms - last_wall_ms))
+                            wall_ms -= behind_ms
+                            stream_ms -= behind_ms
+
+                    frame_bytes = frame.jpeg
+                    has_motion = motion_gate.has_motion(frame_bytes)
+                    if not baseline_seeded:
+                        last_forced_infer = now_mono
+                        with self._live_detection():
+                            dets = await self._detect_objects(cam, frame_bytes, now_mono, animal_decisions)
+                        if not frame_is_current(frame):
+                            return FRAME_PROCESS_GENERATION_INVALIDATED
+                        if not analysis_frame_is_fresh(frame, time.monotonic()):
+                            return FRAME_PROCESS_EXPIRED
+                        baseline_seeded = True
+                        cam.tracker.seed_baseline(dets, wall_ms=wall_ms)
+                        return FRAME_PROCESS_COMPLETED
+
+                    package_followup_due = self._package_followup_due(cam, now_mono)
+                    tracking = cam.tracker.needs_inference
+                    should_infer = not motion_gate.scene_transition and (
+                        tracking
+                        or has_motion
+                        or package_followup_due
+                        or (now_mono - last_forced_infer >= 60.0)
+                    )
+                    if not (should_infer or tracking or cam.tracker.hold_due(wall_ms, stream_ms, clock_epoch)):
+                        return FRAME_PROCESS_COMPLETED
+
+                    with self._live_detection() if should_infer else contextlib.nullcontext():
+                        all_dets = []
+                        faces = None
+                        has_vehicle = False
+                        snapshot_frame = frame_bytes
+                        if should_infer:
+                            last_forced_infer = now_mono
+                            dets = await self._detect_objects(cam, frame_bytes, now_mono, animal_decisions)
+                            if not frame_is_current(frame):
+                                return FRAME_PROCESS_GENERATION_INVALIDATED
+                            if not analysis_frame_is_fresh(frame, time.monotonic()):
+                                return FRAME_PROCESS_EXPIRED
+                            faces = await self._maybe_scan_faces(cam, dets, frame_bytes, now_mono)
+                            if not frame_is_current(frame):
+                                return FRAME_PROCESS_GENERATION_INVALIDATED
+                            if not analysis_frame_is_fresh(frame, time.monotonic()):
+                                return FRAME_PROCESS_EXPIRED
+                            pkg_dets = await self._maybe_scan_packages(
+                                cam, dets, frame_bytes, now_mono, has_motion=has_motion,
+                            )
+                            if not frame_is_current(frame):
+                                return FRAME_PROCESS_GENERATION_INVALIDATED
+                            if not analysis_frame_is_fresh(frame, time.monotonic()):
+                                return FRAME_PROCESS_EXPIRED
+                            all_dets = dets + pkg_dets
+                            has_vehicle = any(d.object_type == "vehicle" for d in dets)
+                            if (
+                                not has_vehicle
+                                and has_motion
+                                and self._lpr_ready_for(cam)
+                                and now_mono - cam.lpr_last_mono >= LPR_MOTION_INTERVAL_S
+                            ):
+                                for plate in await self._scan_plates(cam, frame_bytes, wall_ms, []):
+                                    if not frame_is_current(frame):
+                                        return FRAME_PROCESS_GENERATION_INVALIDATED
+                                    if not analysis_frame_is_fresh(frame, time.monotonic()):
+                                        return FRAME_PROCESS_EXPIRED
+                                    det = Detection(
+                                        "licensePlate", plate.det_score, plate.box_1000,
+                                        plate.box_norm, plate=plate,
+                                    )
+                                    if cam.tracker.matches_zone(det):
+                                        all_dets.append(det)
+                                        await self._record_plate(cam, plate)
+
+                            cam.detections_processed += len(all_dets)
+                            if snapshots is not None and all_dets:
+                                snapshot_frame = (
+                                    await snapshots.frame(frame.source_sequence) or frame_bytes
+                                )
+                        if not frame_is_current(frame):
+                            return FRAME_PROCESS_GENERATION_INVALIDATED
+                        if not analysis_frame_is_fresh(frame, time.monotonic()):
+                            return FRAME_PROCESS_EXPIRED
+                        events = cam.tracker.update(
+                            all_dets,
+                            snapshot_frame,
+                            wall_ms=wall_ms,
+                            stream_ms=stream_ms,
+                            clock_epoch=clock_epoch,
+                            frame_timeline_ms=frame.frame_timeline_ms,
+                            box_motion_fn=motion_gate.box_has_motion,
+                            box_foreground_fn=motion_gate.box_has_foreground,
+                            faces=faces,
+                        )
+                        if should_infer:
+                            self._update_package_person_state(cam, dets, now_mono)
+                        for ev_payload in events:
+                            if not frame_is_current(frame):
+                                return FRAME_PROCESS_GENERATION_INVALIDATED
+                            if not analysis_frame_is_fresh(frame, time.monotonic()):
+                                return FRAME_PROCESS_EXPIRED
+                            if media_clock is not None and ev_payload.get("edgeType") in {"enter", "leave"}:
+                                LOG.info(
+                                    "AI Port camera clock event cam=%s edge=%s readWallMs=%d "
+                                    "eventWallMs=%d correctionMs=%d samples=%d valid=%s",
+                                    cam.device_id, ev_payload["edgeType"], read_wall_ms, ev_payload["clockWall"],
+                                    read_wall_ms - ev_payload["clockWall"], media_clock.samples,
+                                    media_clock.calibrated and not (
+                                        reader_clock is not None and reader_clock.failed
+                                    ),
+                                )
+                            await self._emit_smart_event(cam, ev_payload)
+                        if (
+                            now_mono - cam.lpr_last_mono >= LPR_MIN_INTERVAL_S
+                            and has_vehicle
+                            and self._lpr_ready_for(cam)
+                            and frame_is_current(frame)
+                        ):
+                            tracked_wall_ms = cam.tracker.last_frame_wall_ms
+                            assert tracked_wall_ms is not None
+                            await self._run_lpr(cam, frame_bytes, tracked_wall_ms)
+                    return FRAME_PROCESS_COMPLETED
+
+                async def consume_frames(
+                    *,
+                    buffer=frame_buffer,
+                    state=run_state,
+                    snapshots=snapshot_frames,
+                    reader_clock=camera_clock,
+                ) -> None:
+                    assert buffer is not None
+                    while frame := await buffer.get(time.monotonic):
+                        state["active_sequence"] = frame.source_sequence
+                        update_frame_retention()
+                        cam.analysis_consumer_active_sequence = state["active_sequence"]
+                        cam.analysis_consumer_stage = "processing_frame"
+                        processing_started = time.monotonic()
+                        cam.analysis_consumer_active_started_mono = processing_started
+                        cam.analysis_consumer_active_frame_received_mono = frame.received_mono
+                        cam.analysis_consumer_stage_started_mono = processing_started
+                        if frame_is_current(frame):
+                            # Preserve the historical meaning: frames entering the analyzer,
+                            # excluding producer-only output frames that were dropped in queue.
+                            cam.frames_analyzed += 1
+                        cam.analysis_consumer_queue_waits_ms.append(
+                            (processing_started, max(0.0, (processing_started - frame.enqueued_mono) * 1000))
+                        )
+                        try:
+                            processing_result = await process_frame(frame)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            cam.analysis_consumer_last_error = type(exc).__name__
+                            raise
+                        if processing_result == FRAME_PROCESS_COMPLETED:
+                            finished = time.monotonic()
+                            buffer.complete()
+                            cam.analysis_consumer_frame_times.append(finished)
+                            while (
+                                cam.analysis_consumer_frame_times
+                                and finished - cam.analysis_consumer_frame_times[0] > 60
+                            ):
+                                cam.analysis_consumer_frame_times.popleft()
+                            cam.analysis_consumer_last_completed_mono = finished
+                            cam.analysis_consumer_last_frame_age_ms = round(
+                                max(0.0, (finished - frame.received_mono) * 1000), 2,
+                            )
+                            cam.analysis_consumer_last_processing_ms = round(
+                                max(0.0, (finished - processing_started) * 1000), 2,
+                            )
+                            cam.analysis_consumer_processing_ms.append(
+                                (finished, max(0.0, (finished - processing_started) * 1000))
+                            )
+                            cam.analysis_status = "active"
+                        else:
+                            buffer.record_drop(
+                                FRAME_PROCESS_EXPIRED
+                                if processing_result == FRAME_PROCESS_EXPIRED
+                                else FRAME_PROCESS_GENERATION_INVALIDATED
+                            )
+                            cam.analysis_pipeline_last_drop_mono = time.monotonic()
+                        state["active_sequence"] = None
+                        cam.analysis_consumer_active_sequence = None
+                        cam.analysis_consumer_active_started_mono = 0.0
+                        cam.analysis_consumer_active_frame_received_mono = 0.0
+                        cam.analysis_consumer_stage = "waiting_for_frame"
+                        cam.analysis_consumer_stage_started_mono = time.monotonic()
+                        if snapshots is not None or reader_clock is not None:
+                            update_frame_retention()
+
+                consumer_task = asyncio.create_task(consume_frames())
                 while self._cameras.get(cam.device_id) is cam:
                     cam.analysis_reader_loop_stage = "waiting_for_stdout"
                     cam.analysis_reader_loop_stage_started_mono = time.monotonic()
                     read_started_at = time.monotonic()
                     cam.analysis_reader_stdout_wait_started_mono = read_started_at
-                    chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=30.0)
-                    if not chunk:
-                        exit_initiator = "ffmpeg_stdout_eof"
-                        rc = await asyncio.wait_for(proc.wait(), timeout=2.0)
-                        break
+                    stdout_read_task = asyncio.create_task(proc.stdout.read(65536))
+                    done, _ = await asyncio.wait(
+                        (stdout_read_task, consumer_task),
+                        timeout=30.0,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if consumer_task in done:
+                        if stdout_read_task not in done:
+                            stdout_read_task.cancel()
+                            await asyncio.gather(stdout_read_task, return_exceptions=True)
+                            stdout_read_task = None
+                        consumer_task.result()
+                        raise RuntimeError("analyzer_consumer_stopped_before_reader_eof")
+                    if stdout_read_task not in done:
+                        stdout_read_task.cancel()
+                        await asyncio.gather(stdout_read_task, return_exceptions=True)
+                        stdout_read_task = None
+                        raise TimeoutError("analyzer_stdout_read_timeout")
+                    chunk = stdout_read_task.result()
+                    stdout_read_task = None
                     chunk_read_wait_ms = (time.monotonic() - read_started_at) * 1000
                     read_wait_ms += chunk_read_wait_ms
                     read_started_at = None
+                    if not chunk:
+                        exit_initiator = "ffmpeg_stdout_eof"
+                        rc = await asyncio.wait_for(proc.wait(), timeout=2.0)
+                        frame_buffer.close()
+                        await consumer_task
+                        consumer_task = None
+                        break
                     chunk_mono = time.monotonic()
                     cam.analysis_reader_stdout_wait_started_mono = 0.0
                     cam.analysis_reader_last_stdout_chunk_at = datetime.now(UTC).isoformat()
@@ -5658,32 +6266,38 @@ class AiPortService:
                     cam.analysis_reader_stdout_chunks += 1
                     cam.analysis_reader_stdout_bytes_since_frame += len(chunk)
                     buf.extend(chunk)
-                    for frame in iter_jpeg_frames(buf):
-                        cam.analysis_reader_loop_stage = "processing_frame"
-                        cam.analysis_reader_loop_stage_started_mono = time.monotonic()
-                        if frames_this_run == 0:
+                    for frame_bytes in iter_jpeg_frames(buf):
+                        now_mono = time.monotonic()
+                        run_state["source_sequence"] = (run_state["source_sequence"] or 0) + 1
+                        source_sequence = run_state["source_sequence"]
+                        frames_this_run = source_sequence
+                        if source_sequence == 1:
                             cam.analysis_reader_first_frame_ms = round(
-                                max(0.0, (time.monotonic() - cam.analysis_reader_started_mono) * 1000),
-                                2,
+                                max(0.0, (now_mono - cam.analysis_reader_started_mono) * 1000), 2,
                             )
                             cam.hwaccel_backend = hwaccel or "software"
                             retrying_videotoolbox_format = False
                             if camera_clock is not None and camera_clock_retry_at:
-                                LOG.info("AI Port camera clock startup recovered camSuffix=%s", cam.device_id[-4:])
+                                LOG.info(
+                                    "AI Port camera clock startup recovered camSuffix=%s",
+                                    cam.device_id[-4:],
+                                )
                                 camera_clock_retry_at = 0.0
                                 camera_clock_backoff = 1.0
-                        frames_this_run += 1
-                        cam.analysis_status = "active"
+                        cam.analysis_status = "starting"
                         cam.analysis_failure = None
                         cam.analysis_ready_event.set()
-                        if cam.analysis_output_resolution is None:
+                        if (
+                            cam.analysis_output_resolution is None
+                            and len(frame_bytes) <= frame_buffer.max_frame_bytes
+                        ):
                             try:
-                                with Image.open(BytesIO(frame)) as image:
+                                with Image.open(BytesIO(frame_bytes)) as image:
                                     cam.analysis_output_resolution = (image.width, image.height)
                                     cam.analysis_output_measured_at = datetime.now(UTC).isoformat()
                             except (OSError, ValueError):
                                 pass
-                        cam.analysis_frame_times.append(now_mono := time.monotonic())
+                        cam.analysis_frame_times.append(now_mono)
                         cam.analysis_reader_current_frame_times.append(now_mono)
                         while (
                             cam.analysis_reader_current_frame_times
@@ -5693,7 +6307,7 @@ class AiPortService:
                         while cam.analysis_frame_times and now_mono - cam.analysis_frame_times[0] > 60:
                             cam.analysis_frame_times.popleft()
                         last_output_frame_mono = now_mono
-                        cam.analysis_reader_current_run_frames = frames_this_run
+                        cam.analysis_reader_current_run_frames = source_sequence
                         frame_observed_at = datetime.now(UTC).isoformat()
                         cam.analysis_reader_current_output_frame_at = frame_observed_at
                         cam.analysis_reader_current_output_frame_mono = now_mono
@@ -5706,161 +6320,52 @@ class AiPortService:
                             )
                             cam.analysis_reader_last_reconnect_at = frame_observed_at
                             cam.analysis_reader_last_unexpected_exit_mono = 0.0
-                        if snapshot_frames is not None:
-                            snapshot_frames.advance(frames_this_run)
                         backoff = 1.0
-                        cam.latest_frame = frame
-                        cam.latest_frame_at = now_mono
-                        cam.frames_analyzed += 1
-
-                        if frames_this_run == 1:
+                        if source_sequence == 1:
                             if cam.analyzer_disconnected_at is not None:
-                                run_timeline_start_ms += (now_mono - cam.analyzer_disconnected_at) * 1000
+                                run_timeline_start_ms += (
+                                    now_mono - cam.analyzer_disconnected_at
+                                ) * 1000
                                 cam.analyzer_disconnected_at = None
                             read_wait_ms = 0.0
-                        # A queued burst can cover the same interval as a read stall.
-                        # Compare cumulative times so the two clocks do not add up.
-                        sampled_ms = (frames_this_run - 1) * 1000 / detect_fps
-                        cam.analyzer_timeline_ms = run_timeline_start_ms + max(sampled_ms, read_wait_ms)
-                        # Stamp this frame before inference can advance the relay clock.
+                        sampled_ms = (source_sequence - 1) * 1000 / detect_fps
+                        cam.analyzer_timeline_ms = run_timeline_start_ms + max(
+                            sampled_ms, read_wait_ms,
+                        )
                         wall_ms, stream_ms = self._camera_clocks(cam, now_mono)
-                        read_wall_ms = wall_ms
-                        # FFmpeg's fps filter fills each sample with the last frame before the
-                        # midpoint to the next one, so that frame was recorded half a sample later.
                         timing = (
                             local.frame_timing(sampled_ms + 500 / detect_fps, now_mono)
                             if local is not None else None
                         )
                         if timing is not None:
                             cam.record_analyzer_lag(timing[1], now_mono)
-                        clock_epoch = None
-                        media_clock = camera_clock
-                        if camera_clock is not None:
-                            if local is not None and local.camera_clock is not None:
-                                media_clock = local.camera_clock
-                                wall_ms, clock_epoch = await media_clock.frame_timestamp(
-                                    wall_ms, int(now_mono * 1000), pts_source=camera_clock,
-                                )
-                            else:
-                                wall_ms, clock_epoch = await camera_clock.frame_timestamp(
-                                    wall_ms, int(now_mono * 1000),
-                                )
-                            stream_ms = max(0, stream_ms + wall_ms - read_wall_ms)
-                            if frames_this_run == 10:
-                                LOG.info(
-                                    "AI Port camera clock cam=%s samples=%d valid=%s correctionMs=%d originMonoMs=%s",
-                                    cam.device_id, media_clock.samples,
-                                    media_clock.calibrated and not camera_clock.failed,
-                                    read_wall_ms - wall_ms, media_clock.origin_mono_ms,
-                                )
-                        if clock_epoch is None:
-                            wall_offset_ms = read_wall_ms - int(now_mono * 1000)
-                            if read_clock_offset_ms is None:
-                                read_clock_offset_ms = wall_offset_ms
-                            elif abs(wall_offset_ms - read_clock_offset_ms) > CLOCK_STEP_TOLERANCE_MS:
-                                read_clock_epoch = object()
-                                read_clock_offset_ms = wall_offset_ms
-                            clock_epoch = read_clock_epoch
-                            if timing is not None:
-                                # Frames queue in FFmpeg and the relay while inference runs. Place this
-                                # one where Protect recorded it, not where analysis caught up with it,
-                                # and never before the last tracked frame.
-                                behind_ms = max(0, stream_ms - timing[0])
-                                if (last_wall_ms := cam.tracker.last_frame_wall_ms) is not None:
-                                    behind_ms = min(behind_ms, max(0, read_wall_ms - last_wall_ms))
-                                wall_ms -= behind_ms
-                                stream_ms -= behind_ms
-                        has_motion = motion_gate.has_motion(frame)
-                        if not baseline_seeded:
-                            baseline_seeded = True
-                            last_forced_infer = now_mono
-                            with self._live_detection():
-                                dets = await self._detect_objects(cam, frame, now_mono, animal_decisions)
-                            cam.tracker.seed_baseline(dets, wall_ms=wall_ms)
-                            continue
-
-                        package_followup_due = self._package_followup_due(cam, now_mono)
-                        tracking = cam.tracker.needs_inference
-                        # Treat an unusable imaging transition as a missed sample for live tracks.
-                        should_infer = not motion_gate.scene_transition and (
-                            tracking
-                            or has_motion
-                            or package_followup_due
-                            or (now_mono - last_forced_infer >= 60.0)
-                        )
-                        if not (should_infer or tracking or cam.tracker.hold_due(wall_ms, stream_ms, clock_epoch)):
-                            continue
-
-                        with self._live_detection() if should_infer else contextlib.nullcontext():
-                            all_dets = []
-                            faces = None
-                            has_vehicle = False
-                            snapshot_frame = frame
-                            if should_infer:
-                                last_forced_infer = now_mono
-                                dets = await self._detect_objects(cam, frame, now_mono, animal_decisions)
-                                faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
-                                pkg_dets = await self._maybe_scan_packages(
-                                    cam,
-                                    dets,
-                                    frame,
-                                    now_mono,
-                                    has_motion=has_motion,
-                                )
-                                all_dets = dets + pkg_dets
-
-                                has_vehicle = any(d.object_type == "vehicle" for d in dets)
-                                if (
-                                    not has_vehicle
-                                    and has_motion
-                                    and self._lpr_ready_for(cam)
-                                    and now_mono - cam.lpr_last_mono >= LPR_MOTION_INTERVAL_S
-                                ):
-                                    for plate in await self._scan_plates(cam, frame, wall_ms, []):
-                                        det = Detection(
-                                            "licensePlate", plate.det_score, plate.box_1000,
-                                            plate.box_norm, plate=plate,
-                                        )
-                                        if cam.tracker.matches_zone(det):
-                                            all_dets.append(det)
-                                            await self._record_plate(cam, plate)
-
-                                cam.detections_processed += len(all_dets)
-
-                                # Tracks keep their best frame for snapshots; crop those from more pixels.
-                                if snapshot_frames is not None and all_dets:
-                                    snapshot_frame = await snapshot_frames.frame(frames_this_run) or frame
-                            events = cam.tracker.update(
-                                all_dets,
-                                snapshot_frame,
-                                wall_ms=wall_ms,
-                                stream_ms=stream_ms,
-                                clock_epoch=clock_epoch,
-                                frame_timeline_ms=round(cam.analyzer_timeline_ms),
-                                box_motion_fn=motion_gate.box_has_motion,
-                                box_foreground_fn=motion_gate.box_has_foreground,
-                                faces=faces,
-                            )
-                            if should_infer:
-                                self._update_package_person_state(cam, dets, now_mono)
-                            for ev_payload in events:
-                                if media_clock is not None and ev_payload.get("edgeType") in {"enter", "leave"}:
-                                    LOG.info(
-                                        "AI Port camera clock event cam=%s edge=%s readWallMs=%d "
-                                        "eventWallMs=%d correctionMs=%d samples=%d valid=%s",
-                                        cam.device_id, ev_payload["edgeType"], read_wall_ms, ev_payload["clockWall"],
-                                        read_wall_ms - ev_payload["clockWall"], media_clock.samples,
-                                        media_clock.calibrated and not (camera_clock is not None and camera_clock.failed),
-                                    )
-                                await self._emit_smart_event(cam, ev_payload)
-                            if (
-                                now_mono - cam.lpr_last_mono >= LPR_MIN_INTERVAL_S
-                                and has_vehicle
-                                and self._lpr_ready_for(cam)
-                            ):
-                                tracked_wall_ms = cam.tracker.last_frame_wall_ms
-                                assert tracked_wall_ms is not None
-                                await self._run_lpr(cam, frame, tracked_wall_ms)
+                        previous_drops = sum(frame_buffer.dropped.values())
+                        frame_disposition = frame_buffer.offer(AnalysisFrame(
+                            camera_id=cam.device_id,
+                            analysis_generation=task_generation,
+                            reader_generation=reader_generation or 0,
+                            source_sequence=source_sequence,
+                            jpeg=frame_bytes,
+                            received_mono=now_mono,
+                            received_wall_ms=wall_ms,
+                            stream_ms=stream_ms,
+                            frame_timeline_ms=round(cam.analyzer_timeline_ms),
+                            relay_timing=timing,
+                        ))
+                        if frame_disposition == "queued":
+                            cam.latest_frame = frame_bytes
+                            cam.latest_frame_at = now_mono
+                        else:
+                            # An oversize/rejected JPEG must not persist in the live snapshot cache.
+                            cam.latest_frame = b""
+                            cam.latest_frame_at = 0.0
+                        if sum(frame_buffer.dropped.values()) > previous_drops:
+                            cam.analysis_pipeline_last_drop_mono = now_mono
+                        update_frame_retention()
+                        await asyncio.sleep(0)
+                    if bound_jpeg_buffer(buf):
+                        frame_buffer.record_drop("jpeg_buffer_overflow")
+                        cam.analysis_pipeline_last_drop_mono = time.monotonic()
                     cam.analysis_reader_pending_output_bytes = len(buf)
             except asyncio.CancelledError:
                 exit_initiator = "task_cancelled"
@@ -5887,6 +6392,44 @@ class AiPortService:
                     details,
                 )
             finally:
+                if stdout_read_task is not None and not stdout_read_task.done():
+                    stdout_read_task.cancel()
+                    await asyncio.gather(stdout_read_task, return_exceptions=True)
+                if frame_buffer is not None and consumer_task is not None:
+                    stale_generation = (
+                        self._cameras.get(cam.device_id) is not cam
+                        or cam.analysis_generation != task_generation
+                    )
+                    consumer_error = (
+                        consumer_task.exception()
+                        if consumer_task.done() and not consumer_task.cancelled()
+                        else None
+                    )
+                    active_sequence = run_state["active_sequence"]
+                    if active_sequence is not None:
+                        active_reason = (
+                            "generation_invalidated" if stale_generation
+                            else "consumer_failed" if consumer_error is not None
+                            else "consumer_cancelled"
+                        )
+                        frame_buffer.record_drop(active_reason)
+                        run_state["active_sequence"] = None
+                    pending_reason = (
+                        "generation_invalidated" if stale_generation
+                        else "consumer_failed" if consumer_error is not None
+                        else "reader_generation_ended"
+                    )
+                    frame_buffer.invalidate(pending_reason)
+                if consumer_task is not None:
+                    if not consumer_task.done():
+                        consumer_task.cancel()
+                    await asyncio.gather(consumer_task, return_exceptions=True)
+                    consumer_task = None
+                cam.analysis_consumer_active_sequence = None
+                cam.analysis_consumer_active_frame_received_mono = 0.0
+                if cam.analysis_consumer_stage not in {"waiting_for_frame", None}:
+                    cam.analysis_consumer_stage = "stopped"
+                    cam.analysis_consumer_stage_started_mono = time.monotonic()
                 if frames_this_run:
                     cam.analyzer_disconnected_at = (
                         read_started_at if read_started_at is not None else time.monotonic()
@@ -5985,6 +6528,9 @@ class AiPortService:
                     await feeder
                 if snapshot_frames is not None:
                     snapshot_frames.close()
+                    await snapshot_frames.wait_closed()
+                    cam.analysis_snapshot_dropped_oversize = snapshot_frames.dropped_oversize
+                    cam.analysis_snapshot_dropped_for_limit = snapshot_frames.dropped_for_limit
                     cam.snapshot_frames = None
                 if probe_task is not None:
                     await probe_task

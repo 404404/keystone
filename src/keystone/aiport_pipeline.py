@@ -1,0 +1,183 @@
+"""Bounded handoff from an analyzer's FFmpeg output reader to inference."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections import Counter, deque
+from collections.abc import Callable
+from dataclasses import dataclass
+
+ANALYZER_PENDING_FRAMES = 2
+ANALYZER_PENDING_BYTES = 8 * 1024 * 1024
+ANALYZER_MAX_FRAME_BYTES = 8 * 1024 * 1024
+ANALYZER_MAX_FRAME_AGE_SECONDS = 5.0
+ANALYZER_MAX_JPEG_BUFFER_BYTES = 8 * 1024 * 1024
+FRAME_PROCESS_COMPLETED = "completed"
+FRAME_PROCESS_GENERATION_INVALIDATED = "generation_invalidated"
+FRAME_PROCESS_EXPIRED = "expired_in_consumer"
+
+
+@dataclass
+class AnalysisFrame:
+    """A decoded output frame with its original reader identity and capture clocks."""
+
+    camera_id: str
+    analysis_generation: int
+    reader_generation: int
+    source_sequence: int
+    jpeg: bytes
+    received_mono: float
+    received_wall_ms: int
+    stream_ms: int
+    frame_timeline_ms: int
+    relay_timing: tuple[int, int] | None = None
+    enqueued_mono: float = 0.0
+
+
+def analysis_frame_is_fresh(
+    frame: AnalysisFrame, now_mono: float, max_age_seconds: float = ANALYZER_MAX_FRAME_AGE_SECONDS,
+) -> bool:
+    """Return whether a source frame is still within the real-time processing age budget."""
+    return now_mono - frame.received_mono <= max_age_seconds
+
+
+class BoundedAnalysisFrameBuffer:
+    """Small latest-biased FIFO; offering a frame never waits for the consumer."""
+
+    def __init__(
+        self,
+        *,
+        max_frames: int = ANALYZER_PENDING_FRAMES,
+        max_bytes: int = ANALYZER_PENDING_BYTES,
+        max_frame_bytes: int = ANALYZER_MAX_FRAME_BYTES,
+        max_age_seconds: float = ANALYZER_MAX_FRAME_AGE_SECONDS,
+    ) -> None:
+        if min(max_frames, max_bytes, max_frame_bytes) <= 0 or max_age_seconds <= 0:
+            raise ValueError("analysis buffer limits must be positive")
+        self.max_frames = max_frames
+        self.max_bytes = max_bytes
+        self.max_frame_bytes = min(max_frame_bytes, max_bytes)
+        self.max_age_seconds = max_age_seconds
+        self._frames: deque[AnalysisFrame] = deque()
+        self._bytes = 0
+        self._available = asyncio.Event()
+        self._closed = False
+        self.offered = 0
+        self.enqueued = 0
+        self.dequeued = 0
+        self.completed = 0
+        self.dropped: Counter[str] = Counter()
+        self.last_drop_mono = 0.0
+        self.peak_pending_count = 0
+        self.peak_pending_bytes = 0
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._frames)
+
+    @property
+    def pending_bytes(self) -> int:
+        return self._bytes
+
+    @property
+    def pending_sequences(self) -> tuple[int, ...]:
+        return tuple(frame.source_sequence for frame in self._frames)
+
+    def oldest_age(self, now: float) -> float | None:
+        if not self._frames:
+            return None
+        return max(0.0, now - self._frames[0].enqueued_mono)
+
+    def offer(self, frame: AnalysisFrame) -> str:
+        """Queue a frame without awaiting; return its disposition."""
+        self.offered += 1
+        frame.enqueued_mono = frame.received_mono
+        if self._closed:
+            self.dropped["generation_invalidated"] += 1
+            self.last_drop_mono = frame.received_mono
+            return "generation_invalidated"
+        if len(frame.jpeg) > self.max_frame_bytes:
+            self.dropped["oversize"] += 1
+            self.last_drop_mono = frame.received_mono
+            self._available.set()
+            return "oversize"
+
+        while self._frames and frame.received_mono - self._frames[0].enqueued_mono > self.max_age_seconds:
+            expired = self._frames.popleft()
+            self._bytes -= len(expired.jpeg)
+            self.dropped["expired"] += 1
+            self.last_drop_mono = frame.received_mono
+        while self._frames and (
+            len(self._frames) >= self.max_frames
+            or self._bytes + len(frame.jpeg) > self.max_bytes
+        ):
+            oldest = self._frames.popleft()
+            self._bytes -= len(oldest.jpeg)
+            self.dropped["dropped_oldest"] += 1
+            self.last_drop_mono = frame.received_mono
+
+        self._frames.append(frame)
+        self._bytes += len(frame.jpeg)
+        self.enqueued += 1
+        self.peak_pending_count = max(self.peak_pending_count, len(self._frames))
+        self.peak_pending_bytes = max(self.peak_pending_bytes, self._bytes)
+        self._available.set()
+        return "queued"
+
+    async def get(self, now: Callable[[], float]) -> AnalysisFrame | None:
+        """Return the next fresh frame, discarding stale entries before delivery."""
+        while True:
+            while self._frames:
+                frame = self._frames.popleft()
+                self._bytes -= len(frame.jpeg)
+                current_mono = now()
+                if current_mono - frame.enqueued_mono > self.max_age_seconds:
+                    self.dropped["expired"] += 1
+                    self.last_drop_mono = current_mono
+                    continue
+                self.dequeued += 1
+                return frame
+            if self._closed:
+                return None
+            self._available.clear()
+            if self._frames or self._closed:
+                continue
+            await self._available.wait()
+
+    def complete(self) -> None:
+        self.completed += 1
+
+    def record_drop(self, reason: str) -> None:
+        self.dropped[reason] += 1
+        self.last_drop_mono = time.monotonic()
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def invalidate(self, reason: str = "generation_invalidated") -> None:
+        while self._frames:
+            frame = self._frames.popleft()
+            self._bytes -= len(frame.jpeg)
+            self.dropped[reason] += 1
+            self.last_drop_mono = time.monotonic()
+        self._closed = True
+        self._available.set()
+
+    def close(self) -> None:
+        """Finish input while allowing the consumer to drain still-fresh frames."""
+        self._closed = True
+        self._available.set()
+
+
+def bound_jpeg_buffer(buffer: bytearray, max_bytes: int = ANALYZER_MAX_JPEG_BUFFER_BYTES) -> bool:
+    """Trim an invalid/oversized partial image buffer; return whether data was discarded."""
+    if len(buffer) <= max_bytes:
+        return False
+    start = buffer.rfind(b"\xff\xd8")
+    if start >= 0 and len(buffer) - start <= max_bytes:
+        del buffer[:start]
+    else:
+        buffer.clear()
+    return True

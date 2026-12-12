@@ -1826,6 +1826,8 @@ async def test_reader_diagnostics_report_low_fps_for_same_live_process(tmp_path)
     cam.analysis_reader_stdout_wait_started_mono = 200.0
     cam.latest_frame_at = 200.0
     cam.analysis_frame_times.extend([160.0, 180.0, 200.0])
+    cam.analysis_consumer_frame_times.extend([160.0, 180.0, 200.0])
+    cam.analysis_consumer_last_completed_mono = 200.0
 
     state = svc._analysis_stream_status(cam, 200.5)
 
@@ -1887,12 +1889,15 @@ async def test_reader_diagnostics_identify_inference_consumer_stall(tmp_path, mo
 
     async with svc._reader_operation(cam, "yolox"):
         state = svc._analysis_stream_status(cam, 501.0)
-        assert state["readerLoopStage"] == "inference"
+        assert state["readerLoopStage"] == "waiting_for_stdout"
+        assert state["analysisConsumerStage"] == "inference"
+        assert state["analysisConsumerStageAgeSeconds"] == 1.0
         assert state["readerActiveOperation"] == "yolox"
         assert state["readerProcessingDurationMs"] == 1000.0
         assert state["readerOutputCondition"] == "frame_consumer_inference_busy"
 
-    assert cam.analysis_reader_loop_stage == "processing_frame"
+    assert cam.analysis_reader_loop_stage == "waiting_for_stdout"
+    assert cam.analysis_consumer_stage == "processing_frame"
     assert cam.analysis_reader_current_operation is None
 
 
@@ -1954,6 +1959,8 @@ async def test_analyzer_status_tracks_active_reader_freshness(tmp_path, monkeypa
 
     cam.frames_analyzed = 1
     cam.latest_frame_at = now
+    cam.analysis_consumer_last_completed_mono = now
+    cam.analysis_consumer_frame_times.append(now)
     assert not svc.status()["pairedCameras"][0]["analyzerStalled"]
     now += 180
     assert svc.status()["pairedCameras"][0]["analyzerStalled"]
@@ -1962,6 +1969,48 @@ async def test_analyzer_status_tracks_active_reader_freshness(tmp_path, monkeypa
     assert svc.status()["pairedCameras"][0]["analyzerStalled"]
     await svc._retire_camera(cam.device_id)
     assert svc.status()["pairedCameras"] == []
+
+
+def test_analyzer_consumer_fps_samples_are_hard_bounded():
+    cam = PairedCameraState(device_id="CAM_FPS", stream_url="rtsp://127.0.0.1/main")
+    sample_sets = (
+        cam.analysis_frame_times,
+        cam.analysis_reader_current_frame_times,
+        cam.analysis_consumer_frame_times,
+    )
+
+    for samples in sample_sets:
+        samples.extend(float(index) for index in range(aiport.ANALYZER_FPS_SAMPLE_LIMIT + 3))
+
+        assert samples.maxlen == aiport.ANALYZER_FPS_SAMPLE_LIMIT
+        assert len(samples) == aiport.ANALYZER_FPS_SAMPLE_LIMIT
+        assert samples[0] == 3.0
+        assert samples[-1] == float(aiport.ANALYZER_FPS_SAMPLE_LIMIT + 2)
+
+
+def test_analyzer_snapshot_latest_is_included_in_cache_limits():
+    snapshots = aiport.AnalyzerSnapshotFrames()
+    snapshots.MAX_FRAMES = 2
+    snapshots.MAX_BYTES = 8
+    try:
+        snapshots.retain((), None)
+        snapshots._store(1, b"1111")
+        snapshots._store(2, b"2222")
+        snapshots._store(3, b"3333")
+
+        assert snapshots.cached_frames == 2
+        assert snapshots.cached_bytes == 8
+        assert set(snapshots._frames) == {2, 3}
+        assert snapshots.latest == snapshots._frames[3]
+
+        snapshots.retain((2, 3), 2)
+        snapshots._store(4, b"4")
+        assert snapshots.cached_frames == 2
+        assert snapshots.cached_bytes == 8
+        assert snapshots.latest == b""
+        assert snapshots._latest_sequence == 0
+    finally:
+        snapshots.close()
 
 
 @pytest.mark.parametrize("enabled_in_protect", [True, False])
@@ -2115,7 +2164,7 @@ async def test_camera_clock_retries_local_startup_with_backoff(tmp_path, monkeyp
     attempts = []
     corrected_epoch = object()
     timestamp = AsyncMock(return_value=(102_500, corrected_epoch))
-    monkeypatch.setattr(aiport.CameraClock, "frame_timestamp", timestamp)
+    monkeypatch.setattr(aiport.CameraClock, "frame_timestamp_for_sequence", timestamp)
     monkeypatch.setattr(aiport.MotionGate, "has_motion", lambda *_: True)
     monkeypatch.setattr(cam.tracker, "update", Mock(return_value=[]))
     monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now))
@@ -2147,7 +2196,7 @@ async def test_camera_clock_retries_local_startup_with_backoff(tmp_path, monkeyp
         (101, True), (101, False), (102, False),
         (103, True), (104, True), (104, False), (105, True),
     ]
-    timestamp.assert_awaited_once_with(103_000, 103_000)
+    timestamp.assert_awaited_once_with(1, 103_000, 103_000, pts_source=None)
     fallback, still_fallback, recovered, fallback_again = [
         call.kwargs for call in cam.tracker.update.call_args_list
     ]
@@ -2332,8 +2381,9 @@ async def test_analyzer_normal_eof_records_sanitized_reader_diagnostics(
     )
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
 
-    async def stop_after_exit(_delay):
-        raise asyncio.CancelledError
+    async def stop_after_exit(delay):
+        if delay:
+            raise asyncio.CancelledError
 
     monkeypatch.setattr(asyncio, "sleep", stop_after_exit)
     with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
@@ -2363,6 +2413,193 @@ async def test_analyzer_normal_eof_records_sanitized_reader_diagnostics(
     assert "unit-test-secret" not in caplog.text
     assert "192.0.2.4/private" not in caplog.text
     assert "stderrCategory=authentication_rejected" in caplog.text
+
+
+async def test_analyzer_producer_drains_while_sequential_consumer_is_blocked(
+    tmp_path, monkeypatch
+):
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    svc.config.aiport.snapshot_max_width = 0
+    svc.config.aiport.camera_clock = ""
+    gate = asyncio.Event()
+    consumer_started = asyncio.Event()
+    source_frames = [_make_jpeg(color=(value, 40, 40)) for value in (30, 60, 90, 120)]
+    chunk = b"".join(source_frames)
+    reads = iter((chunk, b""))
+    analyzed_frames = []
+
+    async def read(_size):
+        return next(reads)
+
+    async def consume(_cam, jpeg, _now_mono, _decisions):
+        analyzed_frames.append(jpeg)
+        consumer_started.set()
+        await gate.wait()
+        return []
+
+    real_sleep = asyncio.sleep
+
+    async def finish_after_eof(delay):
+        if delay >= 0.5:
+            svc._cameras.clear()
+        await real_sleep(0)
+
+    monkeypatch.setattr(aiport.MotionGate, "has_motion", lambda *_args: True)
+    monkeypatch.setattr(svc, "_detect_objects", consume)
+    monkeypatch.setattr(asyncio, "sleep", finish_after_eof)
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=read),
+        stderr=stderr,
+        returncode=0,
+        wait=AsyncMock(return_value=0),
+        pid=4321,
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    task = asyncio.create_task(svc._analyze_camera_loop(cam))
+    try:
+        await asyncio.wait_for(consumer_started.wait(), timeout=2)
+        async with asyncio.timeout(2):
+            while cam.analysis_reader_current_run_frames < 4:
+                await asyncio.sleep(0.001)
+        buffer = cam.analysis_frame_buffer
+        assert buffer is not None
+        assert buffer.pending_sequences == (3, 4)
+        assert buffer.pending_count == buffer.max_frames == 2
+        assert buffer.dropped["dropped_oldest"] == 1
+        assert buffer.completed == 0
+    finally:
+        gate.set()
+    await asyncio.wait_for(task, timeout=2)
+
+    assert buffer.offered == buffer.enqueued == 4
+    assert buffer.dequeued == buffer.completed == 3
+    assert buffer.pending_count == buffer.pending_bytes == 0
+    assert buffer.pending_sequences == ()
+    assert analyzed_frames == [source_frames[index] for index in (0, 2, 3)]
+    assert cam.frames_analyzed == 3
+
+
+async def test_analyzer_consumer_failure_reaps_reader_and_discards_generation(
+    tmp_path, monkeypatch
+):
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    svc.config.aiport.snapshot_max_width = 0
+    svc.config.aiport.camera_clock = ""
+    monkeypatch.setattr(aiport.MotionGate, "has_motion", lambda *_args: True)
+    frame = _make_jpeg()
+    read_first_frame = True
+    never = asyncio.Event()
+
+    async def read(_size):
+        nonlocal read_first_frame
+        if read_first_frame:
+            read_first_frame = False
+            return frame
+        await never.wait()
+        return b""
+
+    async def fail_detection(*_args):
+        raise RuntimeError("synthetic consumer failure")
+
+    monkeypatch.setattr(svc, "_detect_objects", fail_detection)
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=read),
+        stderr=stderr,
+        returncode=None,
+        pid=4323,
+    )
+
+    def terminate():
+        proc.returncode = -15
+
+    proc.terminate = terminate
+    proc.wait = AsyncMock(side_effect=lambda: proc.returncode)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    real_sleep = asyncio.sleep
+
+    async def stop_after_cleanup(delay):
+        if delay >= 0.5:
+            svc._cameras.clear()
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", stop_after_cleanup)
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=2)
+
+    buffer = cam.analysis_frame_buffer
+    assert buffer is not None
+    assert buffer.dropped["consumer_failed"] == 1
+    assert buffer.pending_count == buffer.pending_bytes == 0
+    assert cam.analysis_consumer_last_error == "RuntimeError"
+    assert proc.returncode == -15
+    assert cam.analysis_reader_process is None
+
+
+async def test_analyzer_discards_inference_result_when_source_frame_expires(
+    tmp_path, monkeypatch
+):
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    svc.config.aiport.snapshot_max_width = 0
+    svc.config.aiport.camera_clock = ""
+    monkeypatch.setattr(aiport.MotionGate, "has_motion", lambda *_args: True)
+    monkeypatch.setattr(
+        aiport, "analysis_frame_is_fresh",
+        lambda frame, now: now - frame.received_mono <= 0.01,
+    )
+    detection_started = asyncio.Event()
+    finish_detection = asyncio.Event()
+    frame = _make_jpeg()
+    chunks = iter([frame, b""])
+
+    async def read(_size):
+        return next(chunks)
+
+    async def slow_detection(*_args):
+        detection_started.set()
+        await finish_detection.wait()
+        return []
+
+    monkeypatch.setattr(svc, "_detect_objects", slow_detection)
+    send_event = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc, "_emit_smart_event", send_event)
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=read),
+        stderr=stderr,
+        returncode=0,
+        wait=AsyncMock(return_value=0),
+        pid=4322,
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    real_sleep = asyncio.sleep
+
+    async def stop_after_exit(delay):
+        if delay >= 0.5:
+            raise asyncio.CancelledError
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", stop_after_exit)
+    task = asyncio.create_task(svc._analyze_camera_loop(cam))
+    await asyncio.wait_for(detection_started.wait(), timeout=2)
+    await real_sleep(0.02)
+    finish_detection.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+
+    buffer = cam.analysis_frame_buffer
+    assert buffer is not None
+    assert buffer.completed == 0
+    assert buffer.dropped["expired_in_consumer"] == 1
+    assert cam.analysis_consumer_last_completed_mono == 0
+    assert cam.tracker.last_frame_wall_ms is None
+    send_event.assert_not_awaited()
 
 
 async def test_analyzer_controlled_reader_cancellation_records_signal_without_warning(
@@ -2903,6 +3140,9 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
     svc._clock_offset_ms = 250
     now = 100.0
     monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+    # This case verifies the event's source timestamp contract independently of R5 freshness
+    # policy; stale-frame rejection is covered by the dedicated expiry test above.
+    monkeypatch.setattr(aiport, "analysis_frame_is_fresh", lambda *_args: True)
     if with_relay:
         cam.relay = SimpleNamespace(
             current_clocks=lambda: (int(now * 1000) + svc._clock_offset_ms, int((now - 80) * 1000)),
@@ -2979,6 +3219,8 @@ async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
     now = 100.0
     clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now)
     monkeypatch.setattr(aiport, "time", clock)
+    # This test isolates queued-frame timestamp behavior from the real-time age policy.
+    monkeypatch.setattr(aiport, "analysis_frame_is_fresh", lambda *_args: True)
     monkeypatch.setattr(aiport_flv, "time", clock)
     monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
     relay = cam.relay = svc._create_camera_relay(cam)
@@ -3144,6 +3386,36 @@ async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch)
     # The first frame only seeds the baseline; the second is tracked with its 1280px twin.
     assert [call.args[1] for call in update.call_args_list] == [big[1]]
     assert cam.latest_frame_at > 0 and cam.snapshot_frames is None
+
+
+async def test_analyzer_does_not_retain_oversize_live_jpeg(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.snapshot_max_width = 0
+    svc.config.aiport.camera_clock = ""
+    maximum = aiport.BoundedAnalysisFrameBuffer().max_frame_bytes
+    oversize = b"\xff\xd8" + (b"x" * maximum) + b"\xff\xd9"
+    reads = 0
+
+    async def next_frame(_size):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return oversize
+        svc._cameras.clear()
+        return b""
+
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=next_frame), stderr=None, returncode=0, wait=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+
+    await svc._analyze_camera_loop(cam)
+
+    assert cam.latest_frame == b""
+    assert cam.latest_frame_at == 0.0
+    assert cam.analysis_reader_current_run_frames == 1
+    assert cam.analysis_frame_buffer is not None
+    assert cam.analysis_frame_buffer.dropped["oversize"] == 1
 
 
 @pytest.mark.parametrize("enabled", [False, True])

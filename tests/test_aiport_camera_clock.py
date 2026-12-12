@@ -24,6 +24,24 @@ async def test_camera_clock_preserves_timing_when_inference_falls_behind():
     assert await clock.frame_timestamp(1_041_000, 1_040_950) == (1_009_250, epoch)
 
 
+async def test_camera_clock_matches_frame_pts_by_source_sequence_after_queue_drops():
+    clock = CameraClock()
+    for pts in range(8):
+        clock.observe(_probe_packet(100 + pts, pts), 1_005_000 + pts * 1000)
+
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(b"".join(f"keystone_frame {pts} 1/1\n".encode() for pts in range(8)))
+    stderr.feed_eof()
+    await clock.read_stderr(stderr, sequence_frames=True)
+
+    # Source frames 2–6 were dropped before inference. Frame 7 must not take frame 2's PTS.
+    wall_ms, epoch = await clock.frame_timestamp_for_sequence(7, 1_050_000, 1_020_000)
+    assert wall_ms == 1_041_000
+    assert epoch is not None
+    assert await clock._frame_pts(1, 0.01) == 0
+    assert not clock.frame_times.qsize()
+
+
 async def test_camera_clock_recalibrates_after_reference_goes_backward():
     clock = CameraClock()
     for t in range(12):

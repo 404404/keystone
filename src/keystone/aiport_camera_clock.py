@@ -6,7 +6,7 @@ import asyncio
 import logging
 import struct
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from fractions import Fraction
 
 LOG = logging.getLogger(__name__)
@@ -25,6 +25,11 @@ class CameraClock:
 
     def __init__(self) -> None:
         self.frame_times: asyncio.Queue[int] = asyncio.Queue(maxsize=MAX_PENDING_FRAMES)
+        self.frame_times_by_sequence: OrderedDict[int, int] = OrderedDict()
+        self.frame_stats_sequence = 0
+        self._frame_stats_discard_before = 1
+        self.frame_stats_eof = False
+        self._frame_stats_arrived = asyncio.Event()
         self.origin_mono_ms: float | None = None
         self._offset_minima: deque[tuple[int, int]] = deque()
         self.reference_at_zero_ms: int | None = None
@@ -173,19 +178,38 @@ class CameraClock:
                 device_id, self.samples, self.origin_mono_ms, not self.failed and self.samples > 0,
             )
 
-    async def read_stderr(self, stream: asyncio.StreamReader) -> bytes:
+    async def read_stderr(
+        self, stream: asyncio.StreamReader, *, sequence_frames: bool = False
+    ) -> bytes:
         tail = bytearray()
-        while line := await stream.readline():
-            if line.startswith(b"keystone_frame "):
-                if not self.failed:
-                    try:
-                        _, ticks, time_base = line.split()
-                        self.frame_times.put_nowait(round(int(ticks) * Fraction(time_base.decode()) * 1000))
-                    except (ValueError, ZeroDivisionError, asyncio.QueueFull):
-                        self.failed = True
-            else:
-                tail.extend(line)
-                del tail[:-4096]
+        try:
+            while line := await stream.readline():
+                if line.startswith(b"keystone_frame "):
+                    if not self.failed:
+                        try:
+                            _, ticks, time_base = line.split()
+                            pts_ms = round(int(ticks) * Fraction(time_base.decode()) * 1000)
+                            if sequence_frames:
+                                self.frame_stats_sequence += 1
+                                if self.frame_stats_sequence < self._frame_stats_discard_before:
+                                    pass
+                                elif len(self.frame_times_by_sequence) >= MAX_PENDING_FRAMES:
+                                    self.frame_times_by_sequence.clear()
+                                    self.failed = True
+                                else:
+                                    self.frame_times_by_sequence[self.frame_stats_sequence] = pts_ms
+                                self._frame_stats_arrived.set()
+                            else:
+                                self.frame_times.put_nowait(pts_ms)
+                        except (ValueError, ZeroDivisionError, asyncio.QueueFull):
+                            self.failed = True
+                            self._frame_stats_arrived.set()
+                else:
+                    tail.extend(line)
+                    del tail[:-4096]
+        finally:
+            self.frame_stats_eof = True
+            self._frame_stats_arrived.set()
         return bytes(tail)
 
     async def frame_timestamp(
@@ -200,16 +224,71 @@ class CameraClock:
                 # Losing one PTS makes the remaining FIFO association unsafe.
                 source.failed = True
             else:
-                calibration = None if self.failed else self._calibration_for_pts(pts_ms)
-                if calibration is not None:
-                    pts_origin_ms, epoch = calibration
-                    # Arrival calibration stays on the monotonic clock. Apply host
-                    # and Protect wall-clock corrections only when stamping the frame.
-                    wall_offset_ms = read_wall_ms - read_mono_ms
-                    wall_ms = min(pts_origin_ms + pts_ms + wall_offset_ms, read_wall_ms)
-                    return self._timestamp_in_protect_clock(wall_ms, epoch, wall_offset_ms)
+                return self._timestamp_from_pts(pts_ms, read_wall_ms, read_mono_ms)
         # Read timestamps can be far ahead of the camera timeline during a backlog.
         return read_wall_ms, None
+
+    async def frame_timestamp_for_sequence(
+        self,
+        sequence: int,
+        read_wall_ms: int,
+        read_mono_ms: int,
+        *,
+        pts_source: CameraClock | None = None,
+        timeout: float = 0.5,
+    ) -> tuple[int, object | None]:
+        """Resolve the PTS for one output JPEG; callers can keep draining stdout meanwhile."""
+        source = self if pts_source is None else pts_source
+        pts_ms = await source._frame_pts(sequence, timeout)
+        if pts_ms is None or self.failed:
+            return read_wall_ms, None
+        return self._timestamp_from_pts(pts_ms, read_wall_ms, read_mono_ms)
+
+    async def _frame_pts(self, sequence: int, timeout: float) -> int | None:
+        if self.failed or sequence < self._frame_stats_discard_before:
+            return None
+        try:
+            async with asyncio.timeout(timeout):
+                while True:
+                    pts_ms = self.frame_times_by_sequence.pop(sequence, None)
+                    if pts_ms is not None:
+                        return pts_ms
+                    if self.failed or self.frame_stats_eof or self.frame_stats_sequence >= sequence:
+                        self.failed = True
+                        return None
+                    self._frame_stats_arrived.clear()
+                    if (
+                        sequence in self.frame_times_by_sequence
+                        or self.failed
+                        or self.frame_stats_eof
+                        or self.frame_stats_sequence >= sequence
+                    ):
+                        continue
+                    await self._frame_stats_arrived.wait()
+        except TimeoutError:
+            self.failed = True
+            self.frame_times_by_sequence.clear()
+            return None
+
+    def discard_frame_timestamps_before(self, sequence: int) -> None:
+        """Forget PTS values for dropped source frames while retaining active/queued frames."""
+        self._frame_stats_discard_before = max(self._frame_stats_discard_before, sequence)
+        for frame_sequence in tuple(self.frame_times_by_sequence):
+            if frame_sequence < self._frame_stats_discard_before:
+                self.frame_times_by_sequence.pop(frame_sequence, None)
+
+    def _timestamp_from_pts(
+        self, pts_ms: int, read_wall_ms: int, read_mono_ms: int
+    ) -> tuple[int, object | None]:
+        calibration = None if self.failed else self._calibration_for_pts(pts_ms)
+        if calibration is None:
+            return read_wall_ms, None
+        pts_origin_ms, epoch = calibration
+        # Arrival calibration stays on the monotonic clock. Apply host and Protect wall-clock
+        # corrections only when the frame is stamped.
+        wall_offset_ms = read_wall_ms - read_mono_ms
+        wall_ms = min(pts_origin_ms + pts_ms + wall_offset_ms, read_wall_ms)
+        return self._timestamp_in_protect_clock(wall_ms, epoch, wall_offset_ms)
 
     def _timestamp_in_protect_clock(
         self, wall_ms: int, calibration_epoch: object, wall_offset_ms: int,

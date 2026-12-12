@@ -302,6 +302,7 @@ async def test_analysis_profile_selection_persists_binding_without_changing_prot
     def activate_analysis(_cam):
         cam.analysis_status = "active"
         cam.latest_frame_at = 1.0
+        cam.analysis_consumer_last_completed_mono = 1.0
         cam.analysis_ready_event.set()
 
     monkeypatch.setattr(svc, "_ensure_analyzer", activate_analysis)
@@ -321,6 +322,7 @@ async def test_analysis_profile_selection_persists_binding_without_changing_prot
     assert status["activeAnalysisProfile"] is None
     cam.analysis_status = "active"
     cam.latest_frame_at = 1.0
+    cam.analysis_consumer_last_completed_mono = 1.0
     paired_relay.running = True
     cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=123)
     cam.analyzer_task = SimpleNamespace(done=lambda: False)
@@ -344,6 +346,7 @@ async def test_analysis_status_requires_live_reader_and_fresh_frame_not_shared_r
     svc._cameras[cam.device_id] = cam
     cam.analysis_status = "active"
     cam.latest_frame_at = 100.0
+    cam.analysis_consumer_last_completed_mono = 100.0
     relay.running = True
 
     status = svc._analysis_stream_status(cam, 101.0)

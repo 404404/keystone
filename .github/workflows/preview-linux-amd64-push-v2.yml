@@ -5,6 +5,7 @@ on:
     branches:
       - codex/independent-analysis-camera-management
       - codex/b2-r-reader-diagnostics
+      - codex/r5-bounded-analyzer-pipeline
 
 permissions:
   contents: read
