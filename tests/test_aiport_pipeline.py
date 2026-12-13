@@ -1,7 +1,13 @@
 from keystone.aiport_pipeline import (
+    ANALYZER_MAX_FRAME_AGE_SECONDS,
+    ANALYZER_MAX_PROCESSING_SECONDS,
+    ANALYZER_MAX_RESULT_AGE_SECONDS,
     AnalysisFrame,
     BoundedAnalysisFrameBuffer,
     analysis_frame_is_fresh,
+    analysis_processing_is_within_deadline,
+    analysis_result_expiry_reason,
+    analysis_result_is_valid,
     bound_jpeg_buffer,
 )
 
@@ -15,6 +21,30 @@ def test_analysis_frame_freshness_uses_source_receive_time():
     assert analysis_frame_is_fresh(frame, 15.0)
     assert not analysis_frame_is_fresh(frame, 15.001)
     assert analysis_frame_is_fresh(frame, 20.0, max_age_seconds=10.0)
+
+
+def test_queue_wait_and_consumer_processing_have_separate_budgets():
+    frames = BoundedAnalysisFrameBuffer()
+    assert frames.max_age_seconds == ANALYZER_MAX_FRAME_AGE_SECONDS == 5.0
+    assert frames.max_processing_seconds == ANALYZER_MAX_PROCESSING_SECONDS == 12.0
+    assert ANALYZER_MAX_RESULT_AGE_SECONDS == 17.0
+    # A frame can wait only five seconds for admission; once admitted, its bounded
+    # processing window is measured independently from that queue wait.
+    assert analysis_frame_is_fresh(_frame(1, b"jpeg", now=10.0), 14.999)
+    assert analysis_processing_is_within_deadline(15.0, 26.999)
+    assert not analysis_processing_is_within_deadline(15.0, 27.001)
+    frame = _frame(1, b"jpeg", now=10.0)
+    assert analysis_result_is_valid(frame, 14.999, 26.99)
+    assert not analysis_result_is_valid(frame, 14.999, 27.001)
+    assert analysis_result_expiry_reason(frame, 14.999, 27.001) == "processing_deadline_exceeded"
+    assert analysis_result_expiry_reason(
+        frame, 21.0, 26.0, max_processing_seconds=12.0, max_result_age_seconds=15.0,
+    ) == "result_age_exceeded"
+    # Once admitted, model work may last over five seconds. The queue has already
+    # enforced that limit before processing starts.
+    admitted = _frame(2, b"jpeg", now=30.0)
+    assert not analysis_frame_is_fresh(admitted, 37.0)
+    assert analysis_result_is_valid(admitted, 30.0, 37.0)
 
 
 async def test_bounded_buffer_drops_oldest_and_preserves_source_sequences():

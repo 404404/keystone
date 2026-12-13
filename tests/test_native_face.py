@@ -7,6 +7,7 @@ import json
 import ssl
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import aiohttp
 import numpy as np
@@ -624,6 +625,30 @@ async def test_aiport_emits_face_track_with_embedding_and_crop(tmp_path):
     assert face_attr["faceMask"] == {"confidence": 90, "val": "face"}
     assert attrs[str(person_tid)]["associatedFaceTrackerID"] == face_tid
     assert {d["objectType"] for d in payload["descriptors"]} == {"person", "face"}
+
+
+async def test_face_scan_results_can_be_deferred_until_analyzer_accepts_frame(tmp_path, monkeypatch):
+    frame = _jpeg()
+    person = Detection("person", 0.9, (450, 180, 150, 700), (0.45, 0.18, 0.60, 0.88))
+    face = _face((300, 100, 350, 150), _unit(50), ts=None, image=frame)
+    svc = _aiport(tmp_path, recognizer=_FakeFaceRecognizer([face]))
+    cam = PairedCameraState(device_id="CAM-DEFER", stream_url="rtsp://x", enabled_types={"person", "face"})
+    cam.tracker = SmartDetectTracker(
+        device_id=cam.device_id, snapshots=SnapshotRingBuffer(), allowed_types=set(cam.enabled_types)
+    )
+    record_activity = AsyncMock()
+    monkeypatch.setattr(svc, "_record_activity", record_activity)
+
+    faces = await svc._maybe_scan_faces(cam, [person], frame, 100.0, defer_commit=True)
+
+    assert faces == [face]
+    assert cam.faces_detected == svc.total_faces == 0
+    record_activity.assert_not_awaited()
+
+    await svc._record_face_detections(cam, faces)
+
+    assert cam.faces_detected == svc.total_faces == 1
+    record_activity.assert_awaited_once()
 
 
 async def test_aiport_face_scan_requires_face_type_enabled(tmp_path):

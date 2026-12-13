@@ -78,11 +78,13 @@ from .aiport_flv import (
 from .aiport_package import DFinePackageDetector, PackageCameraState
 from .aiport_pipeline import (
     FRAME_PROCESS_COMPLETED,
-    FRAME_PROCESS_EXPIRED,
     FRAME_PROCESS_GENERATION_INVALIDATED,
+    FRAME_PROCESS_PROCESSING_DEADLINE,
+    FRAME_PROCESS_RESULT_TOO_OLD,
     AnalysisFrame,
     BoundedAnalysisFrameBuffer,
-    analysis_frame_is_fresh,
+    analysis_result_expiry_reason,
+    analysis_result_is_valid,
     bound_jpeg_buffer,
 )
 from .aiport_profile_probe import (
@@ -4253,6 +4255,13 @@ class AiPortService:
             "analysisQueueCapacityFrames": (
                 frame_buffer.max_frames if frame_buffer is not None else None
             ),
+            "analysisMaxProcessingSeconds": (
+                frame_buffer.max_processing_seconds if frame_buffer is not None else None
+            ),
+            "analysisMaxResultAgeSeconds": (
+                frame_buffer.max_age_seconds + frame_buffer.max_processing_seconds
+                if frame_buffer is not None else None
+            ),
             "analysisQueueCapacityBytes": (
                 frame_buffer.max_bytes if frame_buffer is not None else None
             ),
@@ -5387,7 +5396,13 @@ class AiPortService:
             cam.relay = None
 
     async def _maybe_scan_faces(
-        self, cam: PairedCameraState, dets: list[Any], frame: bytes, now_mono: float
+        self,
+        cam: PairedCameraState,
+        dets: list[Any],
+        frame: bytes,
+        now_mono: float,
+        *,
+        defer_commit: bool = False,
     ) -> list[DetectedFace] | None:
         """Throttled native face extraction while a person is visible (shared FaceRecognizer)."""
         recognizer = self.face_recognizer
@@ -5413,44 +5428,50 @@ class AiPortService:
         except Exception as exc:
             LOG.debug("AI Port face scan failed for %s: %s", cam.device_id, exc)
             return None
-        if faces:
-            cam.faces_detected += len(faces)
-            self.total_faces += len(faces)
-            cam_name = self._camera_name(cam.device_id) or cam.device_id
-            matched_ids = [
-                {"name": f.match.name, "source": "face", "similarity": round(f.match.similarity, 4)}
-                for f in faces
-                if f.match is not None
-            ]
-            thumb_bytes: bytes | None = None
-            try:
-                thumb_bytes = faces[0].crop_jpeg(max_side=128)
-            except Exception:
-                thumb_bytes = None
-            names = ", ".join(m["name"] for m in matched_ids)
-            desc = (
-                f"AI Port face matched: {names}"
-                if names
-                else f"AI Port detected {len(faces)} quality face(s) for Protect"
-            )
-            await self._record_activity(
-                {
-                    "kind": "face",
-                    "source": "aiport",
-                    "cameraId": cam.device_id,
-                    "cameraName": cam_name,
-                    "identities": matched_ids,
-                    "faces": {
-                        "framesScanned": 1,
-                        "detections": len(faces),
-                        "qualityFaces": len(faces),
-                        "matches": [f.match.to_dict() for f in faces if f.match is not None],
-                    },
-                    "description": desc,
-                },
-                thumb_jpeg=thumb_bytes,
-            )
+        if faces and not defer_commit:
+            await self._record_face_detections(cam, faces)
         return faces
+
+    async def _record_face_detections(
+        self, cam: PairedCameraState, faces: list[DetectedFace]
+    ) -> None:
+        if not faces:
+            return
+        cam.faces_detected += len(faces)
+        self.total_faces += len(faces)
+        cam_name = self._camera_name(cam.device_id) or cam.device_id
+        matched_ids = [
+            {"name": f.match.name, "source": "face", "similarity": round(f.match.similarity, 4)}
+            for f in faces
+            if f.match is not None
+        ]
+        try:
+            thumb_bytes = faces[0].crop_jpeg(max_side=128)
+        except Exception:
+            thumb_bytes = None
+        names = ", ".join(m["name"] for m in matched_ids)
+        desc = (
+            f"AI Port face matched: {names}"
+            if names
+            else f"AI Port detected {len(faces)} quality face(s) for Protect"
+        )
+        await self._record_activity(
+            {
+                "kind": "face",
+                "source": "aiport",
+                "cameraId": cam.device_id,
+                "cameraName": cam_name,
+                "identities": matched_ids,
+                "faces": {
+                    "framesScanned": 1,
+                    "detections": len(faces),
+                    "qualityFaces": len(faces),
+                    "matches": [f.match.to_dict() for f in faces if f.match is not None],
+                },
+                "description": desc,
+            },
+            thumb_jpeg=thumb_bytes,
+        )
 
     def _lpr_ready_for(self, cam: PairedCameraState) -> bool:
         return bool(
@@ -5461,18 +5482,27 @@ class AiPortService:
             and cam.tracker is not None
         )
 
-    async def _run_lpr(self, cam: PairedCameraState, frame: bytes, wall_ms: int) -> None:
+    async def _run_lpr(
+        self,
+        cam: PairedCameraState,
+        frame: bytes,
+        wall_ms: int,
+        *,
+        result_is_valid: Callable[[], bool] | None = None,
+    ) -> None:
         """Read plates on this frame's moving vehicle tracks that have no locked plate yet."""
         assert self.lpr is not None and cam.tracker is not None
         candidates = cam.tracker.lpr_candidates(wall_ms, lock_conf=LPR_LOCK_CONFIDENCE)
         if not candidates:
+            return
+        plates = await self._scan_plates(cam, frame, wall_ms, candidates)
+        if result_is_valid is not None and not result_is_valid():
             return
         for tid, _box in candidates:
             cam.tracker.note_lpr_attempt(tid)
         active_tids = {tid for tid, _box in candidates}
         for stale_tid in [tid for tid in cam.plate_votes if tid not in active_tids]:
             cam.plate_votes.pop(stale_tid, None)
-        plates = await self._scan_plates(cam, frame, wall_ms, candidates)
         for plate in plates:
             tid = plate.vehicle_tracker_id
             if tid is None:
@@ -5611,8 +5641,9 @@ class AiPortService:
         now_mono: float,
         *,
         has_motion: bool = True,
+        defer_commit: bool = False,
     ) -> list[Any]:
-        """Throttled lazy D-FINE + optional CLIP package scan with arrival-only suppression."""
+        """Run the throttled lazy package scan, optionally deferring result side effects."""
         if not self._package_enabled_for(cam):
             return []
         if now_mono < self._package_retry_after:
@@ -5653,10 +5684,26 @@ class AiPortService:
         cam.package_inference_last_ms = round((infer_finished - infer_started) * 1000, 2)
         cam.package_inference_times.append((infer_finished, cam.package_inference_last_ms))
 
-        arrivals = pkg_state.filter_arrivals(verified, now_mono)
+        if defer_commit:
+            return verified
+        arrivals = self._commit_package_arrivals(cam, verified, now_mono)
+        await self._record_package_arrivals(cam, arrivals)
+        return arrivals
+
+    def _commit_package_arrivals(
+        self, cam: PairedCameraState, detections: list[Any], now_mono: float
+    ) -> list[Any]:
+        """Apply package suppression and counters only after the analyzer accepts the frame."""
+        arrivals = self._get_package_state(cam).filter_arrivals(detections, now_mono)
         if arrivals:
             cam.packages_detected += len(arrivals)
             self.total_packages += len(arrivals)
+        return arrivals
+
+    async def _record_package_arrivals(
+        self, cam: PairedCameraState, arrivals: list[Any]
+    ) -> None:
+        if arrivals:
             best_conf = max(d.confidence for d in arrivals)
             cam_name = self._camera_name(cam.device_id) or cam.device_id
             await self._record_activity(
@@ -5678,7 +5725,6 @@ class AiPortService:
                 len(arrivals),
                 best_conf,
             )
-        return arrivals
 
     async def _emit_smart_event(self, cam: PairedCameraState, payload: dict[str, Any]) -> None:
         if not await self._send_msg("EventSmartDetect", payload):
@@ -5955,7 +6001,53 @@ class AiPortService:
                 cam.analysis_consumer_last_error = None
                 cam.analysis_consumer_stage = "waiting_for_frame"
                 cam.analysis_consumer_stage_started_mono = time.monotonic()
-                run_state: dict[str, int | None] = {"source_sequence": 0, "active_sequence": None}
+                run_state: dict[str, int | float | bool | None] = {
+                    "source_sequence": 0,
+                    "active_sequence": None,
+                    "committed": False,
+                    "commit_mono": None,
+                }
+
+                def record_consumer_completion(
+                    frame: AnalysisFrame, processing_started: float,
+                    *,
+                    state=run_state,
+                    buffer=frame_buffer,
+                ) -> None:
+                    committed = bool(state["committed"])
+                    finished = (
+                        float(state["commit_mono"])
+                        if committed and state["commit_mono"] is not None
+                        else time.monotonic()
+                    )
+                    buffer.complete()
+                    cam.analysis_consumer_frame_times.append(finished)
+                    while (
+                        cam.analysis_consumer_frame_times
+                        and finished - cam.analysis_consumer_frame_times[0] > 60
+                    ):
+                        cam.analysis_consumer_frame_times.popleft()
+                    cam.analysis_consumer_last_completed_mono = finished
+                    cam.analysis_consumer_last_frame_age_ms = round(
+                        max(0.0, (finished - frame.received_mono) * 1000), 2,
+                    )
+                    cam.analysis_consumer_last_processing_ms = round(
+                        max(0.0, (finished - processing_started) * 1000), 2,
+                    )
+                    cam.analysis_consumer_processing_ms.append(
+                        (finished, max(0.0, (finished - processing_started) * 1000))
+                    )
+                    cam.analysis_status = "active"
+                    state["committed"] = False
+                    state["commit_mono"] = None
+
+                def clear_consumer_active(*, state=run_state) -> None:
+                    state["active_sequence"] = None
+                    cam.analysis_consumer_active_sequence = None
+                    cam.analysis_consumer_active_started_mono = 0.0
+                    cam.analysis_consumer_active_frame_received_mono = 0.0
+                    cam.analysis_consumer_stage = "waiting_for_frame"
+                    cam.analysis_consumer_stage_started_mono = time.monotonic()
 
                 def frame_is_current(frame: AnalysisFrame) -> bool:
                     return (
@@ -5987,9 +6079,11 @@ class AiPortService:
                 async def process_frame(
                     frame: AnalysisFrame,
                     *,
+                    processing_started_mono: float,
                     reader_clock=camera_clock,
                     subscription=local,
                     snapshots=snapshot_frames,
+                    state=run_state,
                 ) -> str:
                     nonlocal baseline_seeded, last_forced_infer, read_clock_epoch
                     nonlocal read_clock_offset_ms
@@ -6010,8 +6104,12 @@ class AiPortService:
                             pts_source=reader_clock if media_clock is not reader_clock else None,
                         )
                         stream_ms = max(0, stream_ms + wall_ms - read_wall_ms)
-                        if not analysis_frame_is_fresh(frame, time.monotonic()):
-                            return FRAME_PROCESS_EXPIRED
+                        if not frame_is_current(frame):
+                            return FRAME_PROCESS_GENERATION_INVALIDATED
+                        if expiry_reason := analysis_result_expiry_reason(
+                            frame, processing_started_mono, time.monotonic(),
+                        ):
+                            return expiry_reason
                         if frame.source_sequence == 10:
                             LOG.info(
                                 "AI Port camera clock cam=%s samples=%d valid=%s correctionMs=%d originMonoMs=%s",
@@ -6043,10 +6141,14 @@ class AiPortService:
                             dets = await self._detect_objects(cam, frame_bytes, now_mono, animal_decisions)
                         if not frame_is_current(frame):
                             return FRAME_PROCESS_GENERATION_INVALIDATED
-                        if not analysis_frame_is_fresh(frame, time.monotonic()):
-                            return FRAME_PROCESS_EXPIRED
+                        if expiry_reason := analysis_result_expiry_reason(
+                            frame, processing_started_mono, time.monotonic(),
+                        ):
+                            return expiry_reason
                         baseline_seeded = True
                         cam.tracker.seed_baseline(dets, wall_ms=wall_ms)
+                        state["committed"] = True
+                        state["commit_mono"] = time.monotonic()
                         return FRAME_PROCESS_COMPLETED
 
                     package_followup_due = self._package_followup_due(cam, now_mono)
@@ -6064,27 +6166,39 @@ class AiPortService:
                         all_dets = []
                         faces = None
                         has_vehicle = False
+                        package_detections = []
+                        package_arrivals = []
+                        plate_detections = []
+                        plates_to_record = []
                         snapshot_frame = frame_bytes
                         if should_infer:
                             last_forced_infer = now_mono
                             dets = await self._detect_objects(cam, frame_bytes, now_mono, animal_decisions)
                             if not frame_is_current(frame):
                                 return FRAME_PROCESS_GENERATION_INVALIDATED
-                            if not analysis_frame_is_fresh(frame, time.monotonic()):
-                                return FRAME_PROCESS_EXPIRED
-                            faces = await self._maybe_scan_faces(cam, dets, frame_bytes, now_mono)
-                            if not frame_is_current(frame):
-                                return FRAME_PROCESS_GENERATION_INVALIDATED
-                            if not analysis_frame_is_fresh(frame, time.monotonic()):
-                                return FRAME_PROCESS_EXPIRED
-                            pkg_dets = await self._maybe_scan_packages(
-                                cam, dets, frame_bytes, now_mono, has_motion=has_motion,
+                            if expiry_reason := analysis_result_expiry_reason(
+                                frame, processing_started_mono, time.monotonic(),
+                            ):
+                                return expiry_reason
+                            faces = await self._maybe_scan_faces(
+                                cam, dets, frame_bytes, now_mono, defer_commit=True,
                             )
                             if not frame_is_current(frame):
                                 return FRAME_PROCESS_GENERATION_INVALIDATED
-                            if not analysis_frame_is_fresh(frame, time.monotonic()):
-                                return FRAME_PROCESS_EXPIRED
-                            all_dets = dets + pkg_dets
+                            if expiry_reason := analysis_result_expiry_reason(
+                                frame, processing_started_mono, time.monotonic(),
+                            ):
+                                return expiry_reason
+                            package_detections = await self._maybe_scan_packages(
+                                cam, dets, frame_bytes, now_mono, has_motion=has_motion,
+                                defer_commit=True,
+                            )
+                            if not frame_is_current(frame):
+                                return FRAME_PROCESS_GENERATION_INVALIDATED
+                            if expiry_reason := analysis_result_expiry_reason(
+                                frame, processing_started_mono, time.monotonic(),
+                            ):
+                                return expiry_reason
                             has_vehicle = any(d.object_type == "vehicle" for d in dets)
                             if (
                                 not has_vehicle
@@ -6095,25 +6209,36 @@ class AiPortService:
                                 for plate in await self._scan_plates(cam, frame_bytes, wall_ms, []):
                                     if not frame_is_current(frame):
                                         return FRAME_PROCESS_GENERATION_INVALIDATED
-                                    if not analysis_frame_is_fresh(frame, time.monotonic()):
-                                        return FRAME_PROCESS_EXPIRED
+                                    if expiry_reason := analysis_result_expiry_reason(
+                                        frame, processing_started_mono, time.monotonic(),
+                                    ):
+                                        return expiry_reason
                                     det = Detection(
                                         "licensePlate", plate.det_score, plate.box_1000,
                                         plate.box_norm, plate=plate,
                                     )
                                     if cam.tracker.matches_zone(det):
-                                        all_dets.append(det)
-                                        await self._record_plate(cam, plate)
+                                        plate_detections.append(det)
+                                        plates_to_record.append(plate)
 
-                            cam.detections_processed += len(all_dets)
-                            if snapshots is not None and all_dets:
+                            if snapshots is not None and (dets or package_detections or plate_detections):
                                 snapshot_frame = (
                                     await snapshots.frame(frame.source_sequence) or frame_bytes
                                 )
                         if not frame_is_current(frame):
                             return FRAME_PROCESS_GENERATION_INVALIDATED
-                        if not analysis_frame_is_fresh(frame, time.monotonic()):
-                            return FRAME_PROCESS_EXPIRED
+                        if expiry_reason := analysis_result_expiry_reason(
+                            frame, processing_started_mono, time.monotonic(),
+                        ):
+                            return expiry_reason
+                        # Freshness and generation are checked at this synchronous commit boundary.
+                        # Once accepted, finish its side effects even if the reader advances later.
+                        if should_infer:
+                            package_arrivals = self._commit_package_arrivals(
+                                cam, package_detections, now_mono,
+                            )
+                            all_dets = dets + package_arrivals + plate_detections
+                            cam.detections_processed += len(all_dets)
                         events = cam.tracker.update(
                             all_dets,
                             snapshot_frame,
@@ -6127,11 +6252,13 @@ class AiPortService:
                         )
                         if should_infer:
                             self._update_package_person_state(cam, dets, now_mono)
+                        state["committed"] = True
+                        state["commit_mono"] = time.monotonic()
+                        await self._record_face_detections(cam, faces or [])
+                        await self._record_package_arrivals(cam, package_arrivals)
+                        for plate in plates_to_record:
+                            await self._record_plate(cam, plate)
                         for ev_payload in events:
-                            if not frame_is_current(frame):
-                                return FRAME_PROCESS_GENERATION_INVALIDATED
-                            if not analysis_frame_is_fresh(frame, time.monotonic()):
-                                return FRAME_PROCESS_EXPIRED
                             if media_clock is not None and ev_payload.get("edgeType") in {"enter", "leave"}:
                                 LOG.info(
                                     "AI Port camera clock event cam=%s edge=%s readWallMs=%d "
@@ -6151,7 +6278,17 @@ class AiPortService:
                         ):
                             tracked_wall_ms = cam.tracker.last_frame_wall_ms
                             assert tracked_wall_ms is not None
-                            await self._run_lpr(cam, frame_bytes, tracked_wall_ms)
+                            await self._run_lpr(
+                                cam,
+                                frame_bytes,
+                                tracked_wall_ms,
+                                result_is_valid=lambda: (
+                                    frame_is_current(frame)
+                                    and analysis_result_is_valid(
+                                        frame, processing_started_mono, time.monotonic(),
+                                    )
+                                ),
+                            )
                     return FRAME_PROCESS_COMPLETED
 
                 async def consume_frames(
@@ -6164,6 +6301,8 @@ class AiPortService:
                     assert buffer is not None
                     while frame := await buffer.get(time.monotonic):
                         state["active_sequence"] = frame.source_sequence
+                        state["committed"] = False
+                        state["commit_mono"] = None
                         update_frame_retention()
                         cam.analysis_consumer_active_sequence = state["active_sequence"]
                         cam.analysis_consumer_stage = "processing_frame"
@@ -6179,45 +6318,33 @@ class AiPortService:
                             (processing_started, max(0.0, (processing_started - frame.enqueued_mono) * 1000))
                         )
                         try:
-                            processing_result = await process_frame(frame)
+                            processing_result = await process_frame(
+                                frame, processing_started_mono=processing_started,
+                            )
                         except asyncio.CancelledError:
+                            if state["committed"]:
+                                record_consumer_completion(frame, processing_started)
+                                clear_consumer_active()
                             raise
                         except Exception as exc:
+                            if state["committed"]:
+                                record_consumer_completion(frame, processing_started)
+                                clear_consumer_active()
                             cam.analysis_consumer_last_error = type(exc).__name__
                             raise
                         if processing_result == FRAME_PROCESS_COMPLETED:
-                            finished = time.monotonic()
-                            buffer.complete()
-                            cam.analysis_consumer_frame_times.append(finished)
-                            while (
-                                cam.analysis_consumer_frame_times
-                                and finished - cam.analysis_consumer_frame_times[0] > 60
-                            ):
-                                cam.analysis_consumer_frame_times.popleft()
-                            cam.analysis_consumer_last_completed_mono = finished
-                            cam.analysis_consumer_last_frame_age_ms = round(
-                                max(0.0, (finished - frame.received_mono) * 1000), 2,
-                            )
-                            cam.analysis_consumer_last_processing_ms = round(
-                                max(0.0, (finished - processing_started) * 1000), 2,
-                            )
-                            cam.analysis_consumer_processing_ms.append(
-                                (finished, max(0.0, (finished - processing_started) * 1000))
-                            )
-                            cam.analysis_status = "active"
+                            record_consumer_completion(frame, processing_started)
                         else:
                             buffer.record_drop(
-                                FRAME_PROCESS_EXPIRED
-                                if processing_result == FRAME_PROCESS_EXPIRED
+                                processing_result
+                                if processing_result in {
+                                    FRAME_PROCESS_PROCESSING_DEADLINE,
+                                    FRAME_PROCESS_RESULT_TOO_OLD,
+                                }
                                 else FRAME_PROCESS_GENERATION_INVALIDATED
                             )
                             cam.analysis_pipeline_last_drop_mono = time.monotonic()
-                        state["active_sequence"] = None
-                        cam.analysis_consumer_active_sequence = None
-                        cam.analysis_consumer_active_started_mono = 0.0
-                        cam.analysis_consumer_active_frame_received_mono = 0.0
-                        cam.analysis_consumer_stage = "waiting_for_frame"
-                        cam.analysis_consumer_stage_started_mono = time.monotonic()
+                        clear_consumer_active()
                         if snapshots is not None or reader_clock is not None:
                             update_frame_retention()
 
@@ -6395,6 +6522,13 @@ class AiPortService:
                 if stdout_read_task is not None and not stdout_read_task.done():
                     stdout_read_task.cancel()
                     await asyncio.gather(stdout_read_task, return_exceptions=True)
+                # Let the consumer account for a frame that already committed its
+                # synchronous result before reader teardown classifies any active
+                # sequence as cancelled or invalidates the remaining queue.
+                if consumer_task is not None:
+                    if not consumer_task.done():
+                        consumer_task.cancel()
+                    await asyncio.gather(consumer_task, return_exceptions=True)
                 if frame_buffer is not None and consumer_task is not None:
                     stale_generation = (
                         self._cameras.get(cam.device_id) is not cam
@@ -6420,11 +6554,7 @@ class AiPortService:
                         else "reader_generation_ended"
                     )
                     frame_buffer.invalidate(pending_reason)
-                if consumer_task is not None:
-                    if not consumer_task.done():
-                        consumer_task.cancel()
-                    await asyncio.gather(consumer_task, return_exceptions=True)
-                    consumer_task = None
+                consumer_task = None
                 cam.analysis_consumer_active_sequence = None
                 cam.analysis_consumer_active_frame_received_mono = 0.0
                 if cam.analysis_consumer_stage not in {"waiting_for_frame", None}:

@@ -2284,6 +2284,34 @@ async def test_aiport_native_lpr_scans_use_shared_provider_adapter(tmp_path):
     assert len(cam.lpr_inference_times) == 1
 
 
+async def test_run_lpr_drops_expired_results_before_tracker_or_activity_commit(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path, lpr=object())
+    candidate = (7, (0.1, 0.2, 0.7, 0.9))
+    plate = PlateDetection(
+        text="ABC1234", confidence=0.93, det_score=0.9,
+        box_norm=(0.3, 0.4, 0.5, 0.5), box_1000=(300, 400, 200, 100),
+        timestamp_ms=12_345, vehicle_tracker_id=7,
+    )
+    monkeypatch.setattr(cam.tracker, "lpr_candidates", Mock(return_value=[candidate]))
+    note_attempt = Mock()
+    monkeypatch.setattr(cam.tracker, "note_lpr_attempt", note_attempt)
+    set_plate = Mock(return_value=True)
+    monkeypatch.setattr(cam.tracker, "set_plate", set_plate)
+    cam.plate_votes[99] = object()
+    monkeypatch.setattr(svc, "_scan_plates", AsyncMock(return_value=[plate]))
+    record_plate = AsyncMock()
+    monkeypatch.setattr(svc, "_record_plate", record_plate)
+
+    await svc._run_lpr(
+        cam, b"jpeg", 12_345, result_is_valid=lambda: False,
+    )
+
+    note_attempt.assert_not_called()
+    set_plate.assert_not_called()
+    record_plate.assert_not_awaited()
+    assert set(cam.plate_votes) == {99}
+
+
 async def test_aiport_disabled_lpr_provider_does_not_invoke_shared_recognizer(tmp_path):
     class FakeLpr:
         called = False
@@ -2549,8 +2577,8 @@ async def test_analyzer_discards_inference_result_when_source_frame_expires(
     svc.config.aiport.camera_clock = ""
     monkeypatch.setattr(aiport.MotionGate, "has_motion", lambda *_args: True)
     monkeypatch.setattr(
-        aiport, "analysis_frame_is_fresh",
-        lambda frame, now: now - frame.received_mono <= 0.01,
+        aiport, "analysis_result_expiry_reason",
+        lambda *_args: aiport.FRAME_PROCESS_PROCESSING_DEADLINE,
     )
     detection_started = asyncio.Event()
     finish_detection = asyncio.Event()
@@ -2596,10 +2624,249 @@ async def test_analyzer_discards_inference_result_when_source_frame_expires(
     buffer = cam.analysis_frame_buffer
     assert buffer is not None
     assert buffer.completed == 0
-    assert buffer.dropped["expired_in_consumer"] == 1
+    assert buffer.dropped["processing_deadline_exceeded"] == 1
     assert cam.analysis_consumer_last_completed_mono == 0
     assert cam.tracker.last_frame_wall_ms is None
     send_event.assert_not_awaited()
+
+
+async def test_analyzer_accepts_seven_second_inference_after_queue_admission(
+    tmp_path, monkeypatch
+):
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    svc.config.aiport.snapshot_max_width = 0
+    svc.config.aiport.camera_clock = ""
+    monkeypatch.setattr(aiport.MotionGate, "has_motion", lambda *_args: True)
+    monkeypatch.setattr(svc, "_maybe_scan_faces", AsyncMock(return_value=[]))
+    monkeypatch.setattr(svc, "_maybe_scan_packages", AsyncMock(return_value=[]))
+    monkeypatch.setattr(svc, "_lpr_ready_for", lambda _cam: False)
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(
+        aiport, "time", SimpleNamespace(monotonic=lambda: clock.now, time=lambda: clock.now),
+    )
+    detector_calls = 0
+
+    async def slow_detection(*_args):
+        nonlocal detector_calls
+        detector_calls += 1
+        if detector_calls == 2:
+            clock.now += 7.0
+        return []
+
+    monkeypatch.setattr(svc, "_detect_objects", slow_detection)
+    frames = iter([_make_jpeg("black"), _make_jpeg("white")])
+
+    async def read(_size):
+        try:
+            return next(frames)
+        except StopIteration:
+            while cam.analysis_frame_buffer is None or cam.analysis_frame_buffer.completed < 2:
+                await asyncio.sleep(0)
+            svc._cameras.clear()
+            return b""
+
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=read), stderr=stderr, returncode=0,
+        wait=AsyncMock(return_value=0), pid=4326,
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=2)
+
+    buffer = cam.analysis_frame_buffer
+    assert buffer is not None
+    assert detector_calls == 2
+    assert buffer.completed == 2
+    assert buffer.dropped["processing_deadline_exceeded"] == 0
+    assert cam.analysis_consumer_last_processing_ms == 7000.0
+
+
+async def test_analyzer_deadline_discards_package_results_before_commit(
+    tmp_path, monkeypatch
+):
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    svc.config.aiport.snapshot_max_width = 0
+    svc.config.aiport.camera_clock = ""
+    monkeypatch.setattr(aiport.MotionGate, "has_motion", lambda *_args: True)
+    face_scan = AsyncMock(return_value=[object()])
+    monkeypatch.setattr(svc, "_maybe_scan_faces", face_scan)
+    record_faces = AsyncMock()
+    monkeypatch.setattr(svc, "_record_face_detections", record_faces)
+    monkeypatch.setattr(svc, "_lpr_ready_for", lambda _cam: False)
+
+    package = Detection("package", 0.9, (100, 100, 200, 200), (0.1, 0.1, 0.3, 0.3))
+    package_scan = AsyncMock(return_value=[package])
+    monkeypatch.setattr(svc, "_maybe_scan_packages", package_scan)
+    commit_packages = Mock(wraps=svc._commit_package_arrivals)
+    monkeypatch.setattr(svc, "_commit_package_arrivals", commit_packages)
+    record_packages = AsyncMock(wraps=svc._record_package_arrivals)
+    monkeypatch.setattr(svc, "_record_package_arrivals", record_packages)
+    send_event = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc, "_emit_smart_event", send_event)
+
+    deadline_checks = 0
+
+    def deadline(_frame, _started, _now):
+        nonlocal deadline_checks
+        deadline_checks += 1
+        # Accept the seed frame and the inference stages, then expire the second
+        # frame at the final pre-commit boundary.
+        return None if deadline_checks < 5 else aiport.FRAME_PROCESS_PROCESSING_DEADLINE
+
+    monkeypatch.setattr(aiport, "analysis_result_expiry_reason", deadline)
+    detection = Detection("person", 0.95, (100, 100, 200, 400), (0.1, 0.1, 0.3, 0.5))
+    detect = AsyncMock(side_effect=[[], [detection]])
+    monkeypatch.setattr(svc, "_detect_objects", detect)
+    frames = iter([_make_jpeg("black"), _make_jpeg("white"), b""])
+
+    async def read(_size):
+        chunk = next(frames)
+        if not chunk:
+            svc._cameras.clear()
+        return chunk
+
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=read), stderr=stderr, returncode=0,
+        wait=AsyncMock(return_value=0), pid=4324,
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(return_value=None))
+
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=2)
+
+    buffer = cam.analysis_frame_buffer
+    assert buffer is not None
+    assert deadline_checks == 5
+    assert face_scan.await_args.kwargs["defer_commit"] is True
+    record_faces.assert_not_awaited()
+    assert package_scan.await_args.kwargs["defer_commit"] is True
+    commit_packages.assert_not_called()
+    record_packages.assert_not_awaited()
+    assert cam.packages_detected == 0
+    assert cam.detections_processed == 0
+    assert buffer.completed == 1  # The baseline seed frame only.
+    assert buffer.dropped["processing_deadline_exceeded"] == 1
+    send_event.assert_not_awaited()
+
+
+async def test_committed_event_survives_generation_change_during_activity_write(
+    tmp_path, monkeypatch
+):
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    svc.config.aiport.snapshot_max_width = 0
+    svc.config.aiport.camera_clock = ""
+    monkeypatch.setattr(aiport.MotionGate, "has_motion", lambda *_args: True)
+    monkeypatch.setattr(svc, "_maybe_scan_faces", AsyncMock(return_value=[]))
+    monkeypatch.setattr(svc, "_lpr_ready_for", lambda _cam: False)
+
+    package = Detection("package", 0.9, (100, 100, 200, 200), (0.1, 0.1, 0.3, 0.3))
+    monkeypatch.setattr(svc, "_maybe_scan_packages", AsyncMock(return_value=[package]))
+    person = Detection("person", 0.95, (100, 100, 200, 400), (0.1, 0.1, 0.3, 0.5))
+    monkeypatch.setattr(svc, "_detect_objects", AsyncMock(side_effect=[[], [person]]))
+    event_sent = asyncio.Event()
+
+    async def send_event(_cam, _payload):
+        event_sent.set()
+
+    send_smart_event = AsyncMock(side_effect=send_event)
+    monkeypatch.setattr(svc, "_emit_smart_event", send_smart_event)
+
+    async def record_arrivals(_cam, _arrivals):
+        # Simulate an asynchronous activity write overlapping a reader generation change.
+        cam.analysis_generation += 1
+
+    monkeypatch.setattr(svc, "_record_package_arrivals", record_arrivals)
+    frames = iter([_make_jpeg("black"), _make_jpeg("white")])
+
+    async def read(_size):
+        try:
+            return next(frames)
+        except StopIteration:
+            await event_sent.wait()
+            svc._cameras.clear()
+            return b""
+
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=read), stderr=stderr, returncode=0,
+        wait=AsyncMock(return_value=0), pid=4325,
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(return_value=None))
+
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=2)
+
+    buffer = cam.analysis_frame_buffer
+    assert buffer is not None
+    assert cam.packages_detected == 1
+    send_smart_event.assert_awaited_once()
+    assert send_smart_event.await_args.args[0] is cam
+    assert send_smart_event.await_args.args[1]["deviceID"] == cam.device_id
+    assert buffer.completed == 2
+    assert buffer.dropped["generation_invalidated"] == 0
+
+
+async def test_committed_frame_is_not_counted_as_dropped_on_reader_cancellation(
+    tmp_path, monkeypatch
+):
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    svc.config.aiport.snapshot_max_width = 0
+    svc.config.aiport.camera_clock = ""
+    monkeypatch.setattr(aiport.MotionGate, "has_motion", lambda *_args: True)
+    monkeypatch.setattr(svc, "_maybe_scan_faces", AsyncMock(return_value=[]))
+    monkeypatch.setattr(svc, "_lpr_ready_for", lambda _cam: False)
+
+    package = Detection("package", 0.9, (100, 100, 200, 200), (0.1, 0.1, 0.3, 0.3))
+    monkeypatch.setattr(svc, "_maybe_scan_packages", AsyncMock(return_value=[package]))
+    person = Detection("person", 0.95, (100, 100, 200, 400), (0.1, 0.1, 0.3, 0.5))
+    monkeypatch.setattr(svc, "_detect_objects", AsyncMock(side_effect=[[], [person]]))
+    activity_started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def record_arrivals(_cam, _arrivals):
+        activity_started.set()
+        await never.wait()
+
+    monkeypatch.setattr(svc, "_record_package_arrivals", record_arrivals)
+    frames = iter([_make_jpeg("black"), _make_jpeg("white")])
+
+    async def read(_size):
+        try:
+            return next(frames)
+        except StopIteration:
+            await never.wait()
+            return b""
+
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=read), stderr=stderr, returncode=0,
+        wait=AsyncMock(return_value=0), pid=4327,
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(return_value=None))
+
+    task = asyncio.create_task(svc._analyze_camera_loop(cam))
+    await asyncio.wait_for(activity_started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=2)
+
+    buffer = cam.analysis_frame_buffer
+    assert buffer is not None
+    assert cam.packages_detected == 1
+    assert buffer.completed == 2
+    assert buffer.dropped["consumer_cancelled"] == 0, dict(buffer.dropped)
 
 
 async def test_analyzer_controlled_reader_cancellation_records_signal_without_warning(
@@ -3140,9 +3407,9 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
     svc._clock_offset_ms = 250
     now = 100.0
     monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
-    # This case verifies the event's source timestamp contract independently of R5 freshness
-    # policy; stale-frame rejection is covered by the dedicated expiry test above.
-    monkeypatch.setattr(aiport, "analysis_frame_is_fresh", lambda *_args: True)
+    # This case verifies the event's source timestamp contract independently of R5 processing
+    # deadlines; stale-result rejection is covered by the dedicated expiry test above.
+    monkeypatch.setattr(aiport, "analysis_result_expiry_reason", lambda *_args: None)
     if with_relay:
         cam.relay = SimpleNamespace(
             current_clocks=lambda: (int(now * 1000) + svc._clock_offset_ms, int((now - 80) * 1000)),
@@ -3220,7 +3487,7 @@ async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
     clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now)
     monkeypatch.setattr(aiport, "time", clock)
     # This test isolates queued-frame timestamp behavior from the real-time age policy.
-    monkeypatch.setattr(aiport, "analysis_frame_is_fresh", lambda *_args: True)
+    monkeypatch.setattr(aiport, "analysis_result_expiry_reason", lambda *_args: None)
     monkeypatch.setattr(aiport_flv, "time", clock)
     monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
     relay = cam.relay = svc._create_camera_relay(cam)

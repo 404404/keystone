@@ -11,11 +11,16 @@ from dataclasses import dataclass
 ANALYZER_PENDING_FRAMES = 2
 ANALYZER_PENDING_BYTES = 8 * 1024 * 1024
 ANALYZER_MAX_FRAME_BYTES = 8 * 1024 * 1024
-ANALYZER_MAX_FRAME_AGE_SECONDS = 5.0
+ANALYZER_MAX_FRAME_AGE_SECONDS = 5.0  # Maximum wait before a frame starts processing.
+ANALYZER_MAX_PROCESSING_SECONDS = 12.0  # Bounded per-frame work after consumer admission.
+ANALYZER_MAX_RESULT_AGE_SECONDS = (
+    ANALYZER_MAX_FRAME_AGE_SECONDS + ANALYZER_MAX_PROCESSING_SECONDS
+)
 ANALYZER_MAX_JPEG_BUFFER_BYTES = 8 * 1024 * 1024
 FRAME_PROCESS_COMPLETED = "completed"
 FRAME_PROCESS_GENERATION_INVALIDATED = "generation_invalidated"
-FRAME_PROCESS_EXPIRED = "expired_in_consumer"
+FRAME_PROCESS_PROCESSING_DEADLINE = "processing_deadline_exceeded"
+FRAME_PROCESS_RESULT_TOO_OLD = "result_age_exceeded"
 
 
 @dataclass
@@ -42,6 +47,50 @@ def analysis_frame_is_fresh(
     return now_mono - frame.received_mono <= max_age_seconds
 
 
+def analysis_processing_is_within_deadline(
+    processing_started_mono: float,
+    now_mono: float,
+    max_processing_seconds: float = ANALYZER_MAX_PROCESSING_SECONDS,
+) -> bool:
+    """Bound work after dequeue independently of the pending-queue age budget."""
+    return now_mono - processing_started_mono <= max_processing_seconds
+
+
+def analysis_result_is_valid(
+    frame: AnalysisFrame,
+    processing_started_mono: float,
+    now_mono: float,
+    *,
+    max_processing_seconds: float = ANALYZER_MAX_PROCESSING_SECONDS,
+    max_result_age_seconds: float = ANALYZER_MAX_RESULT_AGE_SECONDS,
+) -> bool:
+    """Check the processing and source-age budgets; the caller checks generation."""
+    return (
+        analysis_processing_is_within_deadline(
+            processing_started_mono, now_mono, max_processing_seconds,
+        )
+        and now_mono - frame.received_mono <= max_result_age_seconds
+    )
+
+
+def analysis_result_expiry_reason(
+    frame: AnalysisFrame,
+    processing_started_mono: float,
+    now_mono: float,
+    *,
+    max_processing_seconds: float = ANALYZER_MAX_PROCESSING_SECONDS,
+    max_result_age_seconds: float = ANALYZER_MAX_RESULT_AGE_SECONDS,
+) -> str | None:
+    """Return the independent in-flight expiry limit that rejected the result."""
+    if not analysis_processing_is_within_deadline(
+        processing_started_mono, now_mono, max_processing_seconds,
+    ):
+        return FRAME_PROCESS_PROCESSING_DEADLINE
+    if now_mono - frame.received_mono > max_result_age_seconds:
+        return FRAME_PROCESS_RESULT_TOO_OLD
+    return None
+
+
 class BoundedAnalysisFrameBuffer:
     """Small latest-biased FIFO; offering a frame never waits for the consumer."""
 
@@ -52,13 +101,19 @@ class BoundedAnalysisFrameBuffer:
         max_bytes: int = ANALYZER_PENDING_BYTES,
         max_frame_bytes: int = ANALYZER_MAX_FRAME_BYTES,
         max_age_seconds: float = ANALYZER_MAX_FRAME_AGE_SECONDS,
+        max_processing_seconds: float = ANALYZER_MAX_PROCESSING_SECONDS,
     ) -> None:
-        if min(max_frames, max_bytes, max_frame_bytes) <= 0 or max_age_seconds <= 0:
+        if (
+            min(max_frames, max_bytes, max_frame_bytes) <= 0
+            or max_age_seconds <= 0
+            or max_processing_seconds <= 0
+        ):
             raise ValueError("analysis buffer limits must be positive")
         self.max_frames = max_frames
         self.max_bytes = max_bytes
         self.max_frame_bytes = min(max_frame_bytes, max_bytes)
         self.max_age_seconds = max_age_seconds
+        self.max_processing_seconds = max_processing_seconds
         self._frames: deque[AnalysisFrame] = deque()
         self._bytes = 0
         self._available = asyncio.Event()

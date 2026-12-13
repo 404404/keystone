@@ -697,6 +697,32 @@ async def test_package_scan_failure_records_attempt_duration_and_count(tmp_path:
     assert status["packageInferenceP50Ms"] is not None
 
 
+async def test_deferred_package_results_are_side_effect_free_until_accepted(tmp_path: Path):
+    box = _pkg((0.40, 0.60, 0.55, 0.80))
+    svc = _make_service(tmp_path, package_detector=_StubPackageDetector([[box]]))
+    cam = PairedCameraState(device_id="CAM-DEFER", stream_url="rtsp://127.0.0.1/test")
+    cam.tracker = SmartDetectTracker(
+        device_id=cam.device_id, snapshots=svc.snapshots, allowed_types={"person", "package"}
+    )
+    cam.enabled_types = {"person", "package"}
+    svc._cameras[cam.device_id] = cam
+
+    verified = await svc._maybe_scan_packages(
+        cam, [], _make_jpeg((320, 180)), 10.0, has_motion=True, defer_commit=True,
+    )
+    assert verified == [box]
+    assert cam.package_state is not None and cam.package_state.known_count == 0
+    assert cam.packages_detected == svc.total_packages == 0
+    assert not any(item.get("kind") == "package" for item in svc.recent_activity)
+
+    arrivals = svc._commit_package_arrivals(cam, verified, 10.0)
+    await svc._record_package_arrivals(cam, arrivals)
+    assert arrivals == [box]
+    assert cam.package_state.known_count == 1
+    assert cam.packages_detected == svc.total_packages == 1
+    assert any(item.get("kind") == "package" for item in svc.recent_activity)
+
+
 def test_features_payload_advertises_package_and_package_maincam(tmp_path: Path):
     svc_on = _make_service(tmp_path / "on", package_enabled=True)
     feats_on = svc_on._features_payload()
