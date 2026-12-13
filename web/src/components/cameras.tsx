@@ -323,15 +323,23 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
       </div>
       <div className="space-y-3 rounded-md border bg-background p-3">
           <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Analysis Stream</p>
-          <p>{analysis?.mode === "profile" ? `Profile ${analysis.activeProfileToken ?? analysis.selectedProfileToken ?? "—"}` : "Follow Protect paired stream"} · {analysis?.status ?? "unknown"}</p>
+          <p>
+            Configured: {analysis?.mode === "profile" ? `Profile ${analysis.selectedProfileToken ?? "—"}` : "Follow Protect"}
+            {" · "}Active: {analysis?.activeAnalysisStream === "onvif_profile"
+              ? `Profile ${analysis.activeProfileToken ?? "—"}`
+              : analysis?.activeAnalysisStream === "protect_paired" ? "Protect paired stream" : "not verified"}
+            {" · "}{analysis?.status ?? "unknown"}
+          </p>
           {analysis?.statusReason && <p className="text-muted-foreground">Status reason: {analysis.statusReason.replaceAll("_", " ")}</p>}
           <p className="text-muted-foreground">
             Protect relay: {camera.channels.some((channel) => channel.connected) ? "streaming" : "idle"}
             {" · "}Analysis reader: {analysis?.readerRunning ? "running" : "stopped"}
             {analysis?.readerPid ? ` · PID ${analysis.readerPid}` : ""}
+            {analysis?.readerInputMode ? ` · ${analysis.readerInputMode.replaceAll("_", " ")}` : ""}
+            {analysis?.analysisGeneration != null ? ` · generation ${analysis.readerAnalysisGeneration ?? "—"}/${analysis.analysisGeneration}` : ""}
             {analysis?.readerLastFrameAgeSeconds != null ? ` · frame ${analysis.readerLastFrameAgeSeconds}s ago` : ""}
           </p>
-          <p><span className="text-muted-foreground">Actual input:</span> {videoParameters(analysis?.observed)}{analysis?.observedSource ? ` · ${analysis.observedSource.replaceAll("_", " ")}` : ""}</p>
+          <p><span className="text-muted-foreground">Media observation:</span> {videoParameters(analysis?.observed)}{analysis?.observedSource ? ` · ${analysis.observedSource.replaceAll("_", " ")}` : ""}</p>
           <p>
             <span className="text-muted-foreground">Actual analysis frame:</span>{" "}
             {videoParameters(analysis?.analysisResolution)}

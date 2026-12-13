@@ -252,8 +252,12 @@ async def probe_paired_relay(
     relay: FlvStreamRelay,
     *,
     timeout: float = 5.0,
+    read_interval: int | None = None,
 ) -> dict[str, Any] | None:
     """Sample the existing relay through local FLV fan-out; never open another RTSP session."""
+    interval = read_interval or _PROBE_INTERVAL_SECONDS
+    if not 0 < interval < timeout:
+        raise ValueError("Relay probe interval must be positive and shorter than its timeout")
     if relay.avc_incompatible or relay.unavailable:
         return None
 
@@ -274,7 +278,7 @@ async def probe_paired_relay(
             "v:0",
             "-count_frames",
             "-read_intervals",
-            f"%+{_PROBE_INTERVAL_SECONDS}",
+            f"%+{interval}",
             "-show_streams",
             "-show_packets",
             "-show_entries",
@@ -414,8 +418,8 @@ async def verify_rtsp_profile_transport(
         }
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
-    probe_timeout = max(1.0, timeout * 0.6)
-    probe_interval = max(1, min(4, int(probe_timeout / 2)))
+    probe_timeout = max(0.5, timeout * 0.65)
+    probe_interval = max(1, min(12, int(probe_timeout) - 1))
     args = [
         "-hide_banner",
         "-v",

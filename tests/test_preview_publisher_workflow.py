@@ -28,6 +28,7 @@ def test_preview_floating_tag_is_updated_only_after_digest_verification():
     assert "codex/independent-analysis-camera-management" in workflow
     assert "codex/b2-r-reader-diagnostics" in workflow
     assert "codex/r5-bounded-analyzer-pipeline" in workflow
+    assert "codex/c1-r-hevc-profile-activation" in workflow
 
 
 def test_publisher_uses_only_exact_v2_push_workflow_identities_and_baseline_evidence():
@@ -50,6 +51,7 @@ def test_publisher_uses_only_exact_v2_push_workflow_identities_and_baseline_evid
         "codex/independent-analysis-camera-management",
         "codex/b2-r-reader-diagnostics",
         "codex/r5-bounded-analyzer-pipeline",
+        "codex/c1-r-hevc-profile-activation",
     ):
         assert branch in workflow
     assert 'for branch_name in "${branch_names[@]}"' in workflow
@@ -111,6 +113,7 @@ def test_amd64_preview_gate_is_separate_from_cross_platform_compatibility_result
     assert "codex/independent-analysis-camera-management" in preview_entry
     assert "codex/b2-r-reader-diagnostics" in preview_entry
     assert "codex/r5-bounded-analyzer-pipeline" in preview_entry
+    assert "codex/c1-r-hevc-profile-activation" in preview_entry
     assert "linux_amd64_preview: true" in preview
     for branch in ("main", "codex/onvif-independent-analysis", "codex/onvif-independent-analysis-clean"):
         assert f"- {branch}" in cross_platform_push
@@ -119,6 +122,9 @@ def test_amd64_preview_gate_is_separate_from_cross_platform_compatibility_result
         ROOT / ".github/workflows/ci-push-v2.yml"
     ).read_text()
     assert "codex/b2-r-reader-diagnostics" in (
+        ROOT / ".github/workflows/ci-push-v2.yml"
+    ).read_text()
+    assert "codex/c1-r-hevc-profile-activation" in (
         ROOT / ".github/workflows/ci-push-v2.yml"
     ).read_text()
     assert "codex/r5-bounded-analyzer-pipeline" in (
@@ -182,6 +188,7 @@ def test_v2_push_entries_match_only_qualified_development_branches():
         "codex/independent-analysis-camera-management",
         "codex/b2-r-reader-diagnostics",
         "codex/r5-bounded-analyzer-pipeline",
+        "codex/c1-r-hevc-profile-activation",
     )
     entries = (
         ".github/workflows/preview-linux-amd64-push-v2.yml",

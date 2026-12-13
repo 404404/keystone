@@ -410,6 +410,7 @@ class PairedCameraState:
     analysis_reader_last_reconnect_at: str | None = None
     analysis_reader_last_unexpected_exit_mono: float = 0.0
     analysis_reader_input_mode: str | None = None
+    analysis_reader_analysis_generation: int | None = None
     analysis_reader_subscription: LocalFlvSubscription | None = field(default=None, repr=False)
     analysis_reader_last_stdout_chunk_at: str | None = None
     analysis_reader_last_stdout_chunk_mono: float = 0.0
@@ -2865,6 +2866,21 @@ class AiPortService:
             self._write_analysis_profiles(updated)
             self._analysis_profiles = updated
 
+    async def _restore_analysis_profile_entry(
+        self, device_id: str, entry: dict[str, Any]
+    ) -> None:
+        """Restore the exact prior persisted camera entry after a stale commit check."""
+        async with self._analysis_profile_lock:
+            updated = dict(self._analysis_profiles)
+            if entry:
+                updated[device_id] = dict(entry)
+            else:
+                updated.pop(device_id, None)
+            if updated == self._analysis_profiles:
+                return
+            self._write_analysis_profiles(updated)
+            self._analysis_profiles = updated
+
     async def update_analysis_defaults(self, request: dict[str, Any]) -> dict[str, Any]:
         allowed = {"detectFps", "maxWidth", "snapshotMaxWidth", "packageEnabled", "lprProvider"}
         if set(request) - allowed:
@@ -3247,8 +3263,9 @@ class AiPortService:
         candidate: FlvStreamRelay | None = None
         candidate_is_paired = option is None or option.matches_paired_stream
         async with cam.analysis_switch_lock:
-            cam.analysis_generation += 1
-            switch_generation = cam.analysis_generation
+            starting_analysis_generation = cam.analysis_generation
+            cam.analysis_switch_failure = None
+        previous_profile_entry = dict(self._analysis_profiles.get(device_id, {}))
         previous_state = {
             "mode": cam.analysis_mode,
             "profile_token": cam.analysis_profile_token,
@@ -3271,33 +3288,81 @@ class AiPortService:
                     ffprobe_path=resolve_ffprobe(self.config.ffmpeg_path),
                 )
             except ProfileMediaSecurityError:
+                cam.analysis_switch_failure = "analysis_media_security_verification_failed"
                 raise ValueError(
                     "Independent profile media tools or source failed security verification"
                 ) from None
-            candidate = self._create_analysis_relay(cam, option.rtsp_url)
             ffprobe = resolve_ffprobe(self.config.ffmpeg_path)
             if ffprobe is None:
                 raise ValueError("FFprobe is unavailable; candidate reader was not activated")
             try:
                 async with cam.analysis_switch_lock:
-                    if cam.analysis_generation != switch_generation:
+                    if cam.analysis_generation != starting_analysis_generation:
                         raise ValueError("Analysis profile change was superseded")
-                    cam.analysis_candidate_relay = candidate
-                candidate.start()
-                observed = await probe_paired_relay(ffprobe, candidate, timeout=8.0)
+                playback = await verify_rtsp_profile_transport(
+                    ffprobe,
+                    self.config.ffmpeg_path,
+                    option.rtsp_url,
+                    transport="tcp",
+                    timeout=20.0,
+                )
+                observed = playback.get("observed")
+                if playback.get("status") != "playable" or not playback.get("decodedFrames"):
+                    cam.analysis_switch_failure = "candidate_rtsp_verification_failed"
+                    raise ValueError("Candidate Profile did not produce a verified decoded video frame")
+                observed_codec = str((observed or {}).get("codec") or "").casefold().replace(".", "")
+                if observed_codec in {"hevc", "h265"}:
+                    # The Protect FLV relay path is AVC-only. Feed the Analyzer directly
+                    # from this already verified, same-source RTSP Profile instead.
+                    candidate_observed = observed
+                elif observed_codec in {"h264", "avc", "avc1"}:
+                    candidate = self._create_analysis_relay(cam, option.rtsp_url)
+                    async with cam.analysis_switch_lock:
+                        if (
+                            cam.analysis_generation != starting_analysis_generation
+                            or cam.stopping_pipelines
+                        ):
+                            raise ValueError("Analysis profile change was superseded")
+                        cam.analysis_candidate_relay = candidate
+                    candidate.start()
+                    if getattr(candidate, "avc_incompatible", False) or getattr(candidate, "unavailable", False):
+                        # Keep the validated source available through the hardened direct
+                        # RTSP Analyzer path if this local FLV relay cannot carry AVC.
+                        await candidate.stop()
+                        cam.analysis_candidate_relay = None
+                        candidate = None
+                        candidate_observed = observed
+                    else:
+                        relay_observed = await probe_paired_relay(
+                            ffprobe, candidate, timeout=16.0, read_interval=15
+                        )
+                        relay_is_incompatible = bool(
+                            getattr(candidate, "avc_incompatible", False)
+                            or getattr(candidate, "unavailable", False)
+                        )
+                        if relay_is_incompatible:
+                            await candidate.stop()
+                            cam.analysis_candidate_relay = None
+                            candidate = None
+                            candidate_observed = observed
+                        elif relay_observed is None or not relay_observed.get("decodedFrames"):
+                            raise ValueError("Candidate relay did not produce a verified decoded video frame")
+                        else:
+                            relay_codec = str(relay_observed.get("codec") or "").casefold().replace(".", "")
+                            if relay_codec not in {"h264", "avc", "avc1"}:
+                                raise ValueError("Candidate relay codec did not match the verified H.264 Profile")
+                            candidate_observed = relay_observed
+                else:
+                    cam.analysis_switch_failure = "candidate_codec_not_observed"
+                    raise ValueError("Candidate Profile video codec could not be verified")
                 paired_observed = cam.profile_observed_paired
                 paired_reference = next(
                     (item for item in cam.profile_catalog if item.matches_paired_stream),
                     None,
                 )
-                if (
-                    observed is None
-                    or not observed.get("decodedFrames")
-                    or paired_reference is None
-                ):
+                if paired_reference is None:
                     raise ValueError(
-                        "Candidate reader did not produce a verified decoded video frame "
-                        "or the paired profile could not be verified"
+                        "The paired Profile could not be verified for view compatibility"
                     )
                 # The paired RTSP reader may not expose FFmpeg metadata yet. The ONVIF paired
                 # profile still supplies declared dimensions while the matching SourceToken
@@ -3306,10 +3371,11 @@ class AiPortService:
                 compatible, compatibility_reason = profile_view_compatibility_result(
                     option.profile,
                     paired_reference.profile,
-                    observed,
+                    candidate_observed,
                     paired_observed,
                 )
                 if compatible is not True:
+                    cam.analysis_switch_failure = "candidate_view_incompatible"
                     raise ValueError(
                         "Candidate reader view compatibility was not verified: "
                         f"{compatibility_reason}"
@@ -3317,15 +3383,17 @@ class AiPortService:
             except asyncio.CancelledError:
                 if cam.analysis_candidate_relay is candidate:
                     cam.analysis_candidate_relay = None
-                await candidate.stop()
+                if candidate is not None:
+                    await candidate.stop()
                 raise
             except Exception as exc:
                 if cam.analysis_candidate_relay is candidate:
                     cam.analysis_candidate_relay = None
-                await candidate.stop()
+                if candidate is not None:
+                    await candidate.stop()
                 cam.analysis_fallback_count += 1
-                cam.analysis_failure = "candidate_reader_validation_failed"
-                cam.analysis_switch_failure = "candidate_reader_validation_failed"
+                if cam.analysis_switch_failure is None:
+                    cam.analysis_switch_failure = "candidate_reader_validation_failed"
                 if isinstance(exc, ValueError):
                     raise
                 raise ValueError("Candidate reader validation failed") from None
@@ -3334,9 +3402,9 @@ class AiPortService:
         committed = False
         try:
             async with cam.analysis_switch_lock:
-                if cam.analysis_generation != switch_generation:
+                if cam.analysis_generation != starting_analysis_generation:
                     cam.analysis_fallback_count += 1
-                    cam.analysis_failure = "analysis_switch_superseded"
+                    cam.analysis_switch_failure = "analysis_switch_superseded"
                     raise ValueError("Analysis profile change was superseded")
                 if (
                     self._cameras.get(device_id) is not cam
@@ -3358,6 +3426,18 @@ class AiPortService:
                     max_width=max_width,
                     camera_settings=camera_settings,
                 )
+                if (
+                    self._cameras.get(device_id) is not cam
+                    or cam.profile_generation != generation
+                    or cam.stopping_pipelines
+                    or cam.analysis_generation != starting_analysis_generation
+                ):
+                    await self._restore_analysis_profile_entry(
+                        device_id, previous_profile_entry
+                    )
+                    raise ValueError("Camera pairing changed while the analysis setting was saved")
+                cam.analysis_generation += 1
+                switch_generation = cam.analysis_generation
                 old_relay = cam.analysis_relay
                 cam.analysis_candidate_relay = None
                 cam.analysis_fallback_relay = (
@@ -3532,6 +3612,7 @@ class AiPortService:
                 },
             )
             cam.analysis_mode = previous["mode"]
+            cam.analysis_generation += 1
             cam.analysis_profile_token = previous["profile_token"]
             cam.analysis_source_token = previous["source_token"]
             cam.analysis_source_config_token = previous["source_config_token"]
@@ -3799,6 +3880,12 @@ class AiPortService:
             relay = cam.analysis_relay
             if relay is not None:
                 return relay if not relay.avc_incompatible else None
+            selected = next(
+                (item for item in cam.profile_catalog if item.profile.token == cam.analysis_profile_token),
+                None,
+            )
+            if selected is None or not selected.matches_paired_stream:
+                return None
         return cls._local_flv_relay(cam)
 
     @staticmethod
@@ -4154,6 +4241,8 @@ class AiPortService:
             "deviceId": cam.device_id,
             "pairingGeneration": cam.profile_generation,
             "counterEpoch": cam.counter_epoch,
+            "analysisGeneration": cam.analysis_generation,
+            "readerAnalysisGeneration": cam.analysis_reader_analysis_generation,
             "mode": cam.analysis_mode,
             "activeAnalysisStream": (
                 "onvif_profile" if cam.analysis_mode == "profile" else "protect_paired"
@@ -5809,6 +5898,7 @@ class AiPortService:
     async def _analyze_camera_loop(self, cam: PairedCameraState) -> None:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
         task_generation = cam.analysis_generation
+        cam.analysis_reader_analysis_generation = task_generation
         backoff = 1.0
         motion_gate = MotionGate(threshold=self.config.aiport.motion_threshold)
         zero_frame_failures = 0

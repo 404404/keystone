@@ -195,6 +195,40 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
     assert all(0 < timeout <= 20 for _, timeout in seen)
 
 
+async def test_transport_verification_allows_a_bounded_longer_gop_probe_window(monkeypatch):
+    probe_json = json.dumps(
+        {
+            "streams": [{"codec_name": "hevc", "width": 640, "height": 360}],
+            "packets": [
+                {"pts_time": "0.0", "size": "100", "flags": "K_"},
+                {"pts_time": "1.25", "size": "120", "flags": "__"},
+            ],
+        }
+    ).encode()
+    probe_args: list[str] = []
+
+    async def run(executable, args, *, timeout, env=None):
+        if executable.endswith("ffprobe"):
+            probe_args.extend(args)
+            return 0, probe_json, False, "completed"
+        return 0, b"frame=1\nprogress=end\n", False, "completed"
+
+    monkeypatch.setattr("keystone.aiport_profile_probe._run_probe_command", run)
+    monkeypatch.setattr(
+        "keystone.aiport_profile_probe.verify_profile_media_tools", lambda *_args, **_kwargs: {}
+    )
+    result = await verify_rtsp_profile_transport(
+        "/usr/bin/ffprobe", "/usr/bin/ffmpeg",
+        "rtsp://fixture-user:fixture-password@192.0.2.10/sub",
+        transport="tcp", timeout=20.0,
+    )
+
+    assert result["status"] == "playable"
+    assert result["observed"]["codec"] == "hevc"
+    assert result["observed"]["fps"] == 0.8
+    assert int(probe_args[probe_args.index("-read_intervals") + 1].removeprefix("%+")) == 12
+
+
 async def test_transport_verification_requires_packet_keyframe_flag(monkeypatch):
     probe_json = json.dumps(
         {

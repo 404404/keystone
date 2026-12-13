@@ -12,6 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import pytest
 from aiohttp import web
 
 from keystone.aiport import AiPortService, PairedCameraState
@@ -326,8 +327,12 @@ async def test_analysis_profile_selection_persists_binding_without_changing_prot
     paired_relay.running = True
     cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=123)
     cam.analyzer_task = SimpleNamespace(done=lambda: False)
+    cam.analysis_generation = 7
+    cam.analysis_reader_analysis_generation = 7
     status = svc._analysis_stream_status(cam, 2.0)
     assert status["activeAnalysisStream"] == "onvif_profile"
+    assert status["analysisGeneration"] == 7
+    assert status["readerAnalysisGeneration"] == 7
     assert status["activeAnalysisProfile"] == svc._analysis_profile_id(cam, cam.profile_catalog[0])
     assert status["readerRunning"] is True
     setting = svc._analysis_profile_path.read_text(encoding="utf-8")
@@ -597,6 +602,14 @@ async def test_unplayable_analysis_candidate_keeps_previous_source_and_does_not_
     monkeypatch.setattr(svc, "_create_analysis_relay", lambda *_args: candidate)
     monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
     monkeypatch.setattr(
+        "keystone.aiport.verify_rtsp_profile_transport",
+        AsyncMock(return_value={
+            "status": "playable",
+            "decodedFrames": 1,
+            "observed": {"codec": "h264", "width": 1280, "height": 720},
+        }),
+    )
+    monkeypatch.setattr(
         "keystone.aiport.probe_paired_relay",
         AsyncMock(return_value={"codec": "h264", "width": 1280, "height": 720}),
     )
@@ -671,6 +684,17 @@ async def test_profile_candidate_can_use_declared_paired_geometry_when_shared_re
     monkeypatch.setattr("keystone.aiport.verify_profile_media_tools", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(svc, "_create_analysis_relay", lambda *_args: candidate)
     monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    monkeypatch.setattr(
+        "keystone.aiport.verify_rtsp_profile_transport",
+        AsyncMock(return_value={
+            "status": "playable",
+            "decodedFrames": 1,
+            "observed": {
+                "codec": "h264", "width": 704, "height": 576,
+                "sampleAspectRatio": "32:22", "displayAspectRatio": "16:9",
+            },
+        }),
+    )
     monkeypatch.setattr(
         "keystone.aiport.probe_paired_relay",
         AsyncMock(return_value={
@@ -761,6 +785,14 @@ async def test_candidate_that_fails_to_activate_restores_the_previous_analysis_s
     monkeypatch.setattr("keystone.aiport.ANALYSIS_SWITCH_READY_TIMEOUT_S", 0.01)
     monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
     monkeypatch.setattr(
+        "keystone.aiport.verify_rtsp_profile_transport",
+        AsyncMock(return_value={
+            "status": "playable",
+            "decodedFrames": 1,
+            "observed": {"codec": "h264", "width": 1280, "height": 720},
+        }),
+    )
+    monkeypatch.setattr(
         "keystone.aiport.probe_paired_relay",
         AsyncMock(return_value={"codec": "h264", "width": 1280, "height": 720, "decodedFrames": 1}),
     )
@@ -780,7 +812,320 @@ async def test_candidate_that_fails_to_activate_restores_the_previous_analysis_s
     assert cam.analysis_failure == "candidate_activation_failed"
     assert cam.analysis_switch_failure == "candidate_activation_failed"
     assert cam.analysis_fallback_count == 1
+    assert cam.analysis_generation == 2
     assert json.loads(svc._analysis_profile_path.read_text(encoding="utf-8"))["cameras"] == {}
+
+
+@pytest.mark.parametrize(
+    ("declared_codec", "observed_codec", "relay_incompatible", "expect_relay"),
+    [
+        ("H264", "h264", False, True),
+        ("H265", "hevc", False, False),
+        ("H264", "hevc", False, False),
+        ("H265", "h264", False, True),
+        ("H264", "h264", True, False),
+    ],
+)
+async def test_profile_activation_uses_observed_codec_and_verified_relay_fallback(
+    tmp_path, monkeypatch, declared_codec, observed_codec, relay_incompatible, expect_relay
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    stream_url = "rtsp://fixture-user:fixture-secret@127.0.0.1:554/main"
+    paired = OnvifProfile(
+        "profile-main", "H264", 1920, 1080, 25, 4096, "source-camera",
+        source_config_token="same-source-config",
+    )
+    minor = OnvifProfile(
+        "profile-minor", declared_codec, 640, 360, 1, 512, "source-camera",
+        source_config_token="same-source-config",
+    )
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url=stream_url)
+    cam.profile_catalog = [
+        OnvifProfileStream(paired, stream_url, matches_paired_stream=True, playback={"status": "playable"}),
+        OnvifProfileStream(
+            minor, "rtsp://fixture-user:fixture-secret@127.0.0.1:554/minor",
+            observed={"codec": "hevc", "width": 640, "height": 360, "fps": 0.8},
+            playback={"status": "playable", "decodedFrames": 1},
+            view_compatible=True,
+        ),
+    ]
+    svc._cameras[cam.device_id] = cam
+
+    monkeypatch.setattr("keystone.aiport.verify_profile_media_tools", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    verify = AsyncMock(return_value={
+        "status": "playable",
+        "decodedFrames": 1,
+        "observed": {
+            "codec": observed_codec, "width": 640, "height": 360, "fps": 0.8,
+            "sampleAspectRatio": "1:1", "displayAspectRatio": "16:9",
+        },
+    })
+    monkeypatch.setattr("keystone.aiport.verify_rtsp_profile_transport", verify)
+
+    class CandidateRelay:
+        rtsp_url = cam.profile_catalog[1].rtsp_url
+        restarts = 0
+        unavailable = False
+
+        def __init__(self):
+            self.avc_incompatible = False
+            self.stopped = False
+
+        def start(self):
+            self.avc_incompatible = relay_incompatible
+
+        async def stop(self):
+            self.stopped = True
+
+    candidate = CandidateRelay()
+    created = []
+
+    def create_relay(*_args):
+        created.append(True)
+        return candidate
+
+    monkeypatch.setattr(svc, "_create_analysis_relay", create_relay)
+    probe_relay = AsyncMock(return_value={
+        "codec": "h264", "width": 640, "height": 360,
+        "sampleAspectRatio": "1:1", "displayAspectRatio": "16:9", "decodedFrames": 1,
+    })
+    monkeypatch.setattr("keystone.aiport.probe_paired_relay", probe_relay)
+
+    def start_analyzer(_cam):
+        cam.analysis_status = "active"
+        cam.latest_frame_at = time.monotonic()
+        cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=654)
+        cam.analyzer_task = SimpleNamespace(done=lambda: False)
+        cam.analysis_ready_event.set()
+
+    monkeypatch.setattr(svc, "_ensure_analyzer", start_analyzer)
+    result = await svc.update_analysis_profile({
+        "deviceId": cam.device_id,
+        "profileToken": "profile-minor",
+    })
+
+    assert result["active"] is True
+    assert cam.analysis_generation == 1
+    assert cam.analysis_mode == "profile"
+    assert cam.analysis_profile_token == "profile-minor"
+    assert cam.analysis_relay is (candidate if expect_relay else None)
+    assert svc._local_analysis_flv_relay(cam) is (candidate if expect_relay else None)
+    assert cam.stream_url == stream_url
+    verify.assert_awaited_once()
+    assert verify.await_args.kwargs == {"transport": "tcp", "timeout": 20.0}
+    assert bool(created) is (observed_codec == "h264")
+    assert probe_relay.await_count == int(observed_codec == "h264" and not relay_incompatible)
+    if expect_relay:
+        assert probe_relay.await_args.kwargs == {"timeout": 16.0, "read_interval": 15}
+    if relay_incompatible:
+        assert candidate.stopped is True
+
+
+async def test_failed_candidate_validation_preserves_old_consumer_generation(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    stream_url = "rtsp://fixture-user:fixture-secret@127.0.0.1:554/main"
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url=stream_url)
+    cam.analysis_generation = 8
+    cam.profile_catalog = [
+        OnvifProfileStream(
+            OnvifProfile("paired", "H264", 1920, 1080, 25, 4096, "source-camera"),
+            stream_url, matches_paired_stream=True, playback={"status": "playable"},
+        ),
+        OnvifProfileStream(
+            OnvifProfile("minor", "H264", 640, 360, 1, 512, "source-camera"),
+            "rtsp://fixture-user:fixture-secret@127.0.0.1:554/minor",
+            playback={"status": "playable", "decodedFrames": 1}, view_compatible=True,
+        ),
+    ]
+    old_consumer = asyncio.create_task(asyncio.sleep(60))
+    cam.analyzer_task = old_consumer
+    svc._cameras[cam.device_id] = cam
+    monkeypatch.setattr("keystone.aiport.verify_profile_media_tools", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    monkeypatch.setattr(
+        "keystone.aiport.verify_rtsp_profile_transport",
+        AsyncMock(return_value={"status": "not_observed", "decodedFrames": 0, "observed": None}),
+    )
+
+    try:
+        try:
+            await svc.update_analysis_profile({"deviceId": cam.device_id, "profileToken": "minor"})
+        except ValueError as exc:
+            assert "verified decoded video frame" in str(exc)
+        else:
+            raise AssertionError("unverified candidate was enabled")
+        assert cam.analysis_generation == 8
+        assert cam.analyzer_task is old_consumer and not old_consumer.cancelled()
+        assert cam.analysis_mode == "follow_protect"
+        assert cam.analysis_switch_failure == "candidate_rtsp_verification_failed"
+        assert not svc._analysis_profile_path.exists()
+    finally:
+        old_consumer.cancel()
+        await asyncio.gather(old_consumer, return_exceptions=True)
+
+
+async def test_candidate_persistence_failure_keeps_old_consumer_generation(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    stream_url = "rtsp://fixture-user:fixture-secret@127.0.0.1:554/main"
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url=stream_url)
+    cam.analysis_generation = 11
+    cam.profile_catalog = [
+        OnvifProfileStream(
+            OnvifProfile("paired", "H264", 1920, 1080, 25, 4096, "source-a", source_config_token="cfg-a"),
+            stream_url, matches_paired_stream=True, playback={"status": "playable"},
+        ),
+        OnvifProfileStream(
+            OnvifProfile("minor", "H264", 640, 360, 1, 512, "source-a", source_config_token="cfg-a"),
+            "rtsp://fixture-user:fixture-secret@127.0.0.1:554/minor",
+            playback={"status": "playable", "decodedFrames": 1}, view_compatible=True,
+        ),
+    ]
+    old_consumer = asyncio.create_task(asyncio.sleep(60))
+    cam.analyzer_task = old_consumer
+    svc._cameras[cam.device_id] = cam
+    monkeypatch.setattr("keystone.aiport.verify_profile_media_tools", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    monkeypatch.setattr(
+        "keystone.aiport.verify_rtsp_profile_transport",
+        AsyncMock(return_value={
+            "status": "playable", "decodedFrames": 1,
+            "observed": {"codec": "hevc", "width": 640, "height": 360, "displayAspectRatio": "16:9"},
+        }),
+    )
+
+    def fail_persist(_settings):
+        raise OSError("synthetic persistence failure")
+
+    monkeypatch.setattr(svc, "_write_analysis_profiles", fail_persist)
+    try:
+        try:
+            await svc.update_analysis_profile({"deviceId": cam.device_id, "profileToken": "minor"})
+        except OSError as exc:
+            assert "synthetic persistence failure" in str(exc)
+        else:
+            raise AssertionError("Profile activated when the settings write failed")
+        assert cam.analysis_generation == 11
+        assert cam.analyzer_task is old_consumer and not old_consumer.cancelled()
+        assert cam.analysis_mode == "follow_protect"
+        assert cam.analysis_profile_token is None
+    finally:
+        old_consumer.cancel()
+        await asyncio.gather(old_consumer, return_exceptions=True)
+
+
+async def test_pairing_stop_during_persist_restores_old_saved_entry(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    device_id = "CAM_PROFILE"
+    stream_url = "rtsp://fixture-user:fixture-secret@127.0.0.1:554/main"
+    cam = PairedCameraState(device_id=device_id, stream_url=stream_url)
+    cam.profile_catalog = [
+        OnvifProfileStream(
+            OnvifProfile("paired", "H264", 1920, 1080, 25, 4096, "source-a", source_config_token="cfg-a"),
+            stream_url, matches_paired_stream=True, playback={"status": "playable"},
+        ),
+        OnvifProfileStream(
+            OnvifProfile("minor", "H264", 640, 360, 1, 512, "source-a", source_config_token="cfg-a"),
+            "rtsp://fixture-user:fixture-secret@127.0.0.1:554/minor",
+            playback={"status": "playable", "decodedFrames": 1}, view_compatible=True,
+        ),
+    ]
+    svc._cameras[device_id] = cam
+    svc._analysis_profiles[device_id] = {"packageEnabled": False}
+    monkeypatch.setattr("keystone.aiport.verify_profile_media_tools", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    monkeypatch.setattr(
+        "keystone.aiport.verify_rtsp_profile_transport",
+        AsyncMock(return_value={
+            "status": "playable", "decodedFrames": 1,
+            "observed": {"codec": "hevc", "width": 640, "height": 360, "displayAspectRatio": "16:9"},
+        }),
+    )
+    write_profiles = svc._write_analysis_profiles
+
+    def stop_pairing_after_save(settings, defaults=None):
+        write_profiles(settings, defaults)
+        cam.stopping_pipelines = True
+
+    monkeypatch.setattr(svc, "_write_analysis_profiles", stop_pairing_after_save)
+
+    try:
+        try:
+            await svc.update_analysis_profile({"deviceId": device_id, "profileToken": "minor"})
+        except ValueError as exc:
+            assert "Camera pairing changed" in str(exc)
+        else:
+            raise AssertionError("stale pairing was allowed to commit")
+        saved = json.loads(svc._analysis_profile_path.read_text(encoding="utf-8"))
+        assert saved["cameras"][device_id] == {"packageEnabled": False}
+        assert cam.analysis_generation == 0
+        assert cam.analysis_mode == "follow_protect"
+    finally:
+        cam.stopping_pipelines = False
+
+
+async def test_saved_hevc_profile_is_reverified_and_restored_to_direct_reader(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    device_id = "CAM_PROFILE"
+    stream_url = "rtsp://fixture-user:fixture-secret@127.0.0.1:554/main"
+    paired = OnvifProfile("paired", "H264", 1920, 1080, 25, 4096, "source-a", source_config_token="cfg-a")
+    minor = OnvifProfile("minor", "H264", 640, 360, 1, 512, "source-a", source_config_token="cfg-a")
+    cam = PairedCameraState(device_id=device_id, stream_url=stream_url)
+    cam.profile_catalog = [
+        OnvifProfileStream(paired, stream_url, matches_paired_stream=True, playback={"status": "playable"}),
+        OnvifProfileStream(
+            minor, "rtsp://fixture-user:fixture-secret@127.0.0.1:554/minor",
+            playback={"status": "playable", "decodedFrames": 1}, view_compatible=True,
+        ),
+    ]
+    svc._cameras[device_id] = cam
+    svc._analysis_profiles[device_id] = {
+        "profileToken": "minor", "sourceToken": "source-a", "sourceConfigToken": "cfg-a",
+    }
+    monkeypatch.setattr(svc, "refresh_onvif_profiles", AsyncMock(return_value=True))
+    monkeypatch.setattr("keystone.aiport.verify_profile_media_tools", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    verify = AsyncMock(return_value={
+        "status": "playable", "decodedFrames": 1,
+        "observed": {"codec": "hevc", "width": 640, "height": 360, "displayAspectRatio": "16:9"},
+    })
+    monkeypatch.setattr("keystone.aiport.verify_rtsp_profile_transport", verify)
+
+    def activate(_cam):
+        cam.analysis_status = "active"
+        cam.latest_frame_at = time.monotonic()
+        cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=123)
+        cam.analyzer_task = SimpleNamespace(done=lambda: False)
+        cam.analysis_ready_event.set()
+
+    monkeypatch.setattr(svc, "_ensure_analyzer", activate)
+
+    def forbidden_relay(*_args, **_kwargs):
+        raise AssertionError("restored observed-HEVC Profile must use direct RTSP")
+
+    monkeypatch.setattr(svc, "_create_analysis_relay", forbidden_relay)
+    await svc._restore_saved_analysis_profile(cam)
+
+    assert cam.analysis_mode == "profile"
+    assert cam.analysis_profile_token == "minor"
+    assert cam.analysis_relay is None
+    assert cam.analysis_blocked is False
+    verify.assert_awaited_once()
 
 
 def test_url_helpers_enforce_tls_ports_params_and_credential_boundaries():

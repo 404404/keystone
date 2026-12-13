@@ -322,6 +322,8 @@ export interface AnalysisStreamStatus {
   deviceId?: string
   pairingGeneration?: number
   counterEpoch?: string
+  analysisGeneration?: number
+  readerAnalysisGeneration?: number | null
   mode?: "follow_protect" | "profile"
   activeAnalysisStream?: "protect_paired" | "onvif_profile" | null
   selectedAnalysisProfile?: string | null
