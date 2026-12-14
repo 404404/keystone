@@ -1068,15 +1068,29 @@ async def _assert_profile_activation(
             raise AssertionError("Follow Protect did not resume real Analyzer consumer work")
 
         original_verify = aiport_module.verify_rtsp_profile_transport
-        original_activation_timeout = config.aiport.analysis_activation_timeout_seconds
-        config.aiport.analysis_activation_timeout_seconds = 5
+        original_profile_refresh_settings = service._profile_refresh_settings
+        short_activation_deadline_pending = False
+        short_activation_deadline_applied = False
+
+        def profile_settings_with_short_activation_deadline() -> dict[str, object]:
+            nonlocal short_activation_deadline_pending, short_activation_deadline_applied
+            settings = original_profile_refresh_settings()
+            if short_activation_deadline_pending:
+                settings["analysisActivationTimeoutSeconds"] = 5
+                short_activation_deadline_pending = False
+                short_activation_deadline_applied = True
+            return settings
 
         async def validate_then_silence_candidate(*args, **kwargs):
+            nonlocal short_activation_deadline_pending
             playback = await original_verify(*args, **kwargs)
             if str(args[2] if len(args) > 2 else kwargs.get("url", "")).endswith("/minor"):
                 # Fail only the actual Analyzer's fresh session, after hardened RTSP
-                # validation succeeds. This exercises the product timeout and rollback.
+                # validation succeeds. Shorten only the transaction's activation deadline;
+                # rollback must retain the normal Reader startup budget.
                 fixture.silent_profile_path = "/minor"
+                service._profile_refresh_settings = profile_settings_with_short_activation_deadline
+                short_activation_deadline_pending = True
             return playback
 
         aiport_module.verify_rtsp_profile_transport = validate_then_silence_candidate
@@ -1087,9 +1101,11 @@ async def _assert_profile_activation(
             )
             if failure_response != "analysis_reader_first_frame_timeout":
                 raise AssertionError("silent candidate did not return a classified controlled rollback")
+            if not short_activation_deadline_applied:
+                raise AssertionError("timeout fixture did not shorten only the activation transaction deadline")
         finally:
             aiport_module.verify_rtsp_profile_transport = original_verify
-            config.aiport.analysis_activation_timeout_seconds = original_activation_timeout
+            service._profile_refresh_settings = original_profile_refresh_settings
 
         rollback_deadline = asyncio.get_running_loop().time() + 12.0
         while (
