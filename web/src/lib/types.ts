@@ -477,6 +477,13 @@ export interface AnalysisStreamStatus {
 export interface OnvifProfileDiscovery {
   status?: "not_requested" | "discovering" | "ready" | "partial" | "no_verified_profiles" | "unavailable"
   lastRefresh?: string | null
+  lastSuccessfulRefresh?: string | null
+  lastRefreshAttempt?: string | null
+  refreshTrigger?: string | null
+  nextScheduledRefresh?: string | null
+  detectedChanges?: string[]
+  cacheFresh?: boolean
+  refreshInProgress?: boolean
   protectDeclared?: OnvifVideoParameters
   observedPaired?: OnvifVideoParameters | null
   profiles?: OnvifProfileOption[]
@@ -511,6 +518,14 @@ export interface AiPortStatus {
       packageEnabled?: boolean
       lprProvider?: string
     }
+  }
+  profileRefreshSettings?: {
+    refreshProfilesOnStartup?: boolean
+    automaticProfileRefresh?: boolean
+    profileRefreshIntervalSeconds?: number
+    profileVerificationTimeoutSeconds?: number
+    analysisActivationTimeoutSeconds?: number
+    revalidateChangedProfiles?: boolean
   }
   objectDetector?: {
     state?: string

@@ -22,6 +22,12 @@ type DefaultsUpdate = {
   snapshotMaxWidth: number | null
   packageEnabled: boolean | null
   lprProvider: "native" | "disabled" | null
+  refreshProfilesOnStartup: boolean
+  automaticProfileRefresh: boolean
+  profileRefreshIntervalSeconds: number
+  profileVerificationTimeoutSeconds: number
+  analysisActivationTimeoutSeconds: number
+  revalidateChangedProfiles: boolean
 }
 type DefaultsApplyResult = { restartedCameras?: string[] }
 
@@ -54,11 +60,17 @@ function GlobalDefaults({ aiport, authenticated, onSave }: {
   const [snapshotWidth, setSnapshotWidth] = useState("")
   const [packages, setPackages] = useState("default")
   const [lpr, setLpr] = useState("default")
+  const [refreshOnStartup, setRefreshOnStartup] = useState(true)
+  const [automaticRefresh, setAutomaticRefresh] = useState(true)
+  const [refreshInterval, setRefreshInterval] = useState("900")
+  const [verificationTimeout, setVerificationTimeout] = useState("60")
+  const [activationTimeout, setActivationTimeout] = useState("60")
+  const [revalidateChanged, setRevalidateChanged] = useState(true)
   const [saved, setSaved] = useState("")
   const [success, setSuccess] = useState("")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
-  const draft = { fps, width, snapshotWidth, packages, lpr }
+  const draft = { fps, width, snapshotWidth, packages, lpr, refreshOnStartup, automaticRefresh, refreshInterval, verificationTimeout, activationTimeout, revalidateChanged }
   const draftKey = JSON.stringify(draft)
   const dirty = draftKey !== saved
 
@@ -73,12 +85,24 @@ function GlobalDefaults({ aiport, authenticated, onSave }: {
         ? "default"
         : defaults.configured.packageEnabled ? "enabled" : "disabled",
       lpr: defaults?.configured?.lprProvider ?? "default",
+      refreshOnStartup: aiport?.profileRefreshSettings?.refreshProfilesOnStartup ?? true,
+      automaticRefresh: aiport?.profileRefreshSettings?.automaticProfileRefresh ?? true,
+      refreshInterval: String(aiport?.profileRefreshSettings?.profileRefreshIntervalSeconds ?? 900),
+      verificationTimeout: String(aiport?.profileRefreshSettings?.profileVerificationTimeoutSeconds ?? 60),
+      activationTimeout: String(aiport?.profileRefreshSettings?.analysisActivationTimeoutSeconds ?? 60),
+      revalidateChanged: aiport?.profileRefreshSettings?.revalidateChangedProfiles ?? true,
     }
     setFps(initial.fps)
     setWidth(initial.width)
     setSnapshotWidth(initial.snapshotWidth)
     setPackages(initial.packages)
     setLpr(initial.lpr)
+    setRefreshOnStartup(initial.refreshOnStartup)
+    setAutomaticRefresh(initial.automaticRefresh)
+    setRefreshInterval(initial.refreshInterval)
+    setVerificationTimeout(initial.verificationTimeout)
+    setActivationTimeout(initial.activationTimeout)
+    setRevalidateChanged(initial.revalidateChanged)
     setSaved(JSON.stringify(initial))
   }, [defaults, effective])
 
@@ -95,6 +119,12 @@ function GlobalDefaults({ aiport, authenticated, onSave }: {
         snapshotMaxWidth: snapshotWidth ? Number(snapshotWidth) : snapshotWidth === "0" ? 0 : null,
         packageEnabled: packages === "default" ? null : packages === "enabled",
         lprProvider: lpr === "default" ? null : lpr as "native" | "disabled",
+        refreshProfilesOnStartup: refreshOnStartup,
+        automaticProfileRefresh: automaticRefresh,
+        profileRefreshIntervalSeconds: Number(refreshInterval),
+        profileVerificationTimeoutSeconds: Number(verificationTimeout),
+        analysisActivationTimeoutSeconds: Number(activationTimeout),
+        revalidateChangedProfiles: revalidateChanged,
       }
       const result = await onSave(value)
       setSaved(draftKey)
@@ -153,6 +183,20 @@ function GlobalDefaults({ aiport, authenticated, onSave }: {
             <option value="external" disabled>External Event · reserved</option>
           </select>
         </label>
+      </div>
+      <div className="space-y-3 border-t pt-4">
+        <div>
+          <h4 className="text-sm font-semibold">ONVIF profile refresh</h4>
+          <p className="mt-1 text-xs text-muted-foreground">Periodic refresh compares metadata first; new or changed profiles receive bounded TCP playback verification.</p>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={refreshOnStartup} onChange={(event) => setRefreshOnStartup(event.target.checked)} disabled={!authenticated || busy} /> Refresh profiles after pairing/startup</label>
+          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={automaticRefresh} onChange={(event) => setAutomaticRefresh(event.target.checked)} disabled={!authenticated || busy} /> Automatic profile refresh</label>
+          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={revalidateChanged} onChange={(event) => setRevalidateChanged(event.target.checked)} disabled={!authenticated || busy} /> Revalidate changed profiles</label>
+          <label className="space-y-1 text-xs"><span>Refresh interval (seconds)</span><Input type="number" min="60" max="86400" step="60" value={refreshInterval} onChange={(event) => setRefreshInterval(event.target.value)} disabled={!authenticated || busy} /></label>
+          <label className="space-y-1 text-xs"><span>Profile verification timeout (seconds, max 60)</span><Input type="number" min="5" max="60" step="1" value={verificationTimeout} onChange={(event) => setVerificationTimeout(event.target.value)} disabled={!authenticated || busy} /></label>
+          <label className="space-y-1 text-xs"><span>Analyzer activation timeout (seconds, max 60)</span><Input type="number" min="5" max="60" step="1" value={activationTimeout} onChange={(event) => setActivationTimeout(event.target.value)} disabled={!authenticated || busy} /></label>
+        </div>
       </div>
       {!authenticated && <p className="text-xs text-muted-foreground">Sign in to edit settings. Runtime status stays read only.</p>}
       {error && <p role="alert" className="text-xs text-destructive">{error}</p>}

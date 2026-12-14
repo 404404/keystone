@@ -110,7 +110,29 @@ export default function App() {
       await data.refresh()
       throw new Error(message)
     }
-    const result = await response.json() as { active?: boolean; mode?: string; readerRestarted?: boolean; status?: string }
+    let result = await response.json() as { active?: boolean; mode?: string; readerRestarted?: boolean; status?: string; accepted?: boolean; operationId?: string }
+    if (response.status === 202 && result.operationId) {
+      const deadline = Date.now() + 195_000
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1500))
+        const operationResponse = await fetch(`api/analysis/profile/operations/${encodeURIComponent(result.operationId)}`, {
+          cache: "no-store",
+        })
+        if (!operationResponse.ok) throw new Error(`Analysis operation status returned HTTP ${operationResponse.status}`)
+        const operation = await operationResponse.json() as {
+          status?: string
+          error?: string
+          result?: typeof result
+        }
+        await data.refresh()
+        if (operation.status === "failed") throw new Error(operation.error ?? "Analysis profile operation failed.")
+        if (operation.status === "succeeded" && operation.result) {
+          result = operation.result
+          break
+        }
+      }
+      if (result.accepted) throw new Error("Analysis profile operation is still running. Check camera status before retrying.")
+    }
     await data.refresh()
     history.refresh()
     return result
@@ -122,6 +144,12 @@ export default function App() {
     snapshotMaxWidth: number | null
     packageEnabled: boolean | null
     lprProvider: "native" | "disabled" | null
+    refreshProfilesOnStartup: boolean
+    automaticProfileRefresh: boolean
+    profileRefreshIntervalSeconds: number
+    profileVerificationTimeoutSeconds: number
+    analysisActivationTimeoutSeconds: number
+    revalidateChangedProfiles: boolean
   }) {
     const response = await fetch("api/analysis/defaults", {
       method: "POST",

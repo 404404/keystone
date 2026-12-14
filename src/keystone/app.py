@@ -549,12 +549,17 @@ class KeystoneRuntime:
             async def refresh_onvif_profiles(device_id: str) -> bool:
                 if self.aiport is None:
                     return False
-                return await self.aiport.refresh_onvif_profiles(device_id)
+                return self.aiport.schedule_onvif_profile_refresh(device_id)
 
             async def update_analysis_profile(request: dict[str, Any]) -> dict[str, Any]:
                 if self.aiport is None:
                     return {"ok": False}
-                return await self.aiport.update_analysis_profile(request)
+                return await self.aiport.start_analysis_profile_update(request)
+
+            def analysis_profile_operation_status(operation_id: str) -> dict[str, Any] | None:
+                if self.aiport is None:
+                    return None
+                return self.aiport.get_analysis_profile_operation(operation_id)
 
             async def update_analysis_defaults(request: dict[str, Any]) -> dict[str, Any]:
                 if self.aiport is None:
@@ -572,6 +577,9 @@ class KeystoneRuntime:
                 ),
                 analysis_profile_update=(
                     update_analysis_profile if self.config.aiport.enabled else None
+                ),
+                analysis_profile_operation_status=(
+                    analysis_profile_operation_status if self.config.aiport.enabled else None
                 ),
                 analysis_defaults_update=(
                     update_analysis_defaults if self.config.aiport.enabled else None

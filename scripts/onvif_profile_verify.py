@@ -235,11 +235,11 @@ async def _verify(locator: str, label: str) -> dict[str, Any]:
         async def probe(index: int, option: OnvifProfileStream, transport: str) -> None:
             async with semaphore:
                 transport_results[index][transport] = await verify_rtsp_profile_transport(
-                    ffprobe, ffmpeg, option.rtsp_url, transport=transport, timeout=20.0
+                    ffprobe, ffmpeg, option.rtsp_url, transport=transport, timeout=60.0
                 )
 
         try:
-            async with asyncio.timeout(20 * len(profiles) + 30):
+            async with asyncio.timeout(60 * ((len(profiles) + 1) // 2) + 30):
                 await asyncio.gather(
                     *(
                         probe(index, option, transport)

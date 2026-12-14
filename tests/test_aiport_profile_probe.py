@@ -199,9 +199,10 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
         probe_args[probe_args.index("-read_intervals") + 1].removeprefix("%+")
     )
     assert 0 < probe_interval < probe_timeout
-    assert probe_timeout == pytest.approx(9.5, abs=0.01)
+    assert probe_timeout == pytest.approx(9.0, abs=0.1)
+    assert probe_interval <= 6.0
     assert seen[0][0] == "tcp"
-    assert all(0 < timeout <= 20 for _, timeout in seen)
+    assert all(0 < timeout <= 60 for _, timeout in seen)
 
 
 async def test_transport_verification_allows_a_bounded_longer_gop_probe_window(monkeypatch):
@@ -234,7 +235,7 @@ async def test_transport_verification_allows_a_bounded_longer_gop_probe_window(m
     assert result["status"] == "playable"
     assert result["observed"]["codec"] == "hevc"
     assert result["observed"]["fps"] == 0.8
-    assert int(probe_args[probe_args.index("-read_intervals") + 1].removeprefix("%+")) == 12
+    assert float(probe_args[probe_args.index("-read_intervals") + 1].removeprefix("%+")) == 6.0
 
 
 async def test_transport_verification_requires_packet_keyframe_flag(monkeypatch):
@@ -376,12 +377,12 @@ async def test_transport_verification_rejects_redirect_and_overlong_budget(monke
     try:
         await verify_rtsp_profile_transport(
             "/usr/bin/ffprobe", "/usr/bin/ffmpeg", "rtsp://fixture@192.0.2.10/sub",
-            transport="tcp", timeout=20.1,
+            transport="tcp", timeout=60.1,
         )
     except ValueError as exc:
-        assert "20 seconds" in str(exc)
+        assert "60 seconds" in str(exc)
     else:
-        raise AssertionError("probe accepted a duration above the 20-second cap")
+        raise AssertionError("probe accepted a duration above the 60-second cap")
 
 
 async def test_independent_profile_probe_rejects_dns_before_subprocess(monkeypatch):

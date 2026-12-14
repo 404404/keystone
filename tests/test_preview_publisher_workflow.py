@@ -56,6 +56,7 @@ def test_publisher_uses_only_exact_v2_push_workflow_identities_and_baseline_evid
         "codex/c1-r-hevc-profile-activation",
         "codex/c1-r2-profile-probe-reliability",
         "codex/c1-r3-analyzer-activation",
+        "codex/c1-r4-unified-analysis",
     ):
         assert branch in workflow
     assert 'for branch_name in "${branch_names[@]}"' in workflow
@@ -204,6 +205,7 @@ def test_v2_push_entries_match_only_qualified_development_branches():
         "codex/c1-r-hevc-profile-activation",
         "codex/c1-r2-profile-probe-reliability",
         "codex/c1-r3-analyzer-activation",
+        "codex/c1-r4-unified-analysis",
     )
     entries = (
         ".github/workflows/preview-linux-amd64-push-v2.yml",

@@ -261,18 +261,25 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
             type="button"
             variant="outline"
             size="xs"
-            disabled={!refresh || !authenticated || busy}
+            disabled={!refresh || !authenticated || busy || discovery?.refreshInProgress}
             onClick={() => { if (refresh) void perform(() => refresh(camera.id)) }}
           >
             <RefreshCw className={cn("size-3", busy && "animate-spin")} />
-          {authenticated ? "Refresh profiles" : "Sign in to refresh"}
+            {discovery?.refreshInProgress ? "Refreshing…" : authenticated ? "Refresh profiles" : "Sign in to refresh"}
           </Button>
         </div>
         {discovery?.lastRefresh && (
           <p className="text-[11px] text-muted-foreground">
-            Last refresh: {fmtShortDateTime(Date.parse(discovery.lastRefresh))}
+            Last successful refresh: {fmtShortDateTime(Date.parse(discovery.lastRefresh))}
           </p>
         )}
+        <div className="grid gap-1 text-[10px] text-muted-foreground sm:grid-cols-2">
+          <span>Last attempt: {discovery?.lastRefreshAttempt ? fmtShortDateTime(Date.parse(discovery.lastRefreshAttempt)) : "Not run"}</span>
+          <span>Trigger: {discovery?.refreshTrigger ?? "Unknown"} · Status: {discovery?.status ?? "Unknown"}</span>
+          <span>Next refresh: {discovery?.nextScheduledRefresh ? fmtShortDateTime(Date.parse(discovery.nextScheduledRefresh)) : "Not scheduled"}</span>
+          <span>Metadata cache: {discovery?.cacheFresh == null ? "Unknown" : discovery.cacheFresh ? "Current" : "Stale"}</span>
+          {!!discovery?.detectedChanges?.length && <span className="sm:col-span-2">Detected changes: {discovery.detectedChanges.join(", ")}</span>}
+        </div>
         {error && <p className="text-destructive">{error}</p>}
         <div className="grid gap-2 sm:grid-cols-2">
           <div className="rounded border bg-background p-2">

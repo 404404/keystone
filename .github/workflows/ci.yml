@@ -492,6 +492,7 @@ jobs:
             /app/scripts/rtsp_safety_smoke.py)
           printf '%s\n' "$rtsp_output"
           grep -Fxq 'RTSP_SAFETY_REGRESSION_OK' <<<"$rtsp_output"
+          grep -Fq 'RTSP_H264_PROFILE_ACTIVATION_OK ' <<<"$rtsp_output"
           grep -Fq 'RTSP_HEVC_PROFILE_ACTIVATION_OK ' <<<"$rtsp_output"
 
       - name: Compare embedded Dashboard with the exact-source bundle artifact

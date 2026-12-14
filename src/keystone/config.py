@@ -441,6 +441,13 @@ class AiPortConfig:
     flv_audio_header_timeout: float = 15.0
     # Query ONVIF Media GetProfiles/GetStreamUri so Protect video2/video3 use a native H.264 substream.
     substream_discovery: bool = True
+    # Build an ONVIF profile catalog for every paired camera without blocking Protect pairing.
+    refresh_profiles_on_startup: bool = True
+    automatic_profile_refresh: bool = True
+    profile_refresh_interval_seconds: int = 900
+    profile_verification_timeout_seconds: int = 60
+    analysis_activation_timeout_seconds: int = 60
+    revalidate_changed_profiles: bool = True
     # Optional CLIP check before a YOLOX animal candidate reaches the smart-event tracker.
     animal_clip_verify: bool = False
     animal_clip_min_margin: float = -0.02
@@ -714,6 +721,22 @@ class Config:
             self.aiport.substream_discovery = _as_bool(self.aiport.substream_discovery)
         if not isinstance(self.aiport.substream_discovery, bool):
             raise ValueError("aiport.substream_discovery must be a boolean")
+        for key in ("refresh_profiles_on_startup", "automatic_profile_refresh", "revalidate_changed_profiles"):
+            value = getattr(self.aiport, key)
+            if isinstance(value, str):
+                value = _as_bool(value)
+            if not isinstance(value, bool):
+                raise ValueError(f"aiport.{key} must be a boolean")
+            setattr(self.aiport, key, value)
+        refresh_interval = int(self.aiport.profile_refresh_interval_seconds)
+        if not 60 <= refresh_interval <= 86_400:
+            raise ValueError("aiport.profile_refresh_interval_seconds must be between 60 and 86400")
+        self.aiport.profile_refresh_interval_seconds = refresh_interval
+        for key in ("profile_verification_timeout_seconds", "analysis_activation_timeout_seconds"):
+            timeout = int(getattr(self.aiport, key))
+            if not 5 <= timeout <= 60:
+                raise ValueError(f"aiport.{key} must be between 5 and 60")
+            setattr(self.aiport, key, timeout)
         self.validate_aiport_audio()
         self.validate_aiport_animals()
         self.validate_aiport_package()
@@ -1260,6 +1283,12 @@ def load_config(
         ("AIPORT_AUDIO_ALARMS_MIN_DBFS", cfg.aiport, "audio_alarms_min_dbfs", float),
         ("AIPORT_FLV_AUDIO_HEADER_TIMEOUT", cfg.aiport, "flv_audio_header_timeout", float),
         ("AIPORT_SUBSTREAM_DISCOVERY", cfg.aiport, "substream_discovery", _as_bool),
+        ("AIPORT_REFRESH_PROFILES_ON_STARTUP", cfg.aiport, "refresh_profiles_on_startup", _as_bool),
+        ("AIPORT_AUTOMATIC_PROFILE_REFRESH", cfg.aiport, "automatic_profile_refresh", _as_bool),
+        ("AIPORT_PROFILE_REFRESH_INTERVAL_SECONDS", cfg.aiport, "profile_refresh_interval_seconds", int),
+        ("AIPORT_PROFILE_VERIFICATION_TIMEOUT_SECONDS", cfg.aiport, "profile_verification_timeout_seconds", int),
+        ("AIPORT_ANALYSIS_ACTIVATION_TIMEOUT_SECONDS", cfg.aiport, "analysis_activation_timeout_seconds", int),
+        ("AIPORT_REVALIDATE_CHANGED_PROFILES", cfg.aiport, "revalidate_changed_profiles", _as_bool),
         ("AIPORT_ANIMAL_CLIP_VERIFY", cfg.aiport, "animal_clip_verify", _as_bool),
         ("AIPORT_ANIMAL_CLIP_MIN_MARGIN", cfg.aiport, "animal_clip_min_margin", float),
         ("AIPORT_ANIMAL_CLIP_TIMEOUT_SECONDS", cfg.aiport, "animal_clip_timeout_seconds", float),

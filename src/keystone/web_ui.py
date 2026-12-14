@@ -248,6 +248,7 @@ def create_status_app(
     allowed_clients: Iterable[str] = (),
     onvif_profile_refresh: Callable[[str], Awaitable[bool]] | None = None,
     analysis_profile_update: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    analysis_profile_operation_status: Callable[[str], dict[str, Any] | None] | None = None,
     analysis_defaults_update: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     management_password: str = "",
     management_trusted_proxies: Iterable[str] = (),
@@ -569,7 +570,23 @@ def create_status_app(
             raise web.HTTPConflict(text=str(exc)) from exc
         if not result.get("ok"):
             raise web.HTTPConflict(text="Analysis profile was not changed")
-        return web.json_response(result, headers={"Cache-Control": "no-store"})
+        return web.json_response(
+            result,
+            status=202 if result.get("accepted") and result.get("operationId") else 200,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def api_analysis_profile_operation(request: web.Request) -> web.Response:
+        if analysis_profile_operation_status is None:
+            raise web.HTTPServiceUnavailable(text="Analysis profile operation status is unavailable")
+        _require_management(request)
+        operation_id = request.match_info.get("operation_id", "")
+        if not re.fullmatch(r"[0-9a-f]{32}", operation_id):
+            raise web.HTTPNotFound(text="Analysis profile operation was not found")
+        operation = analysis_profile_operation_status(operation_id)
+        if operation is None:
+            raise web.HTTPNotFound(text="Analysis profile operation was not found")
+        return web.json_response(operation, headers={"Cache-Control": "no-store"})
 
     async def api_analysis_defaults_update(request: web.Request) -> web.Response:
         if analysis_defaults_update is None:
@@ -583,7 +600,12 @@ def create_status_app(
             body = await request.json()
         except (json.JSONDecodeError, ValueError) as exc:
             raise web.HTTPBadRequest(text="Invalid JSON") from exc
-        allowed = {"detectFps", "maxWidth", "snapshotMaxWidth", "packageEnabled", "lprProvider"}
+        allowed = {
+            "detectFps", "maxWidth", "snapshotMaxWidth", "packageEnabled", "lprProvider",
+            "refreshProfilesOnStartup", "automaticProfileRefresh", "profileRefreshIntervalSeconds",
+            "profileVerificationTimeoutSeconds", "analysisActivationTimeoutSeconds",
+            "revalidateChangedProfiles",
+        }
         if not isinstance(body, dict) or not body or set(body) - allowed:
             raise web.HTTPBadRequest(text="Invalid analysis defaults request")
         fps = body.get("detectFps")
@@ -610,6 +632,25 @@ def create_status_app(
             not isinstance(provider, str) or provider not in {"native", "disabled"}
         ):
             raise web.HTTPBadRequest(text="lprProvider must be native, disabled, or null")
+        for key in (
+            "refreshProfilesOnStartup", "automaticProfileRefresh", "revalidateChangedProfiles"
+        ):
+            value = body.get(key)
+            if value is not None and not isinstance(value, bool):
+                raise web.HTTPBadRequest(text=f"{key} must be a boolean")
+        interval = body.get("profileRefreshIntervalSeconds")
+        if interval is not None and (
+            isinstance(interval, bool)
+            or not isinstance(interval, int)
+            or not 60 <= interval <= 86_400
+        ):
+            raise web.HTTPBadRequest(text="profileRefreshIntervalSeconds must be between 60 and 86400")
+        for key in ("profileVerificationTimeoutSeconds", "analysisActivationTimeoutSeconds"):
+            value = body.get(key)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or not 5 <= value <= 60
+            ):
+                raise web.HTTPBadRequest(text=f"{key} must be between 5 and 60")
         try:
             result = await analysis_defaults_update(body)
         except ValueError as exc:
@@ -653,6 +694,10 @@ def create_status_app(
         app.router.add_post("/api/onvif/profiles/refresh", api_onvif_profile_refresh)
     if analysis_profile_update is not None:
         app.router.add_post("/api/analysis/profile", api_analysis_profile_update)
+    if analysis_profile_operation_status is not None:
+        app.router.add_get(
+            "/api/analysis/profile/operations/{operation_id}", api_analysis_profile_operation
+        )
     if analysis_defaults_update is not None:
         app.router.add_post("/api/analysis/defaults", api_analysis_defaults_update)
     if history is not None:

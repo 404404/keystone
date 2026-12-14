@@ -19,6 +19,7 @@ import threading
 import time
 from pathlib import Path
 
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 import keystone.aiport as aiport_module
@@ -48,7 +49,8 @@ async def _open_authenticated_dashboard(
         events_provider=list,
         activity_provider=list,
         allowed_clients=("127.0.0.1/32",),
-        analysis_profile_update=service.update_analysis_profile,
+        analysis_profile_update=service.start_analysis_profile_update,
+        analysis_profile_operation_status=service.get_analysis_profile_operation,
         management_password=_FIXTURE_DASHBOARD_PASSWORD,
         management_trusted_proxies=("127.0.0.1/32",),
     )
@@ -70,7 +72,7 @@ async def _open_authenticated_dashboard(
     return client, csrf_headers, cookies
 
 
-def _frame_nals(ffmpeg: str) -> list[bytes]:
+def _frame_nals(ffmpeg: str, *, size: str = "64x64") -> list[bytes]:
     result = subprocess.run(
         [
             ffmpeg,
@@ -81,7 +83,7 @@ def _frame_nals(ffmpeg: str) -> list[bytes]:
             "-f",
             "lavfi",
             "-i",
-            "color=c=red:s=64x64:r=1",
+            f"color=c=red:s={size}:r=1",
             "-frames:v",
             "1",
             "-an",
@@ -394,6 +396,9 @@ class _RTSPHandler(socketserver.BaseRequestHandler):
                     try:
                         sequence = 1
                         timestamp = 0
+                        if describe_path.endswith("/minor"):
+                            while time.monotonic() < fixture.media_available_at:
+                                time.sleep(min(0.05, fixture.media_available_at - time.monotonic()))
                         stop_at = time.monotonic() + fixture.playback_duration
                         while time.monotonic() < stop_at:
                             for packet in fixture.frame_packets:
@@ -448,6 +453,7 @@ class _RTSPFixture:
         codec: str = "h264",
         frame_interval: float = 1 / 30,
         playback_duration: float = 10.0,
+        first_frame_delay: float = 0.0,
     ) -> None:
         self.mode = mode
         self.canary = canary
@@ -461,6 +467,7 @@ class _RTSPFixture:
         self.silent_profile_path: str | None = None
         self.frame_interval = frame_interval
         self.playback_duration = playback_duration
+        self.media_available_at = time.monotonic() + max(0.0, first_frame_delay)
         self.packets = _rtp_packets(nals, codec=codec)
         self.frame_packets = _rtp_packets(nals, frame_count=1, codec=codec)
         if codec == "hevc":
@@ -496,6 +503,72 @@ class _RTSPFixture:
         self.server.shutdown()
         self.server.server_close()
         self._thread.join(timeout=1)
+
+
+class _OnvifFixture:
+    """A local SOAP endpoint that discovers real synthetic RTSP media profiles."""
+
+    def __init__(self, rtsp_port: int) -> None:
+        self.rtsp_port = rtsp_port
+        self.runner: web.AppRunner | None = None
+        self.port = 0
+        self.requests = 0
+
+    async def start(self) -> None:
+        app = web.Application()
+        app.router.add_post("/onvif/device_service", self.handle)
+        app.router.add_post("/onvif/media", self.handle)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await site.start()
+        assert site._server is not None
+        self.port = int(site._server.sockets[0].getsockname()[1])
+
+    async def close(self) -> None:
+        if self.runner is not None:
+            await self.runner.cleanup()
+
+    async def handle(self, request: web.Request) -> web.Response:
+        self.requests += 1
+        body = await request.text()
+        if "GetServices" in body or "GetCapabilities" in body:
+            response = (
+                '<Envelope><GetServicesResponse><Service>'
+                '<Namespace>http://www.onvif.org/ver10/media/wsdl</Namespace>'
+                f'<XAddr>http://127.0.0.1:{self.port}/onvif/media</XAddr>'
+                '</Service></GetServicesResponse></Envelope>'
+            )
+        elif "GetProfiles" in body:
+            profiles = []
+            for token, name, width, height in (
+                ("synthetic-main", "Synthetic main", 2560, 1440),
+                ("synthetic-minor", "Synthetic minor", 640, 360),
+            ):
+                profiles.append(
+                    f'<Profiles token="{token}"><Name>{name}</Name>'
+                    '<VideoSourceConfiguration token="synthetic-source-config">'
+                    '<SourceToken>synthetic-source</SourceToken>'
+                    '<Bounds x="0" y="0" width="2560" height="1440"/>'
+                    '</VideoSourceConfiguration><VideoEncoderConfiguration>'
+                    '<Encoding>H264</Encoding><Resolution>'
+                    f'<Width>{width}</Width><Height>{height}</Height>'
+                    '</Resolution><RateControl><FrameRateLimit>1</FrameRateLimit>'
+                    '<BitrateLimit>512</BitrateLimit></RateControl>'
+                    '</VideoEncoderConfiguration></Profiles>'
+                )
+            response = '<Envelope><GetProfilesResponse>' + "".join(profiles) + '</GetProfilesResponse></Envelope>'
+        elif "GetStreamUri" in body:
+            token = "synthetic-minor" if "synthetic-minor" in body else "synthetic-main"
+            path = "minor" if token.endswith("minor") else "main"
+            response = (
+                '<Envelope><GetStreamUriResponse><MediaUri><Uri>'
+                f'rtsp://127.0.0.1:{self.rtsp_port}/fixture/{path}'
+                '</Uri></MediaUri></GetStreamUriResponse></Envelope>'
+            )
+        else:
+            return web.Response(status=500)
+        return web.Response(text=response, content_type="application/soap+xml")
 
 
 def _direct_ffmpeg_redirect_test(ffmpeg: str, url: str) -> None:
@@ -661,32 +734,29 @@ async def _assert_same_source_playable(ffmpeg: str, ffprobe: str) -> None:
         canary.close()
 
 
-async def _assert_low_fps_hevc_profile_activation(
-    ffmpeg: str, ffprobe: str, models_dir: Path | None = None,
+async def _assert_profile_activation(
+    ffmpeg: str,
+    ffprobe: str,
+    *,
+    codec: str,
+    models_dir: Path | None = None,
 ) -> None:
     canary = _Canary()
+    nals = _hevc_frame_nals(ffmpeg) if codec == "hevc" else _frame_nals(ffmpeg, size="640x360")
     fixture = _RTSPFixture(
         "normal",
-        _hevc_frame_nals(ffmpeg),
+        nals,
         canary,
-        codec="hevc",
-        frame_interval=1.25,
+        codec=codec,
+        frame_interval=1.25 if codec == "hevc" else 1.0,
         playback_duration=18.0,
+        first_frame_delay=16.0 if codec == "hevc" else 0.0,
     )
+    onvif = _OnvifFixture(fixture.port)
+    await onvif.start()
     state_dir = Path(tempfile.mkdtemp(prefix="keystone-rtsp-activation-"))
     original_discovery = aiport_module.discover_onvif_profiles
-    camera_id = "SYNTHETIC_HEVC_PROFILE"
-    paired_profile = OnvifProfile(
-        "synthetic-main",
-        "H264",
-        2560,
-        1440,
-        25,
-        8192,
-        "synthetic-source",
-        source_config_token="synthetic-source-config",
-        source_bounds=(0, 0, 2560, 1440),
-    )
+    camera_id = f"SYNTHETIC_{codec.upper()}_PROFILE"
     minor_profile = OnvifProfile(
         "synthetic-minor",
         "H264",
@@ -699,7 +769,6 @@ async def _assert_low_fps_hevc_profile_activation(
         source_bounds=(0, 0, 2560, 1440),
     )
     paired_url = f"{fixture.url}/main"
-    candidate_url = f"{fixture.url}/minor"
     config = Config(state_dir=state_dir)
     config.aiport.enabled = True
     config.ffmpeg_path = ffmpeg
@@ -775,11 +844,8 @@ async def _assert_low_fps_hevc_profile_activation(
     )
     service._cameras[camera_id] = camera
 
-    async def discover(_stream_url: str) -> list[OnvifProfileStream]:
-        return [
-            OnvifProfileStream(paired_profile, paired_url, matches_paired_stream=True),
-            OnvifProfileStream(minor_profile, candidate_url, matches_paired_stream=False),
-        ]
+    async def discover(stream_url: str) -> list[OnvifProfileStream]:
+        return await original_discovery(stream_url, ports=(onvif.port,))
 
     aiport_module.discover_onvif_profiles = discover
     dashboard_client: TestClient | None = None
@@ -804,24 +870,53 @@ async def _assert_low_fps_hevc_profile_activation(
                 headers=csrf_headers,
                 cookies=cookies,
             )
+            if response.status != 202:
+                raise AssertionError(
+                    f"isolated Profile Update returned HTTP {response.status}; expected asynchronous HTTP 202"
+                )
+            accepted = await response.json()
+            if not accepted.get("accepted") or not accepted.get("operationId"):
+                raise AssertionError("Profile Update did not return a managed operation ID")
+            operation_result = None
+            operation_error = None
+            deadline = asyncio.get_running_loop().time() + 180.0
+            while asyncio.get_running_loop().time() < deadline:
+                operation_response = await dashboard_client.get(
+                    f"/api/analysis/profile/operations/{accepted['operationId']}",
+                    cookies=cookies,
+                )
+                if operation_response.status != 200:
+                    raise AssertionError(
+                        f"analysis operation status returned HTTP {operation_response.status}"
+                    )
+                operation = await operation_response.json()
+                if operation.get("status") == "succeeded":
+                    operation_result = operation.get("result")
+                    break
+                if operation.get("status") == "failed":
+                    operation_error = operation.get("error")
+                    break
+                await asyncio.sleep(0.1)
+            terminal_status = 200 if operation_result is not None else 409 if operation_error else 202
             profile_request_timings.append(
                 {
                     "selection": "follow_protect" if profile_token is None else "profile",
-                    "httpStatus": response.status,
+                    "httpStatus": terminal_status,
+                    "requestStatus": response.status,
                     "elapsedMs": round((time.monotonic() - started) * 1000, 2),
                 }
             )
-            if response.status != expected_status:
+            if terminal_status != expected_status:
                 raise AssertionError(
-                    f"isolated Profile Update returned HTTP {response.status}; "
-                    f"expected {expected_status}"
+                    f"analysis operation completed with status {terminal_status}; expected {expected_status}"
                 )
-            if expected_status == 200:
-                return await response.json()
-            response_text = await response.text()
-            if "rtsp://" in response_text or "synthetic-password" in response_text:
-                raise AssertionError("Profile Update error response exposed media credentials")
-            return response_text
+            if operation_result is not None:
+                return operation_result
+            if operation_error is not None:
+                if "rtsp://" in operation_error or "synthetic-password" in operation_error:
+                    raise AssertionError("Profile Update error response exposed media credentials")
+                return operation_error
+            raise AssertionError("analysis profile operation did not finish within its bounded deadline")
 
         # Start with an actual Follow Protect Analyzer and let it produce frames before
         # exercising the profile transaction. This covers retiring a live Reader task,
@@ -850,8 +945,15 @@ async def _assert_low_fps_hevc_profile_activation(
         old_analyzer_task = camera.analyzer_task
         old_reader_generation = camera.analysis_reader_generation
 
+        fixture.media_available_at = time.monotonic() + (16.0 if codec == "hevc" else 0.0)
+        discovery_started = time.monotonic()
         if not await service.refresh_onvif_profiles(camera_id):
             raise AssertionError("synthetic ONVIF profile discovery did not complete")
+        discovery_elapsed_ms = round((time.monotonic() - discovery_started) * 1000, 2)
+        if codec == "hevc" and discovery_elapsed_ms < 15_000:
+            raise AssertionError("delayed HEVC profile unexpectedly passed before its media became available")
+        if discovery_elapsed_ms > 60_000:
+            raise AssertionError("HEVC profile verification exceeded its 60-second total budget")
         discovered = next(
             option for option in camera.profile_catalog
             if option.profile.token == minor_profile.token
@@ -860,14 +962,14 @@ async def _assert_low_fps_hevc_profile_activation(
         if (
             discovered.playback is None
             or discovered.playback.get("status") != "playable"
-            or observed.get("codec") != "hevc"
+            or observed.get("codec") != codec
             or observed.get("width") != 640
             or observed.get("height") != 360
             or not isinstance(observed.get("fps"), float)
             or not 0.6 <= observed["fps"] <= 1.0
             or discovered.view_compatible is not True
         ):
-            raise AssertionError("low-FPS HEVC profile did not pass media and view verification")
+            raise AssertionError(f"low-FPS {codec.upper()} profile did not pass media and view verification")
 
         result = await post_profile(minor_profile.token)
         deadline = asyncio.get_running_loop().time() + 16.0
@@ -910,10 +1012,10 @@ async def _assert_low_fps_hevc_profile_activation(
             )
         ):
             raise AssertionError(
-                "verified HEVC profile did not activate and complete multiple analyzer frames"
+                f"verified {codec.upper()} profile did not activate and complete multiple analyzer frames"
             )
         print(
-            "RTSP_HEVC_PROFILE_ACTIVATION_OK "
+            f"RTSP_{codec.upper()}_PROFILE_ACTIVATION_OK "
             + json.dumps(
                 {
                     "declaredCodec": minor_profile.encoding,
@@ -922,6 +1024,7 @@ async def _assert_low_fps_hevc_profile_activation(
                     "observedHeight": observed.get("height"),
                     "observedFps": observed.get("fps"),
                     "decodedFrames": discovered.playback.get("decodedFrames"),
+                    "profileDiscoveryMs": discovery_elapsed_ms,
                     "pairedAnalyzerFrames": paired_frame_count,
                     "pairedConsumerCompletedFrames": paired_consumer_count,
                     "analysisMode": camera.analysis_mode,
@@ -947,7 +1050,7 @@ async def _assert_low_fps_hevc_profile_activation(
 
         follow_result = await post_profile(None)
         if follow_result.get("mode") != "follow_protect":
-            raise AssertionError("Follow Protect could not be restored after the real HEVC switch")
+            raise AssertionError(f"Follow Protect could not be restored after the real {codec.upper()} switch")
         follow_deadline = asyncio.get_running_loop().time() + 12.0
         while (
             len(camera.analysis_consumer_frame_times) < 2
@@ -964,6 +1067,8 @@ async def _assert_low_fps_hevc_profile_activation(
             raise AssertionError("Follow Protect did not resume real Analyzer consumer work")
 
         original_verify = aiport_module.verify_rtsp_profile_transport
+        original_activation_timeout = config.aiport.analysis_activation_timeout_seconds
+        config.aiport.analysis_activation_timeout_seconds = 5
 
         async def validate_then_silence_candidate(*args, **kwargs):
             playback = await original_verify(*args, **kwargs)
@@ -979,10 +1084,11 @@ async def _assert_low_fps_hevc_profile_activation(
                 minor_profile.token,
                 expected_status=409,
             )
-            if "previous analysis source was restored" not in failure_response:
-                raise AssertionError("silent candidate did not return a controlled rollback")
+            if failure_response != "analysis_reader_first_frame_timeout":
+                raise AssertionError("silent candidate did not return a classified controlled rollback")
         finally:
             aiport_module.verify_rtsp_profile_transport = original_verify
+            config.aiport.analysis_activation_timeout_seconds = original_activation_timeout
 
         rollback_deadline = asyncio.get_running_loop().time() + 12.0
         while (
@@ -1000,7 +1106,7 @@ async def _assert_low_fps_hevc_profile_activation(
         ):
             raise AssertionError("real candidate timeout did not restore an active Follow Protect Analyzer")
         print(
-            "RTSP_HEVC_PROFILE_ROLLBACK_OK "
+            f"RTSP_{codec.upper()}_PROFILE_ROLLBACK_OK "
             + json.dumps(
                 {
                     "failureReason": camera.analysis_switch_failure,
@@ -1022,6 +1128,7 @@ async def _assert_low_fps_hevc_profile_activation(
         await service._stop_camera_pipelines(camera)
         aiport_module.discover_onvif_profiles = original_discovery
         fixture.close()
+        await onvif.close()
         canary.close()
         shutil.rmtree(state_dir, ignore_errors=True)
 
@@ -1267,8 +1374,11 @@ async def main(models_dir: Path | None = None) -> None:
     global _FRAME_NALS
     _FRAME_NALS = _frame_nals("/usr/bin/ffmpeg")
     await _assert_same_source_playable("/usr/bin/ffmpeg", "/usr/bin/ffprobe")
-    await _assert_low_fps_hevc_profile_activation(
-        "/usr/bin/ffmpeg", "/usr/bin/ffprobe", models_dir=models_dir,
+    await _assert_profile_activation(
+        "/usr/bin/ffmpeg", "/usr/bin/ffprobe", codec="h264", models_dir=models_dir,
+    )
+    await _assert_profile_activation(
+        "/usr/bin/ffmpeg", "/usr/bin/ffprobe", codec="hevc", models_dir=models_dir,
     )
     await _assert_redirect_blocked("/usr/bin/ffmpeg", "/usr/bin/ffprobe")
     await _assert_redirect_blocked("/usr/bin/ffmpeg", "/usr/bin/ffprobe", loop=True)
