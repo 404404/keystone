@@ -95,6 +95,7 @@ const state = {
 
 let profileUpdate = null
 let profileUpdateCsrf = null
+let profileOperationCsrf = null
 let profileRefresh = null
 let profileRefreshCsrf = null
 let defaultsUpdate = null
@@ -143,8 +144,14 @@ const server = createServer(async (request, response) => {
     for await (const chunk of request) chunks.push(chunk)
     profileUpdate = JSON.parse(Buffer.concat(chunks).toString("utf8"))
     profileUpdateCsrf = request.headers["x-csrf-token"]
+    response.writeHead(202, { "Content-Type": "application/json" })
+    response.end(JSON.stringify({ accepted: true, operationId: "fixture-operation-id", status: "queued" }))
+    return
+  }
+  if (url.pathname === "/api/analysis/profile/operations/fixture-operation-id" && request.method === "GET") {
+    profileOperationCsrf = request.headers["x-csrf-token"]
     response.writeHead(200, { "Content-Type": "application/json" })
-    response.end(JSON.stringify({ ok: true, mode: "profile", status: "starting" }))
+    response.end(JSON.stringify({ status: "succeeded", result: { ok: true, mode: "profile", active: true } }))
     return
   }
   if (url.pathname === "/api/onvif/profiles/refresh" && request.method === "POST") {
@@ -214,6 +221,7 @@ try {
   assert.equal(profileUpdate?.profileToken, "fixture-profile-token")
   assert.equal(profileUpdate?.deviceId, "001122AABBCC")
   assert.equal(profileUpdateCsrf, "fixture-csrf-token")
+  assert.equal(profileOperationCsrf, "fixture-csrf-token")
 
   await page.getByRole("tab", { name: "Global Defaults" }).click()
   await page.getByText("Global analysis defaults").waitFor()

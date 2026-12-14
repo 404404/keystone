@@ -116,6 +116,7 @@ export default function App() {
       while (Date.now() < deadline) {
         await new Promise((resolve) => window.setTimeout(resolve, 1500))
         const operationResponse = await fetch(`api/analysis/profile/operations/${encodeURIComponent(result.operationId)}`, {
+          headers: { "X-CSRF-Token": managementCsrf },
           cache: "no-store",
         })
         if (!operationResponse.ok) throw new Error(`Analysis operation status returned HTTP ${operationResponse.status}`)

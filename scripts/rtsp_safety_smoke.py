@@ -883,6 +883,7 @@ async def _assert_profile_activation(
             while asyncio.get_running_loop().time() < deadline:
                 operation_response = await dashboard_client.get(
                     f"/api/analysis/profile/operations/{accepted['operationId']}",
+                    headers=csrf_headers,
                     cookies=cookies,
                 )
                 if operation_response.status != 200:
