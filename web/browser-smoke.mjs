@@ -216,8 +216,14 @@ try {
     const request = response.request()
     return new URL(response.url()).pathname === "/api/analysis/profile" && request.method() === "POST"
   })
+  const profileOperationResponse = page.waitForResponse((response) => {
+    const request = response.request()
+    return new URL(response.url()).pathname === "/api/analysis/profile/operations/fixture-operation-id"
+      && request.method() === "GET"
+  })
   await page.getByRole("button", { name: "Apply settings" }).click()
   await profileUpdateResponse
+  await profileOperationResponse
   assert.equal(profileUpdate?.profileToken, "fixture-profile-token")
   assert.equal(profileUpdate?.deviceId, "001122AABBCC")
   assert.equal(profileUpdateCsrf, "fixture-csrf-token")

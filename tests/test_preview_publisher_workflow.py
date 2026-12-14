@@ -173,6 +173,30 @@ def test_dashboard_publisher_checks_the_settings_contract_and_layout_smoke_artif
     assert 'defaultsUpdateCsrf, "fixture-csrf-token"' in browser
 
 
+def test_browser_smoke_covers_authenticated_async_profile_status_poll():
+    app = (ROOT / "web/src/App.tsx").read_text()
+    browser = (ROOT / "web/browser-smoke.mjs").read_text()
+
+    assert 'api/analysis/profile/operations/${encodeURIComponent(result.operationId)}' in app
+    assert 'headers: { "X-CSRF-Token": managementCsrf }' in app
+    assert "const profileOperationResponse = page.waitForResponse" in browser
+    assert "await profileOperationResponse" in browser
+    assert 'profileOperationCsrf, "fixture-csrf-token"' in browser
+
+
+def test_aio_qualification_builds_the_dashboard_bundle_tested_by_its_ci_job():
+    ci = (ROOT / ".github/workflows/ci.yml").read_text()
+    aio_job = ci.split("  aio-image-qualification:", 1)[1]
+
+    stage_bundle = aio_job.index("- name: Stage the exact qualified Dashboard bundle for the AIO build")
+    image_build = aio_job.index("- name: Build the AIO CPU image for linux/amd64")
+    bundle_compare = aio_job.index("- name: Compare embedded Dashboard with the exact-source bundle artifact")
+
+    assert "name: dashboard-bundle-${{ steps.source.outputs.sha }}" in aio_job
+    assert stage_bundle < image_build < bundle_compare
+    assert 'cmp "$RUNNER_TEMP/aio-qualification/image-index.html"' in aio_job
+
+
 def test_push_workflows_do_not_require_workflow_call_inputs_for_concurrency():
     for path in (
         ".github/workflows/ci-push.yml",
