@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from datetime import datetime
+
+import pytest
 
 from keystone.aiport_profile_probe import (
     parse_ffprobe_video,
@@ -36,6 +39,8 @@ def test_parse_ffprobe_video_measures_packets_separately_from_stream_declaration
         "bitrateKbps": 300.0,
         "sampleSeconds": 0.08,
         "decodedFrames": None,
+        "mediaPackets": 3,
+        "keyFrameObserved": None,
     }
 
 
@@ -76,6 +81,8 @@ def test_parse_ffprobe_video_keeps_dimensions_when_frame_count_is_unavailable():
         "bitrateKbps": None,
         "sampleSeconds": None,
         "decodedFrames": None,
+        "mediaPackets": None,
+        "keyFrameObserved": None,
     }
 
 
@@ -133,13 +140,15 @@ async def test_probe_rtsp_profile_returns_bounded_video_measurements(monkeypatch
         "bitrateKbps": 80.0,
         "sampleSeconds": 0.1,
         "decodedFrames": None,
+        "mediaPackets": 2,
+        "keyFrameObserved": None,
     }
 
 
 async def test_transport_verification_reports_negotiation_packets_keyframe_and_decode(monkeypatch):
     probe_json = json.dumps(
         {
-            "streams": [{"codec_name": "h264", "width": 1280, "height": 720}],
+            "streams": [{"codec_name": "h264", "width": 1280, "height": 720, "nb_read_frames": "2"}],
             "packets": [
                 {"pts_time": "0.0", "size": "100", "flags": "K_"},
                 {"pts_time": "0.1", "size": "120", "flags": "__"},
@@ -148,16 +157,13 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
     ).encode()
     seen: list[tuple[str, float]] = []
     probe_args: list[str] = []
-    decode_args: list[str] = []
 
     async def run(executable, args, *, timeout, env=None):
+        assert executable.endswith("ffprobe")
         transport = args[args.index("-rtsp_transport") + 1]
         seen.append((transport, timeout))
-        if executable.endswith("ffprobe"):
-            probe_args.extend(args)
-            return 0, probe_json, False, "completed"
-        decode_args.extend(args)
-        return 0, b"frame=1\nprogress=end\n", False, "completed"
+        probe_args.extend(args)
+        return 0, probe_json, False, "completed"
 
     monkeypatch.setattr("keystone.aiport_profile_probe._run_probe_command", run)
     monkeypatch.setattr(
@@ -175,30 +181,33 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
     assert "fixture-user" not in encoded and "fixture-password" not in encoded
     assert "rtsp://" not in encoded
     assert report["status"] == "playable"
+    assert report["probeComplete"] is True
     assert report["rtspNegotiated"] is True
     assert report["mediaPackets"] == 2
     assert report["keyFrameObserved"] is True
-    assert report["decodedFrames"] == 1
+    assert report["decodedFrames"] == 2
+    assert report["verification"] == "ffprobe_count_frames"
     assert report["observed"]["observedAt"].endswith("+00:00")
     assert "-show_packets" in probe_args
+    assert "-count_frames" in probe_args
     assert "-show_frames" not in probe_args
     assert any("packet=pts_time,size,flags" in arg for arg in probe_args)
+    assert any("nb_read_frames" in arg for arg in probe_args)
+    assert len(seen) == 1
     probe_timeout = seen[0][1]
-    probe_interval = int(
+    probe_interval = float(
         probe_args[probe_args.index("-read_intervals") + 1].removeprefix("%+")
     )
     assert 0 < probe_interval < probe_timeout
-    decode_timeout_us = int(decode_args[decode_args.index("-timeout") + 1])
-    assert 0 < decode_timeout_us <= 20_000_000
-    assert "-rw_timeout" not in decode_args
-    assert seen[0][0] == seen[1][0] == "tcp"
+    assert probe_timeout == pytest.approx(9.5, abs=0.01)
+    assert seen[0][0] == "tcp"
     assert all(0 < timeout <= 20 for _, timeout in seen)
 
 
 async def test_transport_verification_allows_a_bounded_longer_gop_probe_window(monkeypatch):
     probe_json = json.dumps(
         {
-            "streams": [{"codec_name": "hevc", "width": 640, "height": 360}],
+            "streams": [{"codec_name": "hevc", "width": 640, "height": 360, "nb_read_frames": "2"}],
             "packets": [
                 {"pts_time": "0.0", "size": "100", "flags": "K_"},
                 {"pts_time": "1.25", "size": "120", "flags": "__"},
@@ -208,10 +217,9 @@ async def test_transport_verification_allows_a_bounded_longer_gop_probe_window(m
     probe_args: list[str] = []
 
     async def run(executable, args, *, timeout, env=None):
-        if executable.endswith("ffprobe"):
-            probe_args.extend(args)
-            return 0, probe_json, False, "completed"
-        return 0, b"frame=1\nprogress=end\n", False, "completed"
+        assert executable.endswith("ffprobe")
+        probe_args.extend(args)
+        return 0, probe_json, False, "completed"
 
     monkeypatch.setattr("keystone.aiport_profile_probe._run_probe_command", run)
     monkeypatch.setattr(
@@ -232,7 +240,7 @@ async def test_transport_verification_allows_a_bounded_longer_gop_probe_window(m
 async def test_transport_verification_requires_packet_keyframe_flag(monkeypatch):
     probe_json = json.dumps(
         {
-            "streams": [{"codec_name": "h264", "width": 1280, "height": 720}],
+            "streams": [{"codec_name": "h264", "width": 1280, "height": 720, "nb_read_frames": "0"}],
             "packets": [{"pts_time": "0.0", "size": "100", "flags": "__"}],
         }
     ).encode()
@@ -257,6 +265,97 @@ async def test_transport_verification_requires_packet_keyframe_flag(monkeypatch)
     assert report["keyFrameObserved"] is False
     assert report["reason"] == "no_keyframe_observed"
     assert report["decodedFrames"] == 0
+
+
+async def test_probe_timeout_preserves_partial_packet_evidence_without_claiming_playable(monkeypatch):
+    partial = (
+        b'{"packets":[{"pts_time":"1.0","size":"100","flags":"K_"},'
+        b'{"pts_time":"2.25","size":"120","flags":"__"}'
+    )
+
+    async def run(*_args, **_kwargs):
+        return None, partial, False, "timeout"
+
+    monkeypatch.setattr("keystone.aiport_profile_probe._run_probe_command", run)
+    monkeypatch.setattr(
+        "keystone.aiport_profile_probe.verify_profile_media_tools", lambda *_args, **_kwargs: {}
+    )
+    report = await verify_rtsp_profile_transport(
+        "/usr/bin/ffprobe", "/usr/bin/ffmpeg", "rtsp://fixture@192.0.2.10/sub",
+        transport="tcp", timeout=20,
+    )
+
+    assert report["status"] == "not_observed"
+    assert report["reason"] == "probe_timeout"
+    assert report["probeComplete"] is False
+    assert report["rtspNegotiated"] is True
+    assert report["mediaPackets"] == 2
+    assert report["keyFrameObserved"] is True
+    assert report["decodedFrames"] is None
+    assert report["observed"] is None
+
+
+async def test_probe_timeout_without_packet_output_keeps_transport_and_packet_counts_unknown(monkeypatch):
+    async def run(*_args, **_kwargs):
+        return None, b"", False, "timeout"
+
+    monkeypatch.setattr("keystone.aiport_profile_probe._run_probe_command", run)
+    monkeypatch.setattr(
+        "keystone.aiport_profile_probe.verify_profile_media_tools", lambda *_args, **_kwargs: {}
+    )
+    report = await verify_rtsp_profile_transport(
+        "/usr/bin/ffprobe", "/usr/bin/ffmpeg", "rtsp://fixture@192.0.2.10/sub",
+        transport="tcp", timeout=20,
+    )
+
+    assert report["reason"] == "probe_timeout"
+    assert report["rtspNegotiated"] is None
+    assert report["mediaPackets"] is None
+    assert report["keyFrameObserved"] is None
+    assert report["decodedFrames"] is None
+
+
+def test_ffprobe_parser_preserves_a_real_zero_decoded_frame_count():
+    payload = json.dumps(
+        {
+            "streams": [{"codec_name": "hevc", "width": 640, "height": 360, "nb_read_frames": "0"}],
+            "packets": [],
+        }
+    ).encode()
+
+    observed = parse_ffprobe_video(payload)
+
+    assert observed is not None
+    assert observed["decodedFrames"] == 0
+    assert observed["mediaPackets"] == 0
+    assert observed["keyFrameObserved"] is False
+
+
+def test_ffprobe_parser_keeps_missing_packet_and_decode_evidence_unknown():
+    payload = json.dumps(
+        {"streams": [{"codec_name": "hevc", "width": 640, "height": 360}]}
+    ).encode()
+
+    observed = parse_ffprobe_video(payload)
+
+    assert observed is not None
+    assert observed["decodedFrames"] is None
+    assert observed["mediaPackets"] is None
+    assert observed["keyFrameObserved"] is None
+
+
+async def test_probe_command_returns_bounded_partial_stdout_after_timeout():
+    script = "import sys,time; sys.stdout.write('partial-media-evidence'); sys.stdout.flush(); time.sleep(5)"
+    from keystone.aiport_profile_probe import _run_probe_command
+
+    returncode, output, redirected, status = await _run_probe_command(
+        sys.executable, ["-c", script], timeout=0.05
+    )
+
+    assert returncode is None
+    assert output == b"partial-media-evidence"
+    assert redirected is False
+    assert status == "timeout"
 
 
 async def test_transport_verification_rejects_redirect_and_overlong_budget(monkeypatch):

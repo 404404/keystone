@@ -2531,15 +2531,36 @@ class AiPortService:
                             option: OnvifProfileStream,
                         ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
                             if option.matches_paired_stream:
-                                is_active = bool(cam.relay and cam.relay.running and cam.frames_analyzed)
+                                decoded_frames = (observed or {}).get("decodedFrames")
+                                relay_playable = isinstance(decoded_frames, int) and decoded_frames > 0
+                                if relay_playable:
+                                    reason = None
+                                elif isinstance(decoded_frames, int):
+                                    reason = "no_decoded_frame"
+                                elif observed is not None:
+                                    reason = "decoded_frame_count_unavailable"
+                                elif ffprobe is None:
+                                    reason = "ffprobe_unavailable"
+                                elif cam.relay is None:
+                                    reason = "shared_relay_unavailable"
+                                elif cam.relay.avc_incompatible:
+                                    reason = "shared_relay_codec_incompatible"
+                                elif cam.relay.unavailable or not cam.relay.running:
+                                    reason = "shared_relay_unavailable"
+                                else:
+                                    reason = "shared_relay_not_observed"
                                 playback = {
-                                    "status": "playable" if is_active else "not_observed",
+                                    "status": "playable" if relay_playable else "not_observed",
                                     "transport": "shared_paired_relay",
-                                    "verification": "active_analyzer" if is_active else "not_seen_yet",
-                                    "mediaPackets": None,
-                                    "keyFrameObserved": is_active,
-                                    "decodedFrames": cam.frames_analyzed if is_active else 0,
+                                    "verification": "shared_relay_probe",
+                                    "rtspNegotiated": None,
+                                    "probeComplete": observed is not None,
+                                    "mediaPackets": (observed or {}).get("mediaPackets"),
+                                    "keyFrameObserved": (observed or {}).get("keyFrameObserved"),
+                                    "decodedFrames": decoded_frames,
                                 }
+                                if reason is not None:
+                                    playback["reason"] = reason
                                 return observed, playback
                             if ffprobe is None:
                                 return None, {"status": "not_observed", "reason": "ffprobe_unavailable"}
@@ -2671,7 +2692,7 @@ class AiPortService:
             return "source_token_mismatch"
         playback_status = (option.playback or {}).get("status")
         if playback_status != "playable":
-            return str(playback_status or "playback_not_verified")
+            return str((option.playback or {}).get("reason") or playback_status or "playback_not_verified")
         if option.view_compatible is not True:
             return option.view_compatibility_reason or "view_compatibility_unproven"
         return None

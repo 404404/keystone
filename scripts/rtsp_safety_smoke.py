@@ -8,16 +8,23 @@ import base64
 import contextlib
 import json
 import re
+import shutil
 import socket
 import socketserver
 import struct
 import subprocess
+import tempfile
 import threading
 import time
+from pathlib import Path
 
+import keystone.aiport as aiport_module
+from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_flv import FlvStreamRelay
 from keystone.aiport_profile_probe import probe_paired_relay, verify_rtsp_profile_transport
+from keystone.config import Config
 from keystone.ffmpeg_security import profile_media_environment, verify_profile_media_tools
+from keystone.onvif_substream import OnvifProfile, OnvifProfileStream
 
 _FIXTURE_USER = "synthetic-user"
 _FIXTURE_PASSWORD = "synthetic-password"
@@ -83,9 +90,73 @@ def _frame_nals(ffmpeg: str) -> list[bytes]:
     return nals
 
 
-def _rtp_payloads(nal: bytes) -> list[bytes]:
+def _hevc_frame_nals(ffmpeg: str) -> list[bytes]:
+    result = subprocess.run(
+        [
+            ffmpeg,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=640x360:r=1",
+            "-frames:v",
+            "1",
+            "-an",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "keyint=1:repeat-headers=1",
+            "-f",
+            "hevc",
+            "pipe:1",
+        ],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+        env=profile_media_environment(),
+    ).stdout
+    starts: list[tuple[int, int]] = []
+    index = 0
+    while index < len(result) - 3:
+        if result[index : index + 4] == b"\x00\x00\x00\x01":
+            starts.append((index, 4))
+            index += 4
+        elif result[index : index + 3] == b"\x00\x00\x01":
+            starts.append((index, 3))
+            index += 3
+        else:
+            index += 1
+    nals = [
+        result[start + size : starts[pos + 1][0] if pos + 1 < len(starts) else len(result)]
+        for pos, (start, size) in enumerate(starts)
+    ]
+    nals = [nal.rstrip(b"\x00") for nal in nals if len(nal) >= 2]
+    nal_types = {(nal[0] >> 1) & 0x3F for nal in nals}
+    if not {32, 33, 34}.issubset(nal_types) or not nal_types.intersection(range(16, 22)):
+        raise RuntimeError("synthetic HEVC encoder did not produce VPS/SPS/PPS/IDR data")
+    return nals
+
+
+def _rtp_payloads(nal: bytes, *, codec: str) -> list[bytes]:
     if len(nal) <= 1100:
         return [nal]
+    if codec == "hevc":
+        indicator = bytes(((nal[0] & 0x81) | (49 << 1), nal[1]))
+        nal_type = (nal[0] >> 1) & 0x3F
+        body = nal[2:]
+        payloads = []
+        for offset in range(0, len(body), 1097):
+            fragment = body[offset : offset + 1097]
+            start = 0x80 if offset == 0 else 0
+            end = 0x40 if offset + len(fragment) >= len(body) else 0
+            payloads.append(indicator + bytes((start | end | nal_type,)) + fragment)
+        return payloads
     nal_header = nal[0]
     indicator = (nal_header & 0xE0) | 28
     nal_type = nal_header & 0x1F
@@ -99,11 +170,13 @@ def _rtp_payloads(nal: bytes) -> list[bytes]:
     return payloads
 
 
-def _rtp_packets(nals: list[bytes], *, frame_count: int = _KEYFRAME_COUNT) -> list[bytes]:
+def _rtp_packets(
+    nals: list[bytes], *, frame_count: int = _KEYFRAME_COUNT, codec: str = "h264"
+) -> list[bytes]:
     packets: list[bytes] = []
     sequence = 1
     for frame_index in range(frame_count):
-        frame_payloads = [payload for nal in nals for payload in _rtp_payloads(nal)]
+        frame_payloads = [payload for nal in nals for payload in _rtp_payloads(nal, codec=codec)]
         for index, payload in enumerate(frame_payloads):
             marker = 0x80 if index == len(frame_payloads) - 1 else 0
             rtp_header = struct.pack(
@@ -237,8 +310,8 @@ class _RTSPHandler(socketserver.BaseRequestHandler):
                     "c=IN IP4 127.0.0.1\r\n"
                     "t=0 0\r\n"
                     f"m=video {media_port} RTP/AVP 96\r\n"
-                    "a=rtpmap:96 H264/90000\r\n"
-                    f"a=fmtp:96 packetization-mode=1;sprop-parameter-sets={fixture.sprop}\r\n"
+                    f"a=rtpmap:96 {fixture.rtpmap}\r\n"
+                    f"{fixture.fmtp}"
                     f"a=control:{control}\r\n"
                 ).encode()
                 self._reply(
@@ -267,7 +340,7 @@ class _RTSPHandler(socketserver.BaseRequestHandler):
                     try:
                         sequence = 1
                         timestamp = 0
-                        stop_at = time.monotonic() + 10.0
+                        stop_at = time.monotonic() + fixture.playback_duration
                         while time.monotonic() < stop_at:
                             for packet in fixture.frame_packets:
                                 repeated = bytearray(packet)
@@ -276,8 +349,10 @@ class _RTSPHandler(socketserver.BaseRequestHandler):
                                 self.request.sendall(repeated)
                                 fixture.rtp_packets_sent += 1
                                 sequence = (sequence + 1) & 0xFFFF
-                            timestamp = (timestamp + 3000) & 0xFFFFFFFF
-                            time.sleep(1 / 30)
+                            timestamp = (
+                                timestamp + round(fixture.frame_interval * 90000)
+                            ) & 0xFFFFFFFF
+                            time.sleep(fixture.frame_interval)
                     except OSError:
                         pass
                 return
@@ -310,7 +385,16 @@ class _RTSPServer(socketserver.ThreadingTCPServer):
 
 
 class _RTSPFixture:
-    def __init__(self, mode: str, nals: list[bytes], canary: _Canary) -> None:
+    def __init__(
+        self,
+        mode: str,
+        nals: list[bytes],
+        canary: _Canary,
+        *,
+        codec: str = "h264",
+        frame_interval: float = 1 / 30,
+        playback_duration: float = 10.0,
+    ) -> None:
         self.mode = mode
         self.canary = canary
         self.require_auth = True
@@ -320,11 +404,30 @@ class _RTSPFixture:
         self.redirect_responses = 0
         self.rtp_packets_sent = 0
         self.non_tcp_setup = False
-        self.packets = _rtp_packets(nals)
-        self.frame_packets = _rtp_packets(nals, frame_count=1)
-        sps = next(nal for nal in nals if nal[0] & 0x1F == 7)
-        pps = next(nal for nal in nals if nal[0] & 0x1F == 8)
-        self.sprop = f"{base64.b64encode(sps).decode()},{base64.b64encode(pps).decode()}"
+        self.frame_interval = frame_interval
+        self.playback_duration = playback_duration
+        self.packets = _rtp_packets(nals, codec=codec)
+        self.frame_packets = _rtp_packets(nals, frame_count=1, codec=codec)
+        if codec == "hevc":
+            vps = next(nal for nal in nals if (nal[0] >> 1) & 0x3F == 32)
+            sps = next(nal for nal in nals if (nal[0] >> 1) & 0x3F == 33)
+            pps = next(nal for nal in nals if (nal[0] >> 1) & 0x3F == 34)
+            self.rtpmap = "H265/90000"
+            self.fmtp = (
+                "a=fmtp:96 "
+                f"sprop-vps={base64.b64encode(vps).decode()};"
+                f"sprop-sps={base64.b64encode(sps).decode()};"
+                f"sprop-pps={base64.b64encode(pps).decode()}\r\n"
+            )
+        else:
+            sps = next(nal for nal in nals if nal[0] & 0x1F == 7)
+            pps = next(nal for nal in nals if nal[0] & 0x1F == 8)
+            self.rtpmap = "H264/90000"
+            self.fmtp = (
+                "a=fmtp:96 packetization-mode=1;"
+                f"sprop-parameter-sets={base64.b64encode(sps).decode()},"
+                f"{base64.b64encode(pps).decode()}\r\n"
+            )
         self.server = _RTSPServer(("127.0.0.1", 0), _RTSPHandler)
         self.server.fixture = self  # type: ignore[attr-defined]
         self.port = int(self.server.server_address[1])
@@ -501,6 +604,142 @@ async def _assert_same_source_playable(ffmpeg: str, ffprobe: str) -> None:
     finally:
         fixture.close()
         canary.close()
+
+
+async def _assert_low_fps_hevc_profile_activation(ffmpeg: str, ffprobe: str) -> None:
+    canary = _Canary()
+    fixture = _RTSPFixture(
+        "normal",
+        _hevc_frame_nals(ffmpeg),
+        canary,
+        codec="hevc",
+        frame_interval=1.25,
+        playback_duration=18.0,
+    )
+    state_dir = Path(tempfile.mkdtemp(prefix="keystone-rtsp-activation-"))
+    original_discovery = aiport_module.discover_onvif_profiles
+    camera_id = "SYNTHETIC_HEVC_PROFILE"
+    paired_profile = OnvifProfile(
+        "synthetic-main",
+        "H264",
+        2560,
+        1440,
+        25,
+        8192,
+        "synthetic-source",
+        source_config_token="synthetic-source-config",
+        source_bounds=(0, 0, 2560, 1440),
+    )
+    minor_profile = OnvifProfile(
+        "synthetic-minor",
+        "H264",
+        640,
+        360,
+        1,
+        512,
+        "synthetic-source",
+        source_config_token="synthetic-source-config",
+        source_bounds=(0, 0, 2560, 1440),
+    )
+    paired_url = f"{fixture.base_url}/main"
+    candidate_url = f"{fixture.url}/minor"
+    config = Config(state_dir=state_dir)
+    config.aiport.enabled = True
+    config.ffmpeg_path = ffmpeg
+    config.resolve_defaults()
+    service = AiPortService(
+        config,
+        expected_fingerprint="0" * 64,
+        detector=type(
+            "SyntheticDetector",
+            (),
+            {
+                "provider": "CPUExecutionProvider",
+                "status": lambda _self: {},
+                "detect": lambda _self, *_args, **_kwargs: asyncio.sleep(0, result=[]),
+            },
+        )(),
+    )
+    camera = PairedCameraState(
+        device_id=camera_id,
+        stream_url=paired_url,
+        width=2560,
+        height=1440,
+        fps=25,
+    )
+    camera.enabled_types = set()
+    service._cameras[camera_id] = camera
+
+    async def discover(_stream_url: str) -> list[OnvifProfileStream]:
+        return [
+            OnvifProfileStream(paired_profile, paired_url, matches_paired_stream=True),
+            OnvifProfileStream(minor_profile, candidate_url, matches_paired_stream=False),
+        ]
+
+    aiport_module.discover_onvif_profiles = discover
+    try:
+        if not await service.refresh_onvif_profiles(camera_id):
+            raise AssertionError("synthetic ONVIF profile discovery did not complete")
+        discovered = next(
+            option for option in camera.profile_catalog
+            if option.profile.token == minor_profile.token
+        )
+        observed = discovered.observed or {}
+        if (
+            discovered.playback is None
+            or discovered.playback.get("status") != "playable"
+            or observed.get("codec") != "hevc"
+            or observed.get("width") != 640
+            or observed.get("height") != 360
+            or not isinstance(observed.get("fps"), float)
+            or not 0.6 <= observed["fps"] <= 1.0
+            or discovered.view_compatible is not True
+        ):
+            raise AssertionError("low-FPS HEVC profile did not pass media and view verification")
+
+        result = await service.update_analysis_profile(
+            {"deviceId": camera_id, "profileToken": minor_profile.token}
+        )
+        deadline = asyncio.get_running_loop().time() + 12.0
+        while (
+            camera.analysis_reader_current_run_frames < 1
+            and asyncio.get_running_loop().time() < deadline
+        ):
+            await asyncio.sleep(0.1)
+        if (
+            result.get("active") is not True
+            or camera.analysis_mode != "profile"
+            or camera.analysis_generation != camera.analysis_reader_analysis_generation
+            or camera.analysis_reader_input_mode != "direct_rtsp"
+            or camera.analysis_reader_current_run_frames < 1
+            or camera.analysis_relay is not None
+        ):
+            raise AssertionError("verified HEVC profile did not activate through the direct RTSP reader")
+        print(
+            "RTSP_HEVC_PROFILE_ACTIVATION_OK "
+            + json.dumps(
+                {
+                    "declaredCodec": minor_profile.encoding,
+                    "observedCodec": observed.get("codec"),
+                    "observedWidth": observed.get("width"),
+                    "observedHeight": observed.get("height"),
+                    "observedFps": observed.get("fps"),
+                    "decodedFrames": discovered.playback.get("decodedFrames"),
+                    "analysisMode": camera.analysis_mode,
+                    "readerInputMode": camera.analysis_reader_input_mode,
+                    "analysisGeneration": camera.analysis_generation,
+                    "readerAnalysisGeneration": camera.analysis_reader_analysis_generation,
+                    "readerFrames": camera.analysis_reader_current_run_frames,
+                }
+            ),
+            flush=True,
+        )
+    finally:
+        await service._stop_camera_pipelines(camera)
+        aiport_module.discover_onvif_profiles = original_discovery
+        fixture.close()
+        canary.close()
+        shutil.rmtree(state_dir, ignore_errors=True)
 
 
 def _trace_probe_variants(ffprobe: str, url: str) -> list[dict[str, object]]:
@@ -744,6 +983,7 @@ async def main() -> None:
     global _FRAME_NALS
     _FRAME_NALS = _frame_nals("/usr/bin/ffmpeg")
     await _assert_same_source_playable("/usr/bin/ffmpeg", "/usr/bin/ffprobe")
+    await _assert_low_fps_hevc_profile_activation("/usr/bin/ffmpeg", "/usr/bin/ffprobe")
     await _assert_redirect_blocked("/usr/bin/ffmpeg", "/usr/bin/ffprobe")
     await _assert_redirect_blocked("/usr/bin/ffmpeg", "/usr/bin/ffprobe", loop=True)
     await _assert_sdp_target_blocked("/usr/bin/ffmpeg", "/usr/bin/ffprobe")

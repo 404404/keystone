@@ -303,9 +303,13 @@ export interface OnvifProfileOption {
   playback?: {
     status?: string
     transport?: string
+    probeStage?: string
+    probeComplete?: boolean
+    rtspNegotiated?: boolean | null
     mediaPackets?: number | null
-    keyFrameObserved?: boolean
-    decodedFrames?: number
+    keyFrameObserved?: boolean | null
+    decodedFrames?: number | null
+    verification?: string
     reason?: string
   } | null
   encoding?: string

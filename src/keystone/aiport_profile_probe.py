@@ -115,14 +115,25 @@ def parse_ffprobe_video(raw: bytes) -> dict[str, Any] | None:
     except (TypeError, ValueError):
         height = None
     try:
-        decoded_frames = int(stream.get("nb_read_frames") or 0) or None
-    except (TypeError, ValueError):
+        decoded_frames = int(stream["nb_read_frames"])
+    except (KeyError, TypeError, ValueError):
         decoded_frames = None
     codec = stream.get("codec_name")
     sample_aspect_ratio = stream.get("sample_aspect_ratio")
     display_aspect_ratio = stream.get("display_aspect_ratio")
     sample_aspect_ratio = _aspect_ratio(sample_aspect_ratio)
     display_aspect_ratio = _aspect_ratio(display_aspect_ratio)
+    packet_records = (
+        [packet for packet in packets if isinstance(packet, Mapping)]
+        if isinstance(packets, list)
+        else None
+    )
+    key_frame_observed = None
+    if packet_records is not None and (
+        not packet_records or any("flags" in packet for packet in packet_records)
+    ):
+        key_frame_observed = any("K" in str(packet.get("flags", "")) for packet in packet_records)
+
     return {
         "codec": codec if isinstance(codec, str) else None,
         "width": width,
@@ -133,6 +144,8 @@ def parse_ffprobe_video(raw: bytes) -> dict[str, Any] | None:
         "bitrateKbps": bitrate,
         "sampleSeconds": round(duration, 2) if duration > 0 else None,
         "decodedFrames": decoded_frames,
+        "mediaPackets": len(packet_records) if packet_records is not None else None,
+        "keyFrameObserved": key_frame_observed,
     }
 
 
@@ -155,6 +168,46 @@ async def _watch_probe_stderr(stream: asyncio.StreamReader) -> bool:
         if len(observed) > _MAX_PROBE_STDERR_BYTES:
             raise ValueError("ffprobe diagnostic limit exceeded")
     return False
+
+
+async def _partial_probe_output(task: asyncio.Task[bytes] | None) -> bytes:
+    """Collect output already written before a timed-out probe is stopped."""
+    if task is None:
+        return b""
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=0.25)
+    except (TimeoutError, ValueError):
+        return b""
+
+
+def _partial_packet_evidence(raw: bytes) -> tuple[int | None, bool | None]:
+    """Read only complete packet records from FFprobe's bounded, partial JSON."""
+    text = raw.decode("utf-8", errors="ignore")
+    match = re.search(r'"packets"\s*:\s*\[', text)
+    if match is None:
+        return None, None
+
+    decoder = json.JSONDecoder()
+    position = match.end()
+    packets: list[Mapping[str, Any]] = []
+    while position < len(text):
+        while position < len(text) and text[position] in " \t\r\n,":
+            position += 1
+        if position >= len(text) or text[position] == "]":
+            break
+        try:
+            packet, end = decoder.raw_decode(text, position)
+        except json.JSONDecodeError:
+            break
+        if not isinstance(packet, Mapping):
+            break
+        packets.append(packet)
+        position = end
+
+    if not packets:
+        return None, None
+    keyframe = any("K" in str(packet.get("flags", "")) for packet in packets)
+    return len(packets), keyframe
 
 
 def _kill_probe_process(process: asyncio.subprocess.Process) -> None:
@@ -209,7 +262,9 @@ async def _run_probe_command(
             return_when=asyncio.FIRST_COMPLETED,
         )
         if not done:
-            return None, b"", False, "timeout"
+            _kill_probe_process(process)
+            await process.wait()
+            return None, await _partial_probe_output(stdout_task), False, "timeout"
         if stderr_task.done() and stderr_task.result():
             _kill_probe_process(process)
             await process.wait()
@@ -227,7 +282,11 @@ async def _run_probe_command(
         output = await asyncio.wait_for(stdout_task, timeout=remaining)
         return process.returncode, output, False, "completed"
     except TimeoutError:
-        return None, b"", False, "timeout"
+        if process is not None:
+            _kill_probe_process(process)
+            await process.wait()
+        returncode = None
+        return returncode, await _partial_probe_output(stdout_task), False, "timeout"
     except (OSError, ValueError):
         return None, b"", False, "probe_failed"
     finally:
@@ -282,7 +341,7 @@ async def probe_paired_relay(
             "-show_streams",
             "-show_packets",
             "-show_entries",
-            "stream=codec_name,width,height,sample_aspect_ratio,display_aspect_ratio,nb_read_frames:packet=pts_time,size",
+            "stream=codec_name,width,height,sample_aspect_ratio,display_aspect_ratio,nb_read_frames:packet=pts_time,size,flags",
             "-of",
             "json",
             "-f",
@@ -371,7 +430,7 @@ async def _probe_rtsp_metadata(
         "-show_streams",
         "-show_packets",
         "-show_entries",
-        "stream=codec_name,width,height,sample_aspect_ratio,display_aspect_ratio:packet=pts_time,size",
+        "stream=codec_name,width,height,sample_aspect_ratio,display_aspect_ratio:packet=pts_time,size,flags",
         "-of",
         "json",
         rtsp_url,
@@ -392,15 +451,18 @@ async def verify_rtsp_profile_transport(
     transport: str,
     timeout: float = 20.0,
 ) -> dict[str, Any]:
-    """Test RTSP negotiation, packets, keyframe and one decoded frame within 20 seconds.
+    """Test RTSP negotiation, packets, keyframe and decoded frames within 20 seconds.
 
     FFmpeg diagnostics are consumed only in memory. Any redirect is rejected, and the report
-    contains no URL, host, credential, stderr or authentication response.
+    contains no URL, host, credential, stderr or authentication response. FFprobe counts decoded
+    frames in the same bounded RTSP session, avoiding a second connection for playback proof.
     """
     if transport != "tcp":
         raise ValueError("Independent profile verification requires RTSP over TCP")
     if not 0 < timeout <= 20:
         raise ValueError("RTSP probe timeout must be between 0 and 20 seconds")
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
     try:
         validate_profile_rtsp_url(rtsp_url)
         verify_profile_media_tools(ffmpeg_path, ffprobe_path=ffprobe_path)
@@ -408,18 +470,34 @@ async def verify_rtsp_profile_transport(
         return {
             "transport": transport,
             "status": "failed",
-            "rtspNegotiated": False,
-            "mediaPackets": 0,
-            "keyFrameObserved": False,
-            "decodedFrames": 0,
+            "probeStage": "preflight",
+            "probeComplete": False,
+            "rtspNegotiated": None,
+            "mediaPackets": None,
+            "keyFrameObserved": None,
+            "decodedFrames": None,
             "observed": None,
             "redirectRejected": False,
             "reason": "media_tool_or_source_unverified",
         }
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    probe_timeout = max(0.5, timeout * 0.65)
-    probe_interval = max(1, min(12, int(probe_timeout) - 1))
+    # Account for source/tool verification, then reserve a small cleanup margin.
+    remaining_budget = timeout - (loop.time() - started_at)
+    if remaining_budget <= 0.25:
+        return {
+            "transport": transport,
+            "status": "not_observed",
+            "probeStage": "preflight",
+            "probeComplete": False,
+            "rtspNegotiated": None,
+            "mediaPackets": None,
+            "keyFrameObserved": None,
+            "decodedFrames": None,
+            "observed": None,
+            "redirectRejected": False,
+            "reason": "probe_budget_exhausted",
+        }
+    probe_timeout = remaining_budget - min(0.5, remaining_budget * 0.05)
+    probe_interval = min(12.0, probe_timeout * 0.65)
     args = [
         "-hide_banner",
         "-v",
@@ -440,12 +518,13 @@ async def verify_rtsp_profile_transport(
         "4000000",
         "-select_streams",
         "v:0",
+        "-count_frames",
         "-read_intervals",
-        f"%+{probe_interval}",
+        f"%+{probe_interval:g}",
         "-show_streams",
         "-show_packets",
         "-show_entries",
-        "stream=codec_name,width,height,sample_aspect_ratio,display_aspect_ratio:packet=pts_time,size,flags",
+        "stream=codec_name,width,height,sample_aspect_ratio,display_aspect_ratio,nb_read_frames:packet=pts_time,size,flags",
         "-of",
         "json",
         rtsp_url,
@@ -456,10 +535,12 @@ async def verify_rtsp_profile_transport(
     result: dict[str, Any] = {
         "transport": transport,
         "status": "not_observed",
-        "rtspNegotiated": False,
-        "mediaPackets": 0,
-        "keyFrameObserved": False,
-        "decodedFrames": 0,
+        "probeStage": "ffprobe_count_frames",
+        "probeComplete": False,
+        "rtspNegotiated": None,
+        "mediaPackets": None,
+        "keyFrameObserved": None,
+        "decodedFrames": None,
         "observed": None,
         "redirectRejected": redirected,
     }
@@ -468,8 +549,12 @@ async def verify_rtsp_profile_transport(
         result["reason"] = "rtsp_redirect_rejected"
         return result
     if probe_status != "completed" or returncode != 0:
-        result["reason"] = probe_status
-        if probe_status == "probe_failed":
+        partial_packets, partial_keyframe = _partial_packet_evidence(output)
+        result["reason"] = "probe_timeout" if probe_status == "timeout" else "probe_failed"
+        result["rtspNegotiated"] = True if partial_packets is not None else None
+        result["mediaPackets"] = partial_packets
+        result["keyFrameObserved"] = partial_keyframe
+        if probe_status != "timeout":
             result["status"] = "failed"
         return result
     try:
@@ -481,79 +566,39 @@ async def verify_rtsp_profile_transport(
         result["reason"] = "invalid_probe_output"
         result["status"] = "failed"
         return result
+    result["probeComplete"] = True
+    result["rtspNegotiated"] = True
     streams = payload.get("streams")
     if not isinstance(streams, list) or not streams:
+        result["mediaPackets"] = 0
+        result["keyFrameObserved"] = False
+        result["decodedFrames"] = 0
         result["reason"] = "no_video_stream"
         result["status"] = "incompatible"
         return result
-    result["rtspNegotiated"] = True
-    result["observed"] = _stamp_observation(parse_ffprobe_video(output))
+    observed = parse_ffprobe_video(output)
+    result["observed"] = _stamp_observation(observed)
+    decoded_frames = (observed or {}).get("decodedFrames")
+    if isinstance(decoded_frames, int):
+        result["decodedFrames"] = decoded_frames
     packets = payload.get("packets")
-    if isinstance(packets, list):
-        result["mediaPackets"] = len(packets)
-        result["keyFrameObserved"] = any(
-            isinstance(packet, Mapping) and "K" in str(packet.get("flags", ""))
-            for packet in packets
-        )
+    packets = packets if isinstance(packets, list) else []
+    result["mediaPackets"] = len(packets)
+    result["keyFrameObserved"] = any(
+        isinstance(packet, Mapping) and "K" in str(packet.get("flags", ""))
+        for packet in packets
+    )
     if not result["mediaPackets"]:
         result["reason"] = "no_media_packets"
         return result
     if not result["keyFrameObserved"]:
         result["reason"] = "no_keyframe_observed"
         return result
-
-    remaining = deadline - loop.time()
-    if remaining <= 0:
-        result["reason"] = "decode_budget_exhausted"
+    if not isinstance(decoded_frames, int):
+        result["reason"] = "decoded_frame_count_unavailable"
         return result
-    decode_timeout = remaining
-    decode_args = [
-        "-hide_banner",
-        "-v",
-        "info",
-        "-protocol_whitelist",
-        "rtsp,tcp,tls",
-        "-max_alloc",
-        "67108864",
-        "-rtsp_transport",
-        transport,
-        "-timeout",
-        str(max(1, int(decode_timeout * 1_000_000))),
-        "-threads",
-        "1",
-        "-progress",
-        "pipe:1",
-        "-nostats",
-        "-i",
-        rtsp_url,
-        "-map",
-        "0:v:0",
-        "-frames:v",
-        "1",
-        "-f",
-        "null",
-        "-",
-    ]
-    decode_code, progress, decode_redirect, decode_status = await _run_probe_command(
-        ffmpeg_path, decode_args, timeout=decode_timeout, env=profile_media_environment()
-    )
-    result["redirectRejected"] = result["redirectRejected"] or decode_redirect
-    if decode_redirect:
-        result["status"] = "incompatible"
-        result["reason"] = "rtsp_redirect_rejected"
-        return result
-    if decode_status != "completed" or decode_code != 0:
-        result["reason"] = decode_status if decode_status != "completed" else "decode_failed"
-        if decode_status == "probe_failed" or decode_status == "completed":
-            result["status"] = "failed"
-        return result
-    for line in progress.decode("ascii", errors="ignore").splitlines():
-        if line.startswith("frame="):
-            try:
-                result["decodedFrames"] = max(0, int(line.partition("=")[2]))
-            except ValueError:
-                continue
-    result["status"] = "playable" if result["decodedFrames"] > 0 else "incompatible"
+    result["verification"] = "ffprobe_count_frames"
+    result["status"] = "playable" if decoded_frames > 0 else "incompatible"
     if result["status"] != "playable":
         result["reason"] = "no_decoded_frame"
     return result

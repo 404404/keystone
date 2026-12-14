@@ -277,6 +277,93 @@ async def test_profile_refresh_keeps_analyzer_input_and_hides_rtsp_uri(tmp_path:
         await asyncio.gather(analyzer, return_exceptions=True)
 
 
+async def test_paired_profile_does_not_report_unknown_shared_relay_media_as_zero(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    stream_url = "rtsp://fixture-user:fixture-secret@192.0.2.10/main"
+    paired_profile = OnvifProfile(
+        "paired", "H264", 2560, 1440, 25, 8192, "source-1", "Main", False,
+        source_config_token="source-config-1",
+    )
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url=stream_url)
+    cam.analysis_mode = "follow_protect"
+    cam.analysis_generation = 4
+    cam.analysis_reader_analysis_generation = 4
+    cam.analysis_reader_input_mode = "direct_rtsp"
+    cam.analysis_reader_current_run_frames = 11
+    cam.relay = SimpleNamespace(
+        running=False,
+        unavailable=False,
+        avc_incompatible=True,
+        restarts=0,
+        channel_status=lambda: {},
+        bytes_sent=0,
+    )
+    svc._cameras[cam.device_id] = cam
+    option = OnvifProfileStream(paired_profile, stream_url, matches_paired_stream=True)
+    monkeypatch.setattr("keystone.aiport.discover_onvif_profiles", AsyncMock(return_value=[option]))
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    monkeypatch.setattr("keystone.aiport.probe_paired_relay", AsyncMock(return_value=None))
+
+    assert await svc.refresh_onvif_profiles(cam.device_id)
+    profile = svc.status()["pairedCameras"][0]["profileDiscovery"]["profiles"][0]
+
+    assert profile["status"] == "not_observed"
+    assert profile["playable"] is False
+    assert profile["eligibilityReason"] == "shared_relay_codec_incompatible"
+    assert profile["playback"]["mediaPackets"] is None
+    assert profile["playback"]["keyFrameObserved"] is None
+    assert profile["playback"]["decodedFrames"] is None
+    analysis_stream = svc.status()["pairedCameras"][0]["analysisStream"]
+    assert analysis_stream["readerInputMode"] == "direct_rtsp"
+    assert analysis_stream["readerCurrentGenerationFrameCount"] == 11
+
+
+async def test_paired_profile_reports_zero_only_after_a_complete_zero_frame_probe(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    stream_url = "rtsp://fixture-user:fixture-secret@192.0.2.10/main"
+    paired_profile = OnvifProfile(
+        "paired", "H264", 2560, 1440, 25, 8192, "source-1", "Main", False,
+        source_config_token="source-config-1",
+    )
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url=stream_url)
+    cam.relay = SimpleNamespace(
+        running=True,
+        unavailable=False,
+        avc_incompatible=False,
+        restarts=0,
+        channel_status=lambda: {},
+        bytes_sent=0,
+    )
+    svc._cameras[cam.device_id] = cam
+    option = OnvifProfileStream(paired_profile, stream_url, matches_paired_stream=True)
+    monkeypatch.setattr("keystone.aiport.discover_onvif_profiles", AsyncMock(return_value=[option]))
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    monkeypatch.setattr(
+        "keystone.aiport.probe_paired_relay",
+        AsyncMock(return_value={
+            "decodedFrames": 0,
+            "mediaPackets": 0,
+            "keyFrameObserved": False,
+        }),
+    )
+
+    assert await svc.refresh_onvif_profiles(cam.device_id)
+    profile = svc.status()["pairedCameras"][0]["profileDiscovery"]["profiles"][0]
+
+    assert profile["status"] == "not_observed"
+    assert profile["eligibilityReason"] == "no_decoded_frame"
+    assert profile["playback"]["probeComplete"] is True
+    assert profile["playback"]["mediaPackets"] == 0
+    assert profile["playback"]["keyFrameObserved"] is False
+    assert profile["playback"]["decodedFrames"] == 0
+
+
 async def test_analysis_profile_selection_persists_binding_without_changing_protect_route(tmp_path, monkeypatch):
     cfg = Config(state_dir=tmp_path / "state")
     cfg.aiport.enabled = True

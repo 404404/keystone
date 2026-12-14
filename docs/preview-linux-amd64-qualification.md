@@ -21,14 +21,17 @@ source SHA and requires all of these checks:
 - Runtime verification of the built image's revision, architecture, entrypoint, example
   configuration, Python modules, embedded Dashboard, and FFmpeg/FFprobe provenance.
 - Protocol-level RTSP redirect, loop, SDP control-target, and normal decode tests executed
-  inside that actual AIO image with Docker networking disabled.
+  inside that actual AIO image with Docker networking disabled. The same image also runs a
+  low-frame-rate HEVC synthetic RTSP probe through persisted Profile selection into a direct
+  Analyzer reader, checking the observed codec, decoded frame, and analysis-generation match.
 - Baseline comparison against upstream main, with complete baseline/candidate Ruff and test
   results plus separate focused timer rerun results.
 
 The configured development branches use three V2 push entries: `preview-linux-amd64-push-v2.yml`,
 `baseline-push-v2.yml`, and `ci-push-v2.yml`. They match only
-`codex/independent-analysis-camera-management`, `codex/b2-r-reader-diagnostics`, and
-`codex/r5-bounded-analyzer-pipeline`, and call the existing reusable qualification workflows with
+`codex/independent-analysis-camera-management`, `codex/b2-r-reader-diagnostics`,
+`codex/r5-bounded-analyzer-pipeline`, `codex/c1-r-hevc-profile-activation`, and
+`codex/c1-r2-profile-probe-reliability`, and call the existing reusable qualification workflows with
 the exact pushed SHA. The old entries remain for their prior branches and do not duplicate V2 runs.
 The CI V2 entry uses `linux_amd64_preview: true`; its Linux AMD64 results do not qualify macOS or Linux ARM. Those
 platforms remain **not run / unqualified**, never pass. Cross-platform compatibility remains unqualified.
@@ -38,7 +41,7 @@ The Linux ARM matrix entry is not run by the Linux AMD64 Preview gate and remain
 ## Publisher rules
 
 The Publisher accepts only a `preview-<40-character-source-SHA>` tag when the source commit is an
-ancestor of one of the three candidate development branches and has successful runs from the exact
+ancestor of one of the configured candidate development branches and has successful runs from the exact
 V2 workflow paths, push event, repository, workflow IDs, selected branch, and SHA. It requires the
 V2 gate jobs and verifies the baseline artifact records both exact
 revisions and the complete comparison status/log set. It then reruns Linux AMD64 and baseline

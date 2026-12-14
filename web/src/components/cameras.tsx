@@ -135,7 +135,19 @@ function profileEligibilityLabel(reason?: string | null) {
     case "display_aspect_unobserved": return "The media aspect ratio has not been observed yet."
     case "paired_profile_unavailable": return "The paired profile could not be identified."
     case "playback_not_verified": return "Playback has not been verified."
-    case "not_observed": return "No media packets or decoded frames were observed."
+    case "not_observed": return "Playback was not observed in a completed probe."
+    case "probe_timeout":
+    case "timeout": return "FFprobe sampling timed out; packet and decode evidence is incomplete."
+    case "no_media_packets": return "A completed sample contained no media packets."
+    case "no_keyframe_observed": return "No keyframe was observed in the completed sample."
+    case "no_decoded_frame": return "The sample contained no decodable video frame."
+    case "decoded_frame_count_unavailable": return "The decoder frame count was unavailable."
+    case "shared_relay_unavailable": return "Protect's shared relay was unavailable; this does not show that the paired stream is unplayable. Analyzer status is reported separately."
+    case "shared_relay_codec_incompatible": return "Protect's shared relay could not carry this codec; the paired stream itself is not proven unplayable. Analyzer status is reported separately."
+    case "shared_relay_not_observed": return "Protect's shared relay did not provide a complete probe sample; Analyzer status is reported separately."
+    case "invalid_probe_output": return "FFprobe returned incomplete or invalid metadata."
+    case "probe_failed": return "FFprobe could not complete the media probe."
+    case "rtsp_redirect_rejected": return "The media source attempted a rejected RTSP redirect."
     case "failed": return "The stream probe failed."
     case "incompatible": return "The stream is incompatible with the analysis reader."
     default: return reason ? `Not selectable: ${reason.replaceAll("_", " ")}.` : null
@@ -293,9 +305,20 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
                   {profile.playback && (
                     <p className="text-[10px] text-muted-foreground">
                       {profile.playback.transport ?? "transport unknown"}
-                      {profile.playback.mediaPackets == null ? "" : ` · ${profile.playback.mediaPackets} packets`}
-                      {profile.playback.keyFrameObserved ? " · keyframe" : ""}
-                      {profile.playback.decodedFrames == null ? "" : ` · ${profile.playback.decodedFrames} decoded frames`}
+                      {profile.playback.transport === "tcp" && (
+                        <> · RTSP {profile.playback.rtspNegotiated === true ? "negotiated" : profile.playback.rtspNegotiated === false ? "not negotiated" : "state unknown"}</>
+                      )}
+                      {profile.playback.mediaPackets == null
+                        ? " · packet count unavailable"
+                        : ` · ${profile.playback.mediaPackets}${profile.playback.probeComplete === false ? "+ partial" : ""} packets`}
+                      {profile.playback.keyFrameObserved === true
+                        ? " · keyframe observed"
+                        : profile.playback.keyFrameObserved === false
+                          ? " · no keyframe in sample"
+                          : " · keyframe unknown"}
+                      {profile.playback.decodedFrames == null
+                        ? " · decode count unknown"
+                        : ` · ${profile.playback.decodedFrames} decoded frames`}
                     </p>
                   )}
                 </div>
