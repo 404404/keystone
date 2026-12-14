@@ -1082,6 +1082,10 @@ async def test_profile_activation_waits_for_old_analyzer_cleanup_before_starting
 
     old_task = asyncio.create_task(old_analyzer())
     cam.analyzer_task = old_task
+    # Let the task enter its body before profile activation cancels it. Cancelling a
+    # never-started task does not execute its finally block, so that would not model
+    # an Analyzer that owns live resources and is unwinding during a switch.
+    await asyncio.sleep(0)
     monkeypatch.setattr("keystone.aiport.verify_profile_media_tools", lambda *_args, **_kwargs: {})
     monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
     monkeypatch.setattr(
