@@ -42,6 +42,7 @@ jobs:
             codex/r5-bounded-analyzer-pipeline
             codex/c1-r-hevc-profile-activation
             codex/c1-r2-profile-probe-reliability
+            codex/c1-r3-analyzer-activation
           EXPECTED_REPOSITORY: 404404/keystone
         run: |
           set -euo pipefail

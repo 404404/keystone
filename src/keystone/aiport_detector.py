@@ -1221,6 +1221,21 @@ class SmartDetectTracker:
                 tr.loiter_entered.pop(zid, None)
                 tr.loitering.pop(zid, None)
 
+    def reset_geometry(self, *, keep_event_history: bool = False) -> None:
+        """Clear geometry-derived state after an analysis view changes.
+
+        Tracks can be present in both dictionaries while an event is open, so reset each object
+        once. Cumulative line counts and pending count deltas are event history and are preserved.
+        """
+        tracks = {id(track): track for track in (*self._tracks.values(), *self._event_tracks.values())}
+        for track in tracks.values():
+            track.reset_geometry(keep_event_history=keep_event_history)
+        self._line_open.clear()
+        self._line_level.clear()
+        self._loiter_open.clear()
+        self._loiter_level.clear()
+        self._published_boxes.clear()
+
     @property
     def active(self) -> bool:
         """True while tracking an object or an event still needs to be closed."""

@@ -16,6 +16,7 @@ import pytest
 from aiohttp import web
 
 from keystone.aiport import AiPortService, PairedCameraState
+from keystone.aiport_detector import SmartDetectTracker, SnapshotRingBuffer
 from keystone.aiport_flv import FlvStreamRelay, build_flv_tag
 from keystone.config import Config
 from keystone.ffmpeg_security import ProfileMediaSecurityError
@@ -816,7 +817,16 @@ async def test_profile_candidate_can_use_declared_paired_geometry_when_shared_re
     assert cam.stream_url == stream_url
 
 
-async def test_candidate_that_fails_to_activate_restores_the_previous_analysis_source(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("reader_started", "expected_failure"),
+    [
+        (False, "analysis_reader_start_failed"),
+        (True, "analysis_reader_exited_before_first_frame"),
+    ],
+)
+async def test_candidate_that_fails_to_activate_restores_the_previous_analysis_source(
+    tmp_path, monkeypatch, reader_started, expected_failure,
+):
     cfg = Config(state_dir=tmp_path / "state")
     cfg.aiport.enabled = True
     cfg.resolve_defaults()
@@ -868,7 +878,17 @@ async def test_candidate_that_fails_to_activate_restores_the_previous_analysis_s
     candidate = CandidateRelay()
     monkeypatch.setattr("keystone.aiport.verify_profile_media_tools", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(svc, "_create_analysis_relay", lambda *_args: candidate)
-    monkeypatch.setattr(svc, "_ensure_analyzer", lambda _cam: None)
+    ensure_calls = 0
+
+    def ensure_analyzer(_cam):
+        nonlocal ensure_calls
+        ensure_calls += 1
+        if reader_started and ensure_calls == 1:
+            # A Reader generation was created, then exited before emitting its first JPEG.
+            cam.analysis_reader_generation += 1
+            cam.analysis_reader_analysis_generation = cam.analysis_generation
+
+    monkeypatch.setattr(svc, "_ensure_analyzer", ensure_analyzer)
     monkeypatch.setattr("keystone.aiport.ANALYSIS_SWITCH_READY_TIMEOUT_S", 0.01)
     monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
     monkeypatch.setattr(
@@ -896,8 +916,8 @@ async def test_candidate_that_fails_to_activate_restores_the_previous_analysis_s
     assert candidate.stopped is True
     assert cam.analysis_mode == "follow_protect"
     assert cam.analysis_relay is None
-    assert cam.analysis_failure == "candidate_activation_failed"
-    assert cam.analysis_switch_failure == "candidate_activation_failed"
+    assert cam.analysis_failure == expected_failure
+    assert cam.analysis_switch_failure == expected_failure
     assert cam.analysis_fallback_count == 1
     assert cam.analysis_generation == 2
     assert json.loads(svc._analysis_profile_path.read_text(encoding="utf-8"))["cameras"] == {}
@@ -930,6 +950,9 @@ async def test_profile_activation_uses_observed_codec_and_verified_relay_fallbac
         source_config_token="same-source-config",
     )
     cam = PairedCameraState(device_id="CAM_PROFILE", stream_url=stream_url)
+    cam.tracker = SmartDetectTracker(device_id=cam.device_id, snapshots=SnapshotRingBuffer())
+    cam.tracker._line_open.add(9)
+    cam.tracker._line_level[9] = 1
     cam.profile_catalog = [
         OnvifProfileStream(paired, stream_url, matches_paired_stream=True, playback={"status": "playable"}),
         OnvifProfileStream(
@@ -999,6 +1022,8 @@ async def test_profile_activation_uses_observed_codec_and_verified_relay_fallbac
     assert cam.analysis_generation == 1
     assert cam.analysis_mode == "profile"
     assert cam.analysis_profile_token == "profile-minor"
+    assert not cam.tracker._line_open
+    assert not cam.tracker._line_level
     assert cam.analysis_relay is (candidate if expect_relay else None)
     assert svc._local_analysis_flv_relay(cam) is (candidate if expect_relay else None)
     assert cam.stream_url == stream_url
@@ -1010,6 +1035,158 @@ async def test_profile_activation_uses_observed_codec_and_verified_relay_fallbac
         assert probe_relay.await_args.kwargs == {"timeout": 16.0, "read_interval": 15}
     if relay_incompatible:
         assert candidate.stopped is True
+
+
+async def test_profile_activation_waits_for_old_analyzer_cleanup_before_starting_replacement(
+    tmp_path, monkeypatch,
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    stream_url = "rtsp://fixture-user:fixture-secret@127.0.0.1:554/main"
+    paired = OnvifProfile(
+        "profile-main", "H264", 2560, 1440, 25, 8192, "same-source",
+        source_config_token="same-config",
+    )
+    minor = OnvifProfile(
+        "profile-minor", "H264", 640, 360, 1, 512, "same-source",
+        source_config_token="same-config",
+    )
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url=stream_url)
+    cam.profile_catalog = [
+        OnvifProfileStream(paired, stream_url, matches_paired_stream=True),
+        OnvifProfileStream(
+            minor,
+            "rtsp://fixture-user:fixture-secret@127.0.0.1:554/minor",
+            observed={
+                "codec": "hevc", "width": 640, "height": 360, "fps": 0.8,
+                "sampleAspectRatio": "1:1", "displayAspectRatio": "16:9",
+            },
+            playback={"status": "playable", "decodedFrames": 13},
+            view_compatible=True,
+        ),
+    ]
+    cam.tracker = SmartDetectTracker(device_id=cam.device_id, snapshots=SnapshotRingBuffer())
+    svc._cameras[cam.device_id] = cam
+    cleanup_finished = asyncio.Event()
+
+    async def old_analyzer():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.02)
+            cam.snapshot_frames = "old-generation-cleanup"
+            cam.analysis_ready_event.set()
+            cleanup_finished.set()
+
+    old_task = asyncio.create_task(old_analyzer())
+    cam.analyzer_task = old_task
+    monkeypatch.setattr("keystone.aiport.verify_profile_media_tools", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    monkeypatch.setattr(
+        "keystone.aiport.verify_rtsp_profile_transport",
+        AsyncMock(return_value={
+            "status": "playable",
+            "decodedFrames": 13,
+            "observed": {
+                "codec": "hevc", "width": 640, "height": 360, "fps": 0.8,
+                "sampleAspectRatio": "1:1", "displayAspectRatio": "16:9",
+            },
+        }),
+    )
+    starts = 0
+
+    def start_replacement(_cam):
+        nonlocal starts
+        starts += 1
+        assert cleanup_finished.is_set()
+        assert old_task.done()
+        assert not _cam.analysis_ready_event.is_set()
+        _cam.snapshot_frames = "replacement-generation-state"
+        _cam.analysis_ready_event.set()
+
+    monkeypatch.setattr(svc, "_ensure_analyzer", start_replacement)
+
+    result = await svc.update_analysis_profile({
+        "deviceId": cam.device_id,
+        "profileToken": minor.token,
+    })
+
+    assert result["ok"] is True
+    assert cam.analysis_mode == "profile"
+    assert cam.analysis_generation == 1
+    assert cam.analysis_reader_analysis_generation is None
+    assert cam.snapshot_frames == "replacement-generation-state"
+    assert starts == 1
+
+
+async def test_profile_activation_exception_is_rolled_back_and_sanitized(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    stream_url = "rtsp://fixture-user:fixture-secret@127.0.0.1:554/main"
+    paired = OnvifProfile(
+        "profile-main", "H264", 2560, 1440, 25, 8192, "same-source",
+        source_config_token="same-config",
+    )
+    minor = OnvifProfile(
+        "profile-minor", "H264", 640, 360, 1, 512, "same-source",
+        source_config_token="same-config",
+    )
+    cam = PairedCameraState(device_id="CAM_PROFILE", stream_url=stream_url)
+    cam.profile_catalog = [
+        OnvifProfileStream(paired, stream_url, matches_paired_stream=True),
+        OnvifProfileStream(
+            minor,
+            "rtsp://fixture-user:fixture-secret@127.0.0.1:554/minor",
+            observed={
+                "codec": "hevc", "width": 640, "height": 360, "fps": 0.8,
+                "sampleAspectRatio": "1:1", "displayAspectRatio": "16:9",
+            },
+            playback={"status": "playable", "decodedFrames": 13},
+            view_compatible=True,
+        ),
+    ]
+    cam.tracker = SmartDetectTracker(device_id=cam.device_id, snapshots=SnapshotRingBuffer())
+    svc._cameras[cam.device_id] = cam
+    monkeypatch.setattr("keystone.aiport.verify_profile_media_tools", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    monkeypatch.setattr(
+        "keystone.aiport.verify_rtsp_profile_transport",
+        AsyncMock(return_value={
+            "status": "playable",
+            "decodedFrames": 13,
+            "observed": {
+                "codec": "hevc", "width": 640, "height": 360, "fps": 0.8,
+                "sampleAspectRatio": "1:1", "displayAspectRatio": "16:9",
+            },
+        }),
+    )
+    starts = 0
+
+    def fail_once_then_restore(_cam):
+        nonlocal starts
+        starts += 1
+        if starts == 1:
+            raise RuntimeError("private rtsp://fixture-user:fixture-secret@127.0.0.1/minor")
+        _cam.analysis_ready_event.set()
+
+    monkeypatch.setattr(svc, "_ensure_analyzer", fail_once_then_restore)
+
+    with pytest.raises(ValueError, match="previous analysis source was restored") as exc_info:
+        await svc.update_analysis_profile({
+            "deviceId": cam.device_id,
+            "profileToken": minor.token,
+        })
+
+    assert "fixture-secret" not in str(exc_info.value)
+    assert cam.analysis_mode == "follow_protect"
+    assert cam.analysis_generation == 2
+    assert cam.analysis_switch_failure == "candidate_activation_failed"
+    assert starts == 2
+    assert json.loads(svc._analysis_profile_path.read_text(encoding="utf-8"))["cameras"] == {}
 
 
 async def test_failed_candidate_validation_preserves_old_consumer_generation(tmp_path, monkeypatch):

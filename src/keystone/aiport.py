@@ -3421,6 +3421,7 @@ class AiPortService:
 
         old_relay: FlvStreamRelay | None = None
         committed = False
+        reader_generation_before_activation: int | None = None
         try:
             async with cam.analysis_switch_lock:
                 if cam.analysis_generation != starting_analysis_generation:
@@ -3492,14 +3493,11 @@ class AiPortService:
                 cam.analysis_output_measured_at = None
                 if cam.tracker is not None:
                     cam.tracker.reset_geometry(keep_event_history=True)
-                current = cam.analyzer_task
-                cam.analyzer_task = None
-                if current is not None and current is not asyncio.current_task() and not current.done():
-                    current.cancel()
-                self._ensure_analyzer(cam)
-                if current is not None and current is not asyncio.current_task() and not current.done():
-                    await join_cancelled_task(current)
-        except BaseException:
+                reader_generation_before_activation = cam.analysis_reader_generation
+                await self._restart_analyzer_after_profile_change(cam)
+        except BaseException as exc:
+            restored = False
+            rollback_error: Exception | None = None
             if committed:
                 rollback_task = asyncio.create_task(
                     self._rollback_analysis_profile_activation(
@@ -3512,19 +3510,46 @@ class AiPortService:
                 try:
                     restored = await asyncio.shield(rollback_task)
                 except asyncio.CancelledError:
-                    await asyncio.gather(rollback_task, return_exceptions=True)
-                    restored = True
+                    outcome, = await asyncio.gather(rollback_task, return_exceptions=True)
+                    if isinstance(outcome, Exception):
+                        rollback_error = outcome
+                    else:
+                        restored = outcome is True
+                except Exception as rollback_exc:
+                    rollback_error = rollback_exc
                 if restored and candidate is not None and candidate is not old_relay:
                     stop_task = asyncio.create_task(candidate.stop())
                     try:
                         await asyncio.shield(stop_task)
                     except asyncio.CancelledError:
                         await asyncio.gather(stop_task, return_exceptions=True)
+                    except Exception as stop_exc:
+                        LOG.warning(
+                            "Analysis candidate cleanup failed camSuffix=%s errorType=%s",
+                            cam.device_id[-4:],
+                            type(stop_exc).__name__,
+                        )
             else:
                 if cam.analysis_candidate_relay is candidate:
                     cam.analysis_candidate_relay = None
                 if candidate is not None and candidate is not cam.analysis_relay:
                     await candidate.stop()
+            if committed and not isinstance(exc, asyncio.CancelledError):
+                rollback_status = "restored" if restored else "unconfirmed"
+                LOG.error(
+                    "Analysis profile activation failed camSuffix=%s errorType=%s rollback=%s rollbackErrorType=%s",
+                    cam.device_id[-4:],
+                    type(exc).__name__,
+                    rollback_status,
+                    type(rollback_error).__name__ if rollback_error else None,
+                )
+                if restored:
+                    raise ValueError(
+                        "Candidate Analyzer activation failed; previous analysis source was restored"
+                    ) from None
+                raise ValueError(
+                    "Candidate Analyzer activation failed; rollback could not be confirmed"
+                ) from None
             raise
         try:
             await asyncio.wait_for(
@@ -3542,8 +3567,8 @@ class AiPortService:
             try:
                 restored = await asyncio.shield(rollback_task)
             except asyncio.CancelledError:
-                await asyncio.gather(rollback_task, return_exceptions=True)
-                restored = True
+                outcome, = await asyncio.gather(rollback_task, return_exceptions=True)
+                restored = outcome is True
             if restored and candidate is not None and candidate is not old_relay:
                 stop_task = asyncio.create_task(candidate.stop())
                 try:
@@ -3552,22 +3577,49 @@ class AiPortService:
                     await asyncio.gather(stop_task, return_exceptions=True)
             raise
         except TimeoutError:
+            reader = cam.analysis_reader_process
+            reader_started = (
+                reader_generation_before_activation is not None
+                and cam.analysis_reader_analysis_generation == switch_generation
+                and cam.analysis_reader_generation > reader_generation_before_activation
+            )
+            if reader is not None and reader.returncode is not None:
+                failure_reason = "analysis_reader_exited_before_first_frame"
+            elif reader is None and reader_started:
+                failure_reason = "analysis_reader_exited_before_first_frame"
+            elif reader is None:
+                failure_reason = "analysis_reader_start_failed"
+            else:
+                failure_reason = "analysis_reader_first_frame_timeout"
             try:
                 restored = await self._rollback_analysis_profile_activation(
                     cam,
                     previous_state,
                     generation=generation,
                     switch_generation=switch_generation,
+                    failure_reason=failure_reason,
                 )
             except OSError:
                 cam.analysis_failure = "analysis_profile_rollback_persistence_failed"
                 cam.analysis_switch_failure = "analysis_profile_rollback_persistence_failed"
                 raise ValueError("Candidate reader failed and the previous selection could not be persisted") from None
+            except Exception as exc:
+                cam.analysis_failure = "analysis_profile_rollback_failed"
+                cam.analysis_switch_failure = "analysis_profile_rollback_failed"
+                LOG.error(
+                    "Analysis profile timeout rollback failed camSuffix=%s errorType=%s",
+                    cam.device_id[-4:],
+                    type(exc).__name__,
+                )
+                raise ValueError(
+                    "Candidate reader failed and the previous analysis source could not be restored"
+                ) from None
             if restored:
                 if candidate is not None and candidate is not old_relay:
                     await candidate.stop()
                 raise ValueError(
-                    "Candidate reader did not start; the previous analysis source was restored"
+                    "Candidate reader produced no decoded frame before the startup deadline; "
+                    "the previous analysis source was restored"
                 ) from None
             raise ValueError(
                 "Camera pairing changed before the analysis reader could become active"
@@ -3609,6 +3661,7 @@ class AiPortService:
         *,
         generation: int,
         switch_generation: int,
+        failure_reason: str = "candidate_activation_failed",
     ) -> bool:
         async with cam.analysis_switch_lock:
             if (
@@ -3649,8 +3702,8 @@ class AiPortService:
             cam.analysis_candidate_relay = None
             cam.analysis_fallback_relay = None
             cam.analysis_status = "revalidating" if cam.analysis_blocked else "reconnecting"
-            cam.analysis_failure = "candidate_activation_failed"
-            cam.analysis_switch_failure = "candidate_activation_failed"
+            cam.analysis_failure = failure_reason
+            cam.analysis_switch_failure = failure_reason
             cam.analysis_ready_event.clear()
             cam.latest_frame = b""
             cam.latest_frame_at = 0.0
@@ -3658,14 +3711,31 @@ class AiPortService:
             cam.analysis_output_resolution = None
             cam.analysis_output_measured_at = None
             cam.analysis_fallback_count += 1
-            current = cam.analyzer_task
-            cam.analyzer_task = None
-            if current is not None and current is not asyncio.current_task() and not current.done():
-                current.cancel()
-            self._ensure_analyzer(cam)
-            if current is not None and current is not asyncio.current_task() and not current.done():
-                await join_cancelled_task(current)
+            await self._restart_analyzer_after_profile_change(cam)
             return True
+
+    async def _restart_analyzer_after_profile_change(self, cam: PairedCameraState) -> None:
+        """Finish the previous generation's cleanup before starting its replacement."""
+        current = cam.analyzer_task
+        if current is not None and current is not asyncio.current_task():
+            if not current.done():
+                current.cancel()
+            try:
+                await join_cancelled_task(current)
+            except Exception as exc:
+                # The old task's finally block has completed, so its failure must not prevent
+                # restoring analysis. Do not include exception text: it may contain media data.
+                LOG.warning(
+                    "Previous analyzer task ended during profile change camSuffix=%s errorType=%s",
+                    cam.device_id[-4:],
+                    type(exc).__name__,
+                )
+            if cam.analyzer_task is current:
+                cam.analyzer_task = None
+        # A retiring Analyzer can emit its last JPEG while cancellation is unwinding. Clear its
+        # signal only after teardown so it cannot satisfy the new generation's first-frame wait.
+        cam.analysis_ready_event.clear()
+        self._ensure_analyzer(cam)
 
     def _uses_camera_clock(self, cam: PairedCameraState) -> bool:
         target = str(self.config.aiport.camera_clock or "").strip().upper()

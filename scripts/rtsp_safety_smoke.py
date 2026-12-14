@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import contextlib
@@ -18,18 +19,55 @@ import threading
 import time
 from pathlib import Path
 
+from aiohttp.test_utils import TestClient, TestServer
+
 import keystone.aiport as aiport_module
 from keystone.aiport import AiPortService, PairedCameraState
+from keystone.aiport_detector import SmartDetectTracker
 from keystone.aiport_flv import FlvStreamRelay
+from keystone.aiport_package import PackageCameraState
 from keystone.aiport_profile_probe import probe_paired_relay, verify_rtsp_profile_transport
 from keystone.config import Config
 from keystone.ffmpeg_security import profile_media_environment, verify_profile_media_tools
+from keystone.lpr import LicensePlateRecognizer
 from keystone.onvif_substream import OnvifProfile, OnvifProfileStream
+from keystone.web_ui import create_status_app
 
 _FIXTURE_USER = "synthetic-user"
 _FIXTURE_PASSWORD = "synthetic-password"
+_FIXTURE_DASHBOARD_PASSWORD = "synthetic-dashboard-password"
 _KEYFRAME_COUNT = 5
 _FRAME_NALS: list[bytes] = []
+
+
+async def _open_authenticated_dashboard(
+    service: AiPortService,
+) -> tuple[TestClient, dict[str, str], dict[str, str]]:
+    app = create_status_app(
+        service.status,
+        events_provider=list,
+        activity_provider=list,
+        allowed_clients=("127.0.0.1/32",),
+        analysis_profile_update=service.update_analysis_profile,
+        management_password=_FIXTURE_DASHBOARD_PASSWORD,
+        management_trusted_proxies=("127.0.0.1/32",),
+    )
+    client = TestClient(TestServer(app, host="127.0.0.1"))
+    await client.start_server()
+    origin = f"https://{client.make_url('/').raw_authority}"
+    origin_headers = {"Origin": origin, "X-Forwarded-Proto": "https"}
+    login = await client.post(
+        "/api/management/session",
+        json={"password": _FIXTURE_DASHBOARD_PASSWORD},
+        headers=origin_headers,
+    )
+    if login.status != 200:
+        await client.close()
+        raise AssertionError("isolated management login failed")
+    body = await login.json()
+    csrf_headers = {**origin_headers, "X-CSRF-Token": body["csrfToken"]}
+    cookies = {"keystone_management": login.cookies["keystone_management"].value}
+    return client, csrf_headers, cookies
 
 
 def _frame_nals(ffmpeg: str) -> list[bytes]:
@@ -251,6 +289,7 @@ class _RTSPHandler(socketserver.BaseRequestHandler):
         self.request.settimeout(2.0)
         buffer = bytearray()
         authenticated = False
+        describe_path = ""
         while True:
             while b"\r\n\r\n" not in buffer:
                 try:
@@ -297,6 +336,7 @@ class _RTSPHandler(socketserver.BaseRequestHandler):
             if method == "OPTIONS":
                 self._reply(headers, 200, "OK", extra="Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n")
             elif method == "DESCRIBE":
+                describe_path = uri.split("?", 1)[0]
                 if fixture.mode == "sdp-control":
                     control = f"rtsp://127.0.0.1:{fixture.canary.port}/foreign/control"
                     media_port = fixture.canary.port
@@ -337,6 +377,20 @@ class _RTSPHandler(socketserver.BaseRequestHandler):
             elif method == "PLAY":
                 self._reply(headers, 200, "OK", extra="Session: keystone-local-fixture\r\n")
                 if fixture.mode == "normal":
+                    if (
+                        fixture.silent_profile_path is not None
+                        and describe_path.endswith(fixture.silent_profile_path)
+                    ):
+                        stop_at = time.monotonic() + fixture.playback_duration
+                        while time.monotonic() < stop_at:
+                            try:
+                                if not self.request.recv(1):
+                                    return
+                            except TimeoutError:
+                                continue
+                            except OSError:
+                                return
+                        return
                     try:
                         sequence = 1
                         timestamp = 0
@@ -404,6 +458,7 @@ class _RTSPFixture:
         self.redirect_responses = 0
         self.rtp_packets_sent = 0
         self.non_tcp_setup = False
+        self.silent_profile_path: str | None = None
         self.frame_interval = frame_interval
         self.playback_duration = playback_duration
         self.packets = _rtp_packets(nals, codec=codec)
@@ -606,7 +661,9 @@ async def _assert_same_source_playable(ffmpeg: str, ffprobe: str) -> None:
         canary.close()
 
 
-async def _assert_low_fps_hevc_profile_activation(ffmpeg: str, ffprobe: str) -> None:
+async def _assert_low_fps_hevc_profile_activation(
+    ffmpeg: str, ffprobe: str, models_dir: Path | None = None,
+) -> None:
     canary = _Canary()
     fixture = _RTSPFixture(
         "normal",
@@ -641,24 +698,58 @@ async def _assert_low_fps_hevc_profile_activation(ffmpeg: str, ffprobe: str) -> 
         source_config_token="synthetic-source-config",
         source_bounds=(0, 0, 2560, 1440),
     )
-    paired_url = f"{fixture.base_url}/main"
+    paired_url = f"{fixture.url}/main"
     candidate_url = f"{fixture.url}/minor"
     config = Config(state_dir=state_dir)
     config.aiport.enabled = True
     config.ffmpeg_path = ffmpeg
+    config.aiport.detect_fps = 1.0
+    config.aiport.analyze_max_width = 640
+    config.aiport.snapshot_max_width = 960
+    lpr = None
+    if models_dir is not None:
+        required_models = (
+            models_dir / "yolox" / "yolox_tiny.onnx",
+            models_dir / "dfine-package" / "model_int8.onnx",
+            models_dir / "lpr" / "plate_yolox_tiny_640.onnx",
+            models_dir / "lpr" / "cct_xs_v2_global.onnx",
+        )
+        if any(not model.is_file() for model in required_models):
+            raise AssertionError("model-backed activation smoke is missing a required model file")
+        config.aiport.detector_variant = "yolox_tiny"
+        config.aiport.detector_model_dir = str(models_dir / "yolox")
+        config.aiport.detector_auto_download = False
+        config.aiport.package_enabled = True
+        config.aiport.package_model_dir = str(models_dir / "dfine-package")
+        config.aiport.package_auto_download = False
+        config.lpr.enabled = True
+        config.lpr.native_protect = True
+        config.lpr.model_dir = str(models_dir / "lpr")
+        # The Preview's qualified model set includes the XS OCR weights. Keep this
+        # model-backed path aligned with that set instead of the larger default S model.
+        config.lpr.ocr_model = "cct_xs_v2"
+        config.lpr.auto_download = False
     config.resolve_defaults()
+    if models_dir is not None:
+        lpr = LicensePlateRecognizer(config.lpr, acceleration=config.acceleration)
+        await lpr.prepare()
     service = AiPortService(
         config,
         expected_fingerprint="0" * 64,
-        detector=type(
-            "SyntheticDetector",
-            (),
-            {
-                "provider": "CPUExecutionProvider",
-                "status": lambda _self: {},
-                "detect": lambda _self, *_args, **_kwargs: asyncio.sleep(0, result=[]),
-            },
-        )(),
+        detector=(
+            None
+            if models_dir is not None
+            else type(
+                "SyntheticDetector",
+                (),
+                {
+                    "provider": "CPUExecutionProvider",
+                    "status": lambda _self: {},
+                    "detect": lambda _self, *_args, **_kwargs: asyncio.sleep(0, result=[]),
+                },
+            )()
+        ),
+        lpr=lpr,
     )
     camera = PairedCameraState(
         device_id=camera_id,
@@ -667,7 +758,21 @@ async def _assert_low_fps_hevc_profile_activation(ffmpeg: str, ffprobe: str) -> 
         height=1440,
         fps=25,
     )
-    camera.enabled_types = set()
+    camera.enabled_types = (
+        {"person", "vehicle", "package", "licensePlate"}
+        if models_dir is not None
+        else set()
+    )
+    if models_dir is not None:
+        camera.package_detection_override = True
+        camera.lpr_provider_override = "native"
+        camera.package_state = PackageCameraState()
+    camera.tracker = SmartDetectTracker(
+        device_id=camera_id,
+        snapshots=service.snapshots,
+        allowed_types=set(),
+        frame_aspect=2560 / 1440,
+    )
     service._cameras[camera_id] = camera
 
     async def discover(_stream_url: str) -> list[OnvifProfileStream]:
@@ -677,7 +782,74 @@ async def _assert_low_fps_hevc_profile_activation(ffmpeg: str, ffprobe: str) -> 
         ]
 
     aiport_module.discover_onvif_profiles = discover
+    dashboard_client: TestClient | None = None
+    profile_request_timings: list[dict[str, object]] = []
     try:
+        dashboard_client, csrf_headers, cookies = await _open_authenticated_dashboard(service)
+
+        async def post_profile(profile_token: str | None, *, expected_status: int = 200):
+            started = time.monotonic()
+            payload: dict[str, object] = {
+                "deviceId": camera_id,
+                "profileToken": profile_token,
+                "detectFps": 1.0,
+                "maxWidth": 640,
+                "snapshotMaxWidth": 960,
+            }
+            if models_dir is not None:
+                payload.update({"packageEnabled": True, "lprProvider": "native"})
+            response = await dashboard_client.post(
+                "/api/analysis/profile",
+                json=payload,
+                headers=csrf_headers,
+                cookies=cookies,
+            )
+            profile_request_timings.append(
+                {
+                    "selection": "follow_protect" if profile_token is None else "profile",
+                    "httpStatus": response.status,
+                    "elapsedMs": round((time.monotonic() - started) * 1000, 2),
+                }
+            )
+            if response.status != expected_status:
+                raise AssertionError(
+                    f"isolated Profile Update returned HTTP {response.status}; "
+                    f"expected {expected_status}"
+                )
+            if expected_status == 200:
+                return await response.json()
+            response_text = await response.text()
+            if "rtsp://" in response_text or "synthetic-password" in response_text:
+                raise AssertionError("Profile Update error response exposed media credentials")
+            return response_text
+
+        # Start with an actual Follow Protect Analyzer and let it produce frames before
+        # exercising the profile transaction. This covers retiring a live Reader task,
+        # rather than testing only a cold start into the candidate profile.
+        service._ensure_analyzer(camera)
+        paired_deadline = asyncio.get_running_loop().time() + 12.0
+        while (
+            len(camera.analysis_consumer_frame_times) < 2
+            and asyncio.get_running_loop().time() < paired_deadline
+        ):
+            await asyncio.sleep(0.1)
+        paired_process = camera.analysis_reader_process
+        paired_frame_count = camera.analysis_reader_current_run_frames
+        paired_consumer_count = len(camera.analysis_consumer_frame_times)
+        if (
+            paired_process is None
+            or paired_process.returncode is not None
+            or paired_frame_count < 2
+            or paired_consumer_count < 2
+        ):
+            raise AssertionError(
+                "Follow Protect Analyzer did not become active before profile switching"
+            )
+        if camera.package_state is not None:
+            camera.package_state.followup_deadlines = [time.monotonic() - 1.0]
+        old_analyzer_task = camera.analyzer_task
+        old_reader_generation = camera.analysis_reader_generation
+
         if not await service.refresh_onvif_profiles(camera_id):
             raise AssertionError("synthetic ONVIF profile discovery did not complete")
         discovered = next(
@@ -697,24 +869,49 @@ async def _assert_low_fps_hevc_profile_activation(ffmpeg: str, ffprobe: str) -> 
         ):
             raise AssertionError("low-FPS HEVC profile did not pass media and view verification")
 
-        result = await service.update_analysis_profile(
-            {"deviceId": camera_id, "profileToken": minor_profile.token}
-        )
-        deadline = asyncio.get_running_loop().time() + 12.0
+        result = await post_profile(minor_profile.token)
+        deadline = asyncio.get_running_loop().time() + 16.0
         while (
-            camera.analysis_reader_current_run_frames < 1
+            len(camera.analysis_consumer_frame_times) < 3
             and asyncio.get_running_loop().time() < deadline
         ):
             await asyncio.sleep(0.1)
+        snapshot_frames = camera.snapshot_frames
+        snapshot_count = snapshot_frames._count if snapshot_frames is not None else 0
+        package_ready = service.package_detector.ready
+        package_attempts = camera.package_inference_attempts
+        lpr_ready = bool(service.native_lpr_provider and service.native_lpr_provider.ready)
+        yolox_runs = camera.analysis_inference_runs
         if (
             result.get("active") is not True
+            or old_analyzer_task is None
+            or not old_analyzer_task.done()
+            or camera.analysis_reader_generation <= old_reader_generation
             or camera.analysis_mode != "profile"
             or camera.analysis_generation != camera.analysis_reader_analysis_generation
             or camera.analysis_reader_input_mode != "direct_rtsp"
-            or camera.analysis_reader_current_run_frames < 1
+            or camera.analysis_reader_current_run_frames < 3
+            or len(camera.analysis_consumer_frame_times) < 3
+            or snapshot_count < 3
+            or camera.analysis_output_resolution != (640, 360)
+            or camera.analysis_reader_process is None
+            or camera.analysis_reader_process.returncode is not None
             or camera.analysis_relay is not None
+            or service._effective_snapshot_width(camera) != 960
+            or (
+                models_dir is not None
+                and (
+                    not package_ready
+                    or package_attempts < 1
+                    or camera.package_inference_failures != 0
+                    or not lpr_ready
+                    or yolox_runs < 1
+                )
+            )
         ):
-            raise AssertionError("verified HEVC profile did not activate through the direct RTSP reader")
+            raise AssertionError(
+                "verified HEVC profile did not activate and complete multiple analyzer frames"
+            )
         print(
             "RTSP_HEVC_PROFILE_ACTIVATION_OK "
             + json.dumps(
@@ -725,16 +922,103 @@ async def _assert_low_fps_hevc_profile_activation(ffmpeg: str, ffprobe: str) -> 
                     "observedHeight": observed.get("height"),
                     "observedFps": observed.get("fps"),
                     "decodedFrames": discovered.playback.get("decodedFrames"),
+                    "pairedAnalyzerFrames": paired_frame_count,
+                    "pairedConsumerCompletedFrames": paired_consumer_count,
                     "analysisMode": camera.analysis_mode,
                     "readerInputMode": camera.analysis_reader_input_mode,
                     "analysisGeneration": camera.analysis_generation,
                     "readerAnalysisGeneration": camera.analysis_reader_analysis_generation,
                     "readerFrames": camera.analysis_reader_current_run_frames,
+                    "consumerCompletedFrames": len(camera.analysis_consumer_frame_times),
+                    "snapshotOutputFrames": snapshot_count,
+                    "analysisResolution": camera.analysis_output_resolution,
+                    "snapshotMaxWidth": service._effective_snapshot_width(camera),
+                    "firstFrameMs": camera.analysis_reader_first_frame_ms,
+                    "httpApplyDurationMs": profile_request_timings[0]["elapsedMs"],
+                    "packageReady": package_ready,
+                    "packageInferenceAttempts": package_attempts,
+                    "packageInferenceFailures": camera.package_inference_failures,
+                    "nativeLprReady": lpr_ready,
+                    "yoloxInferenceRuns": yolox_runs,
+                }
+            ),
+            flush=True,
+        )
+
+        follow_result = await post_profile(None)
+        if follow_result.get("mode") != "follow_protect":
+            raise AssertionError("Follow Protect could not be restored after the real HEVC switch")
+        follow_deadline = asyncio.get_running_loop().time() + 12.0
+        while (
+            len(camera.analysis_consumer_frame_times) < 2
+            and asyncio.get_running_loop().time() < follow_deadline
+        ):
+            await asyncio.sleep(0.1)
+        if (
+            camera.analysis_mode != "follow_protect"
+            or len(camera.analysis_consumer_frame_times) < 2
+            or camera.analysis_reader_process is None
+            or camera.analysis_reader_process.returncode is not None
+            or camera.analysis_generation != camera.analysis_reader_analysis_generation
+        ):
+            raise AssertionError("Follow Protect did not resume real Analyzer consumer work")
+
+        original_verify = aiport_module.verify_rtsp_profile_transport
+
+        async def validate_then_silence_candidate(*args, **kwargs):
+            playback = await original_verify(*args, **kwargs)
+            if str(args[2] if len(args) > 2 else kwargs.get("url", "")).endswith("/minor"):
+                # Fail only the actual Analyzer's fresh session, after hardened RTSP
+                # validation succeeds. This exercises the product timeout and rollback.
+                fixture.silent_profile_path = "/minor"
+            return playback
+
+        aiport_module.verify_rtsp_profile_transport = validate_then_silence_candidate
+        try:
+            failure_response = await post_profile(
+                minor_profile.token,
+                expected_status=409,
+            )
+            if "previous analysis source was restored" not in failure_response:
+                raise AssertionError("silent candidate did not return a controlled rollback")
+        finally:
+            aiport_module.verify_rtsp_profile_transport = original_verify
+
+        rollback_deadline = asyncio.get_running_loop().time() + 12.0
+        while (
+            len(camera.analysis_consumer_frame_times) < 2
+            and asyncio.get_running_loop().time() < rollback_deadline
+        ):
+            await asyncio.sleep(0.1)
+        if (
+            camera.analysis_mode != "follow_protect"
+            or camera.analysis_switch_failure != "analysis_reader_first_frame_timeout"
+            or len(camera.analysis_consumer_frame_times) < 2
+            or camera.analysis_reader_process is None
+            or camera.analysis_reader_process.returncode is not None
+            or camera.analysis_generation != camera.analysis_reader_analysis_generation
+        ):
+            raise AssertionError("real candidate timeout did not restore an active Follow Protect Analyzer")
+        print(
+            "RTSP_HEVC_PROFILE_ROLLBACK_OK "
+            + json.dumps(
+                {
+                    "failureReason": camera.analysis_switch_failure,
+                    "analysisMode": camera.analysis_mode,
+                    "analysisGeneration": camera.analysis_generation,
+                    "readerAnalysisGeneration": camera.analysis_reader_analysis_generation,
+                    "readerInputMode": camera.analysis_reader_input_mode,
+                    "consumerCompletedFrames": len(camera.analysis_consumer_frame_times),
+                    "readerRunning": camera.analysis_reader_process.returncode is None,
+                    "failedApplyHttpStatus": profile_request_timings[-1]["httpStatus"],
+                    "failedApplyDurationMs": profile_request_timings[-1]["elapsedMs"],
                 }
             ),
             flush=True,
         )
     finally:
+        if dashboard_client is not None:
+            await dashboard_client.close()
         await service._stop_camera_pipelines(camera)
         aiport_module.discover_onvif_profiles = original_discovery
         fixture.close()
@@ -976,14 +1260,16 @@ def _trace_decode_failure(ffmpeg: str, url: str) -> dict[str, object]:
     }
 
 
-async def main() -> None:
+async def main(models_dir: Path | None = None) -> None:
     manifest = verify_profile_media_tools("/usr/bin/ffmpeg", ffprobe_path="/usr/bin/ffprobe")
     if manifest.get("rtsp_redirect_policy") != "reject":
         raise AssertionError("AIO FFmpeg manifest does not require redirect rejection")
     global _FRAME_NALS
     _FRAME_NALS = _frame_nals("/usr/bin/ffmpeg")
     await _assert_same_source_playable("/usr/bin/ffmpeg", "/usr/bin/ffprobe")
-    await _assert_low_fps_hevc_profile_activation("/usr/bin/ffmpeg", "/usr/bin/ffprobe")
+    await _assert_low_fps_hevc_profile_activation(
+        "/usr/bin/ffmpeg", "/usr/bin/ffprobe", models_dir=models_dir,
+    )
     await _assert_redirect_blocked("/usr/bin/ffmpeg", "/usr/bin/ffprobe")
     await _assert_redirect_blocked("/usr/bin/ffmpeg", "/usr/bin/ffprobe", loop=True)
     await _assert_sdp_target_blocked("/usr/bin/ffmpeg", "/usr/bin/ffprobe")
@@ -991,4 +1277,11 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--models-dir",
+        type=Path,
+        help="Optional read-only model tree containing yolox/, dfine-package/, and lpr/.",
+    )
+    args = parser.parse_args()
+    asyncio.run(main(models_dir=args.models_dir))

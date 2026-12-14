@@ -47,6 +47,56 @@ def test_unavailable_crop_preserves_enter_event():
     assert enter["descriptors"][0]["attributes"]["color"] is None
 
 
+def test_tracker_reset_geometry_clears_live_state_and_preserves_event_history():
+    tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer())
+    live = aiport_detector._Track(
+        1000, "person", None, (0.1, 0.1, 0.5, 0.5), (100, 100, 500, 500), 0.9, 1000, 2000,
+    )
+    departed = aiport_detector._Track(
+        1001, "vehicle", "car", (0.2, 0.2, 0.7, 0.7), (200, 200, 700, 700), 0.8, 1000, 1500,
+    )
+    for track in (live, departed):
+        track.line_side[1] = 1
+        track.line_side_pt[1] = (0.25, 0.25)
+        track.line_last_cross_ms[1] = 1500
+        track.pending_crossings.append((1, "A2B"))
+        track.lines_active.add(1)
+        track.lines_crossed.add(1)
+        track.loiter_entered[2] = 1200
+        track.loitering[2] = 1800
+        track.loiter_hit.add(2)
+        track.idle_since_ms = 1000
+    tracker._tracks[live.tracker_id] = live
+    tracker._event_tracks[live.tracker_id] = live
+    tracker._event_tracks[departed.tracker_id] = departed
+    tracker._line_open.add(1)
+    tracker._line_level[1] = 1
+    tracker._loiter_open.add(2)
+    tracker._loiter_level[2] = 1
+    tracker._line_counts[1] = {"person": [3, 2]}
+    tracker._line_deltas[1] = {"person": [1, 0]}
+    tracker._published_boxes[live.tracker_id] = live.box_1000
+
+    tracker.reset_geometry(keep_event_history=True)
+
+    for track in (live, departed):
+        assert not track.line_side
+        assert not track.line_side_pt
+        assert not track.line_last_cross_ms
+        assert not track.pending_crossings
+        assert not track.lines_active
+        assert track.lines_crossed == {1}
+        assert not track.loiter_entered
+        assert not track.loitering
+        assert track.loiter_hit == {2}
+        assert track.idle_since_ms == 0
+    assert not tracker._line_open and not tracker._line_level
+    assert not tracker._loiter_open and not tracker._loiter_level
+    assert not tracker._published_boxes
+    assert tracker._line_counts == {1: {"person": [3, 2]}}
+    assert tracker._line_deltas == {1: {"person": [1, 0]}}
+
+
 def _person(x, y=0.25, w=0.13, h=0.5):
     return Detection("person", 0.92, tuple(round(v * 1000) for v in (x, y, w, h)), (x, y, x + w, y + h))
 

@@ -695,6 +695,10 @@ async def test_camera_analysis_settings_write_requires_management_and_rejects_ur
 
     async def update_profile(body: dict[str, Any]) -> dict[str, Any]:
         updates.append(body)
+        if body.get("name") == "activation-failure":
+            raise ValueError(
+                "Candidate Analyzer activation failed; previous analysis source was restored"
+            )
         return {"ok": True, "mode": "follow_protect", "readerRestarted": False}
 
     app = create_status_app(
@@ -757,17 +761,31 @@ async def test_camera_analysis_settings_write_requires_management_and_rejects_ur
         )
         assert valid.status == 200
         assert (await valid.json())["readerRestarted"] is False
+        failed_activation = await client.post(
+            "/api/analysis/profile",
+            json={"deviceId": "CAM1", "profileToken": "minor", "name": "activation-failure"},
+            headers=csrf_headers,
+            cookies=cookies,
+        )
+        assert failed_activation.status == 409
+        assert await failed_activation.text() == (
+            "Candidate Analyzer activation failed; previous analysis source was restored"
+        )
 
-    assert updates == [{
-        "deviceId": "CAM1",
-        "profileToken": None,
-        "detectFps": 1.0,
-        "maxWidth": 640,
-        "snapshotMaxWidth": 1280,
-        "packageEnabled": False,
-        "lprProvider": "disabled",
-        "name": "Entry",
-    }]
+    assert updates == [
+        {
+            "deviceId": "CAM1",
+            "profileToken": None,
+            "detectFps": 1.0,
+            "maxWidth": 640,
+            "snapshotMaxWidth": 1280,
+            "packageEnabled": False,
+            "lprProvider": "disabled",
+            "name": "Entry",
+        },
+        {"deviceId": "CAM1", "profileToken": "minor", "maxWidth": None, "detectFps": None,
+         "name": "activation-failure"},
+    ]
 
 
 def test_dashboard_allowed_clients_env(tmp_path, monkeypatch) -> None:
