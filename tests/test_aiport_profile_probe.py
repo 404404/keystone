@@ -196,12 +196,8 @@ async def test_transport_verification_reports_negotiation_packets_keyframe_and_d
     assert any("nb_read_frames" in arg for arg in probe_args)
     assert len(seen) == 1
     probe_timeout = seen[0][1]
-    probe_interval = float(
-        probe_args[probe_args.index("-read_intervals") + 1].removeprefix("%+")
-    )
-    assert 0 < probe_interval < probe_timeout
+    assert probe_args[probe_args.index("-read_intervals") + 1] == "%+#4"
     assert probe_timeout == pytest.approx(9.0, abs=0.1)
-    assert probe_interval <= 6.0
     assert seen[0][0] == "tcp"
     assert all(0 < timeout <= 60 for _, timeout in seen)
 
@@ -236,7 +232,7 @@ async def test_transport_verification_allows_a_bounded_longer_gop_probe_window(m
     assert result["status"] == "playable"
     assert result["observed"]["codec"] == "hevc"
     assert result["observed"]["fps"] == 0.8
-    assert float(probe_args[probe_args.index("-read_intervals") + 1].removeprefix("%+")) == 6.0
+    assert probe_args[probe_args.index("-read_intervals") + 1] == "%+#4"
 
 
 async def test_transport_verification_requires_packet_keyframe_flag(monkeypatch):

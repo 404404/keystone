@@ -495,16 +495,16 @@ async def verify_rtsp_profile_transport(
         "redirectRejected": False,
         "reason": "probe_budget_exhausted",
     }
-    # Most cameras provide a keyframe within a few seconds. Start with a short read window,
-    # then expand only when packet/keyframe/decode evidence is still missing. This keeps the
-    # configured timeout as a hard total budget without making healthy streams wait 55 seconds.
-    read_interval = 6.0
+    # Count packets rather than waiting for a media timestamp interval: some cameras
+    # deliver packets with a slow or discontinuous clock, so a time interval may never
+    # finish. A completed probe with a keyframe and decoded frames is still required.
+    packet_limit = 4
+    attempt_budget = 12.0
     for _attempt in range(4):
         remaining = timeout - (loop.time() - started_at)
         if remaining <= 2.5:
             break
-        read_interval = min(read_interval, remaining - 2.5)
-        command_timeout = min(remaining - 1.0, read_interval + 4.0)
+        command_timeout = min(remaining - 1.0, attempt_budget)
         args = [
             "-hide_banner",
             "-v",
@@ -527,7 +527,7 @@ async def verify_rtsp_profile_transport(
             "v:0",
             "-count_frames",
             "-read_intervals",
-            f"%+{read_interval:g}",
+            f"%+#{packet_limit}",
             "-show_streams",
             "-show_packets",
             "-show_entries",
@@ -552,7 +552,8 @@ async def verify_rtsp_profile_transport(
                 keyFrameObserved=keyframe if keyframe is not None else result["keyFrameObserved"],
                 reason="probe_timeout",
             )
-            read_interval *= 2
+            packet_limit *= 2
+            attempt_budget *= 2
             continue
         if probe_status != "completed" or returncode != 0:
             result.update(status="failed", reason="probe_failed")
@@ -600,5 +601,6 @@ async def verify_rtsp_profile_transport(
         else:
             result["reason"] = "no_decoded_frame"
         result["status"] = "not_observed"
-        read_interval *= 2
+        packet_limit *= 2
+        attempt_budget *= 2
     return result

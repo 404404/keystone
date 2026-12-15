@@ -2761,8 +2761,17 @@ class AiPortService:
                 old_selected = previous_by_token.get(selected_token) if selected_token else None
                 new_by_token = {item.profile.token: item for item in catalog}
                 new_selected = new_by_token.get(selected_token) if selected_token else None
-                active_profile_invalidated = selected_changed and not self._active_profile_change_is_safe(
-                    cam, old_selected, new_selected
+                # Initial discovery of a saved selection is not a change to an
+                # active reader. The restore transaction still validates it.
+                initial_restore = (
+                    cam.analysis_blocked
+                    and cam.analysis_status == "revalidating"
+                    and old_selected is None
+                )
+                active_profile_invalidated = (
+                    selected_changed
+                    and not initial_restore
+                    and not self._active_profile_change_is_safe(cam, old_selected, new_selected)
                 )
                 if active_profile_invalidated:
                     async with cam.analysis_switch_lock:

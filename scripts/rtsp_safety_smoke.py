@@ -415,7 +415,8 @@ class _RTSPHandler(socketserver.BaseRequestHandler):
                                 fixture.rtp_packets_sent += 1
                                 sequence = (sequence + 1) & 0xFFFF
                             timestamp = (
-                                timestamp + round(interval * 90000)
+                                timestamp + (fixture.timestamp_step if fixture.timestamp_step is not None
+                                             else round(interval * 90000))
                             ) & 0xFFFFFFFF
                             time.sleep(interval)
                     except OSError:
@@ -462,6 +463,7 @@ class _RTSPFixture:
         primary_frame_interval: float | None = None,
         playback_duration: float = 10.0,
         first_frame_delay: float = 0.0,
+        timestamp_step: int | None = None,
     ) -> None:
         self.mode = mode
         self.canary = canary
@@ -476,6 +478,7 @@ class _RTSPFixture:
         self.frame_interval = frame_interval
         self.primary_frame_interval = primary_frame_interval
         self.playback_duration = playback_duration
+        self.timestamp_step = timestamp_step
         self.media_available_at = time.monotonic() + max(0.0, first_frame_delay)
         self.packets = _rtp_packets(nals, codec=codec)
         self.primary_media = self._media(codec, nals)
@@ -1513,6 +1516,26 @@ async def check_profile_restart(state_dir: Path) -> None:
         canary.close()
 
 
+async def _assert_skewed_timestamp_profile(ffmpeg: str, ffprobe: str) -> None:
+    """A slow RTP clock must not prevent bounded, real decoded-frame verification."""
+    canary = _Canary()
+    fixture = _RTSPFixture(
+        "normal", _frame_nals(ffmpeg, size="640x360"), canary,
+        frame_interval=1.0, playback_duration=40.0, timestamp_step=9000,
+    )
+    try:
+        report = await verify_rtsp_profile_transport(
+            ffprobe, ffmpeg, fixture.url, transport="tcp", timeout=12.0,
+        )
+        if (report.get("status") != "playable" or not report.get("decodedFrames")
+                or not report.get("keyFrameObserved") or not report.get("mediaPackets")):
+            raise AssertionError("skewed RTP clock prevented real profile verification")
+        print("RTSP_SKEWED_TIMESTAMPS_OK", flush=True)
+    finally:
+        fixture.close()
+        canary.close()
+
+
 async def main(models_dir: Path | None = None) -> None:
     manifest = verify_profile_media_tools("/usr/bin/ffmpeg", ffprobe_path="/usr/bin/ffprobe")
     if manifest.get("rtsp_redirect_policy") != "reject":
@@ -1520,6 +1543,7 @@ async def main(models_dir: Path | None = None) -> None:
     global _FRAME_NALS
     _FRAME_NALS = _frame_nals("/usr/bin/ffmpeg")
     await _assert_same_source_playable("/usr/bin/ffmpeg", "/usr/bin/ffprobe")
+    await _assert_skewed_timestamp_profile("/usr/bin/ffmpeg", "/usr/bin/ffprobe")
     await _assert_profile_activation(
         "/usr/bin/ffmpeg", "/usr/bin/ffprobe", codec="h264", models_dir=models_dir,
     )
