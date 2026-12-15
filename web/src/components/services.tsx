@@ -26,6 +26,7 @@ import {
 } from "@/components/ui/sheet"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { ServiceId, ServiceView } from "@/lib/derive"
+import { useI18n } from "@/lib/i18n"
 
 export const SERVICE_META: Record<ServiceId, { icon: LucideIcon; blurb: string }> = {
   control: {
@@ -91,12 +92,13 @@ function useIsClamped<T extends HTMLElement>(enabled: boolean) {
  * intact, with a copy button.
  */
 function ErrorNote({ error, label, expanded }: { error: string; label?: string; expanded: boolean }) {
+  const { t } = useI18n()
   const [previewRef, clipped] = useIsClamped<HTMLParagraphElement>(!expanded)
   return (
     <div className="rounded-md bg-danger-soft px-2.5 py-2 text-danger">
       <div className="mb-1 flex items-center justify-between gap-2">
         <p className="min-w-0 truncate text-[11.5px] font-medium" title={label}>
-          {label ?? "Last error"}
+          {t(label ?? "Last error")}
         </p>
         {expanded && <CopyButton text={error} label="Copy error" size="xs" className="h-6 bg-card text-foreground" />}
       </div>
@@ -109,30 +111,32 @@ function ErrorNote({ error, label, expanded }: { error: string; label?: string; 
           {error}
         </p>
       )}
-      {clipped && <p className="mt-1 text-[11.5px] font-medium underline-offset-2 group-hover:underline">View full error</p>}
+      {clipped && <p className="mt-1 text-[11.5px] font-medium underline-offset-2 group-hover:underline">{t("View full error")}</p>}
     </div>
   )
 }
 
 function NoticeNote({ notice, label, expanded }: { notice: string; label?: string; expanded: boolean }) {
+  const { t } = useI18n()
   const [previewRef, clipped] = useIsClamped<HTMLParagraphElement>(!expanded)
   return (
     <div className="rounded-md bg-warning-soft px-2.5 py-2 text-warning">
       <p className="mb-1 min-w-0 truncate text-[11.5px] font-medium" title={label}>
-        {label ?? "Notice"}
+        {t(label ?? "Notice")}
       </p>
       <p
         ref={previewRef}
         className={cn("text-[12px] leading-relaxed [overflow-wrap:anywhere]", !expanded && "line-clamp-3")}
       >
-        {notice}
+        {t(notice)}
       </p>
-      {clipped && <p className="mt-1 text-[11.5px] font-medium underline-offset-2 group-hover:underline">View full note</p>}
+      {clipped && <p className="mt-1 text-[11.5px] font-medium underline-offset-2 group-hover:underline">{t("View full note")}</p>}
     </div>
   )
 }
 
 function ServiceBody({ s, expanded = false }: { s: ServiceView; expanded?: boolean }) {
+  const { t } = useI18n()
   return (
     <>
       {s.headline && (
@@ -143,9 +147,9 @@ function ServiceBody({ s, expanded = false }: { s: ServiceView; expanded?: boole
               s.headlineMono && "font-mono text-base tracking-normal",
             )}
           >
-            {s.headline}
+            {t(s.headline)}
           </span>
-          {s.headlineSub && <span className="shrink-0 truncate text-[13px] text-muted-foreground">{s.headlineSub}</span>}
+          {s.headlineSub && <span className="shrink-0 truncate text-[13px] text-muted-foreground">{t(s.headlineSub)}</span>}
         </p>
       )}
       <ChipList chips={s.chips} />
@@ -159,7 +163,7 @@ function ServiceBody({ s, expanded = false }: { s: ServiceView; expanded?: boole
           {s.stats.map((st) => (
             <div key={st.label} className="min-w-0 bg-card px-2 py-2">
               <p className={cn("truncate text-[15px] font-medium tabular", st.tone && toneText[st.tone])}>{st.value}</p>
-              <p className="truncate text-[11px] text-muted-foreground">{st.label}</p>
+              <p className="truncate text-[11px] text-muted-foreground">{t(st.label)}</p>
             </div>
           ))}
           {s.stats.length !== 4 &&
@@ -172,19 +176,19 @@ function ServiceBody({ s, expanded = false }: { s: ServiceView; expanded?: boole
       {s.progress && (
         <div className="space-y-1.5">
           <div className="flex items-baseline justify-between gap-2 text-[13px]">
-            <span className="text-muted-foreground">{s.progress.label}</span>
+            <span className="text-muted-foreground">{t(s.progress.label)}</span>
             <span className="font-mono text-xs tabular">{s.progress.pct}%</span>
           </div>
           <Progress value={s.progress.pct} className="h-1" />
-          <p className="font-mono text-[11.5px] text-muted-foreground">{s.progress.detail}</p>
+          <p className="font-mono text-[11.5px] text-muted-foreground">{t(s.progress.detail)}</p>
         </div>
       )}
       {s.rows.length > 0 && (
         <dl className="text-[13px]">
           {s.rows.map((r) => (
-            <div key={r.label} className="flex items-baseline justify-between gap-3 py-0.5" title={r.title}>
-              <dt className="shrink-0 text-muted-foreground">{r.label}</dt>
-              <dd className="truncate font-mono text-xs tabular">{r.value}</dd>
+            <div key={r.label} className="flex items-baseline justify-between gap-3 py-0.5" title={r.title ? t(r.title) : undefined}>
+              <dt className="shrink-0 text-muted-foreground">{t(r.label)}</dt>
+              <dd className="truncate font-mono text-xs tabular">{t(r.value)}</dd>
             </div>
           ))}
         </dl>
@@ -200,7 +204,7 @@ function ServiceBody({ s, expanded = false }: { s: ServiceView; expanded?: boole
                   </span>
                 </TooltipTrigger>
                 <TooltipContent>
-                  {p.name} · {p.refs} reference{p.refs === 1 ? "" : "s"}
+                  {p.name} · {t(p.refs === 1 ? "{count} reference" : "{count} references", { count: p.refs })}
                 </TooltipContent>
               </Tooltip>
             ))}
@@ -212,13 +216,13 @@ function ServiceBody({ s, expanded = false }: { s: ServiceView; expanded?: boole
       )}
       {s.rejections && s.rejections.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-xs text-muted-foreground">Rejected</span>
+          <span className="text-xs text-muted-foreground">{t("Rejected")}</span>
           <ChipList chips={s.rejections} />
         </div>
       )}
       {s.disabledHint && (
         <p className="text-[13px] text-muted-foreground">
-          Disabled. Enable with <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11.5px]">{s.disabledHint}</code>
+          {t("Disabled. Enable with")} <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11.5px]">{s.disabledHint}</code>
         </p>
       )}
       {s.notice && <NoticeNote notice={s.notice} label={s.noticeLabel} expanded={expanded} />}
@@ -228,6 +232,7 @@ function ServiceBody({ s, expanded = false }: { s: ServiceView; expanded?: boole
 }
 
 function ServiceCard({ s, onOpen }: { s: ServiceView; onOpen: () => void }) {
+  const { t } = useI18n()
   const Icon = SERVICE_META[s.id].icon
   return (
     <button
@@ -249,15 +254,15 @@ function ServiceCard({ s, onOpen }: { s: ServiceView; onOpen: () => void }) {
           >
             <Icon className="size-4" strokeWidth={1.75} />
           </span>
-          <p className="min-w-0 truncate text-sm font-medium tracking-[-0.01em]">{s.title}</p>
+          <p className="min-w-0 truncate text-sm font-medium tracking-[-0.01em]">{t(s.title)}</p>
         </div>
         <StatusBadge tone={s.tone} pulse={s.tone === "info"}>
-          {s.state}
+          {t(s.state)}
         </StatusBadge>
       </div>
       <ServiceBody s={s} />
       <span className="mt-auto flex items-center gap-1 pt-1 text-xs text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
-        Details <ChevronRight className="size-3 transition-transform group-hover:translate-x-0.5" />
+        {t("Details")} <ChevronRight className="size-3 transition-transform group-hover:translate-x-0.5" />
       </span>
     </button>
   )
@@ -270,10 +275,11 @@ export function Services({
   services: ServiceView[]
   onOpen: (s: ServiceView) => void
 }) {
+  const { t } = useI18n()
   const active = services.filter((s) => s.tone !== "off").length
   return (
     <section id="services" className="scroll-mt-28">
-      <SectionHead title="Services" meta={`${active} of ${services.length} enabled`} />
+      <SectionHead title={t("Services")} meta={t("{active} of {total} enabled", { active, total: services.length })} />
       <div className="grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4">
         {services.map((s) => (
           <ServiceCard key={s.id} s={s} onOpen={() => onOpen(s)} />
@@ -301,6 +307,7 @@ export function ServiceSheet({
   onOpenChange: (open: boolean) => void
 }) {
   const s = service
+  const { t } = useI18n()
   const Icon = s ? SERVICE_META[s.id].icon : null
   return (
     <Sheet open={Boolean(s)} onOpenChange={onOpenChange}>
@@ -312,20 +319,20 @@ export function ServiceSheet({
                 <span className="grid size-8 place-items-center rounded-md border bg-background text-muted-foreground">
                   <Icon className="size-4" strokeWidth={1.75} />
                 </span>
-                <SheetTitle className="text-base tracking-[-0.02em]">{s.title}</SheetTitle>
+                <SheetTitle className="text-base tracking-[-0.02em]">{t(s.title)}</SheetTitle>
                 {s.port && <SoftBadge mono>{s.port}</SoftBadge>}
                 <StatusBadge tone={s.tone} className="mr-8 ml-auto">
-                  {s.state}
+                  {t(s.state)}
                 </StatusBadge>
               </div>
-              <SheetDescription>{SERVICE_META[s.id].blurb}</SheetDescription>
+              <SheetDescription>{t(SERVICE_META[s.id].blurb)}</SheetDescription>
             </SheetHeader>
             <div className="flex-1 space-y-6 overflow-y-auto p-4">
               <div className="space-y-3">
                 <ServiceBody s={s} expanded />
               </div>
               <div>
-                <p className="mb-2 text-[13px] font-medium text-muted-foreground">Raw status</p>
+                <p className="mb-2 text-[13px] font-medium text-muted-foreground">{t("Raw status")}</p>
                 <div className="rounded-lg border bg-card px-3 py-1.5">
                   <KvTree data={(s.raw ?? {}) as Record<string, unknown>} />
                 </div>

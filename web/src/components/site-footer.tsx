@@ -1,4 +1,5 @@
 import { KeystoneMark } from "@/components/site-header"
+import { useI18n } from "@/lib/i18n"
 
 const ENDPOINTS = ["api/status", "api/events", "api/activity", "healthz"]
 const PROJECT_URL = "https://keystone.armstr.ng"
@@ -17,6 +18,7 @@ export function SiteFooter({
   /** Set in demo mode; undefined otherwise. */
   demoLink?: string | null
 }) {
+  const { t } = useI18n()
   const demo = demoLink !== undefined
   const projectHref = demoLink || PROJECT_URL
   const external = !demoLink
@@ -34,27 +36,27 @@ export function SiteFooter({
             >
               {appName}
             </a>
-            {version ? ` ${version}` : ""} · open-source local AI for UniFi Protect ·{" "}
+            {version ? ` ${version}` : ""} · {t("open-source local AI for UniFi Protect")} ·{" "}
             <a href={SUPPORT_URL} target="_blank" rel="noopener noreferrer" className={LINK_CLASS}>
-              Support Keystone
+              {t("Support Keystone")}
             </a>
           </span>
         </div>
         {demo && (
           <p>
-            Demo with sample data; nothing here is a real home.
+            {t("Demo with sample data; nothing here is a real home.")}
             {demoLink && (
               <>
                 {" "}
                 <a href={demoLink} className="font-medium text-foreground underline-offset-4 hover:underline">
-                  Get Keystone →
+                  {t("Get Keystone →")}
                 </a>
               </>
             )}
           </p>
         )}
         {!snapshot && !demo && (
-          <nav aria-label="JSON endpoints" className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-xs">
+          <nav aria-label={t("JSON endpoints")} className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-xs">
             {ENDPOINTS.map((p) => (
               <a key={p} href={p} className="transition-colors hover:text-foreground">
                 /{p}

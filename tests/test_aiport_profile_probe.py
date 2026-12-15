@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from datetime import datetime
 
@@ -345,10 +346,34 @@ def test_ffprobe_parser_keeps_missing_packet_and_decode_evidence_unknown():
     assert observed["keyFrameObserved"] is None
 
 
-async def test_probe_command_returns_bounded_partial_stdout_after_timeout():
-    script = "import sys,time; sys.stdout.write('partial-media-evidence'); sys.stdout.flush(); time.sleep(5)"
+async def test_probe_command_returns_bounded_partial_stdout_after_timeout(tmp_path, monkeypatch):
+    # Start the real child before measuring the probe timeout. Otherwise a slow
+    # Python startup can consume the entire 50 ms before it writes anything.
+    ready = tmp_path / "child-ready"
+    script = (
+        "import pathlib,sys,time; sys.stdout.write('partial-media-evidence'); "
+        "sys.stdout.flush(); pathlib.Path(sys.argv[1]).touch(); time.sleep(5)"
+    )
     from keystone.aiport_profile_probe import _run_probe_command
 
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", script, str(ready),
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, start_new_session=os.name == "posix",
+    )
+    try:
+        async with asyncio.timeout(10):
+            while not ready.exists():
+                await asyncio.sleep(0.01)
+    except BaseException:
+        process.kill()
+        await process.wait()
+        raise
+
+    async def started_process(*_args, **_kwargs):
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", started_process)
     returncode, output, redirected, status = await _run_probe_command(
         sys.executable, ["-c", script], timeout=0.05
     )

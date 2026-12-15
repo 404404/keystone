@@ -44,6 +44,7 @@ jobs:
             codex/c1-r2-profile-probe-reliability
             codex/c1-r3-analyzer-activation
             codex/c1-r4-unified-analysis
+            codex/dashboard-i18n-global-auth
           EXPECTED_REPOSITORY: 404404/keystone
         run: |
           set -euo pipefail
@@ -96,13 +97,16 @@ jobs:
           selected_branch=""
           preview_result=""
           qualification_result=""
+          ci_result=""
           for branch_name in "${branch_names[@]}"; do
             git fetch --no-tags origin "refs/heads/$branch_name:refs/remotes/origin/$branch_name" || continue
             git merge-base --is-ancestor "$source_sha" "refs/remotes/origin/$branch_name" || continue
             if preview_result="$(resolve_run preview preview-linux-amd64-push-v2.yml \
               'Linux AMD64 Preview Push Qualification V2' 448331458 required-result "$branch_name")" \
               && qualification_result="$(resolve_run baseline baseline-push-v2.yml \
-              'Baseline Regression Qualification V2' 448331457 compare "$branch_name")"; then
+              'Baseline Regression Qualification V2' 448331457 compare "$branch_name")" \
+              && ci_result="$(resolve_run ci ci-push-v2.yml \
+              'CI Push Qualification V2' 448331459 dashboard "$branch_name")"; then
               selected_branch="$branch_name"
               break
             fi
@@ -112,6 +116,12 @@ jobs:
           preview_run_id="${preview_result#*$'\t'}"
           qualification_workflow_id="${qualification_result%%$'\t'*}"
           qualification_run_id="${qualification_result#*$'\t'}"
+          ci_run_id="${ci_result#*$'\t'}"
+          for job in 'home-assistant-app (ubuntu-24.04)' 'compose-setup' \
+            'lint-and-test (3.12)' 'lint-and-test (3.13)' 'dashboard' 'aio-image-qualification'; do
+            python scripts/verify_preview_qualification.py require-job \
+              --jobs "$evidence/ci-jobs.json" --required-job "$job" --run-id "$ci_run_id"
+          done
 
           artifact_name="baseline-qualification-$source_sha"
           artifact_download="$evidence/baseline-artifact"
@@ -149,6 +159,7 @@ jobs:
             printf 'Baseline V2 workflow: `%s` (`%s`)\n' \
               '.github/workflows/baseline-push-v2.yml' "$qualification_workflow_id"
             printf 'Baseline V2 run: `%s`\n' "$qualification_run_id"
+            printf 'CI Push V2 run: `%s`\n' "$ci_run_id"
             printf 'Baseline test artifact: `%s`\n' "$artifact_name"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -376,6 +387,10 @@ jobs:
           grep -Fxq 'RTSP_SAFETY_REGRESSION_OK' <<<"$rtsp_output"
           grep -Fq 'RTSP_H264_PROFILE_ACTIVATION_OK ' <<<"$rtsp_output"
           grep -Fq 'RTSP_HEVC_PROFILE_ACTIVATION_OK ' <<<"$rtsp_output"
+          for pair in H264_H264 H264_HEVC HEVC_H264 HEVC_HEVC; do
+            grep -Fxq "RTSP_${pair}_SWITCH_CYCLES_OK" <<<"$rtsp_output"
+          done
+          bash scripts/qualify_profile_restart.sh "$image_ref"
 
           mkdir -p "$RUNNER_TEMP/published-image-qualification"
           docker run --rm --network none --entrypoint cat "$image_ref" \

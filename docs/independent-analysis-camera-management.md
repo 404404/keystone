@@ -2,6 +2,18 @@
 
 This document describes the independent-analysis branch implementation and its qualification limits. It is not a production deployment guide. Changes remain isolated from Keystone's Protect camera URL, recording routes, adoption identity, and Protect channel negotiation.
 
+## Known limits and backlog
+
+Standard 16:9 cameras are the current qualification target. Ultra-wide (including
+32:9) and other nonstandard views may be rejected when source geometry or display
+aspect cannot be verified against the paired stream. Keep those checks in place;
+the Dashboard reports the eligibility reason and the actual active source. A
+paired stream can require substantially more decoding work than a smaller stream.
+
+Specialized cropping, distortion correction, stitching, and region mapping for
+nonstandard views are a separate, lower priority backlog. They require independent
+geometry and event validation before any such profile can be selected.
+
 ## B-group baseline
 
 The read-only B-group report is frozen and its recorded file checksums were verified during collection. Its formal interval contains 361 samples from one standard camera using **Follow Protect paired stream**:

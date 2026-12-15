@@ -365,7 +365,12 @@ jobs:
                   run_check browser-screenshots bash -c '
                     layouts=$(find "$1" -maxdepth 1 -type f -name "settings-*.png" | wc -l)
                     auth=$(find "$1" -maxdepth 1 -type f -name "management-login-error-*.png" | wc -l)
-                    test "$layouts" -eq 5 && test "$auth" -eq 1
+                    simplified=$(find "$1" -maxdepth 1 -type f -name "settings-zh-CN-*.png" | wc -l)
+                    traditional=$(find "$1" -maxdepth 1 -type f -name "settings-zh-TW-*.png" | wc -l)
+                    for locale in en-US zh-CN zh-TW; do
+                      test -s "$1/camera-settings-$locale.png" && test -s "$1/login-$locale.png" || exit 1
+                    done
+                    test "$layouts" -ge 7 && test "$auth" -eq 1 && test "$simplified" -eq 1 && test "$traditional" -eq 1
                   ' bash "$DASHBOARD_SCREENSHOT_DIR"
                 fi
               fi
@@ -399,7 +404,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload synthetic Settings viewport screenshots
+      - name: Upload synthetic Dashboard locale, auth, and responsive screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -506,6 +511,26 @@ jobs:
           grep -Fxq 'RTSP_SAFETY_REGRESSION_OK' <<<"$rtsp_output"
           grep -Fq 'RTSP_H264_PROFILE_ACTIVATION_OK ' <<<"$rtsp_output"
           grep -Fq 'RTSP_HEVC_PROFILE_ACTIVATION_OK ' <<<"$rtsp_output"
+          for pair in H264_H264 H264_HEVC HEVC_H264 HEVC_HEVC; do
+            grep -Fxq "RTSP_${pair}_SWITCH_CYCLES_OK" <<<"$rtsp_output"
+          done
+          bash scripts/qualify_profile_restart.sh "$IMAGE"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Chromium for the real Analyzer browser qualification
+        working-directory: web
+        run: |
+          npm ci
+          npm install --no-save --package-lock=false playwright@1.65.0
+          npx playwright install --with-deps chromium
+
+      - name: Verify browser login and repeated switching against the actual AIO Analyzer
+        env:
+          IMAGE: keystone-aio-qualification:${{ steps.source.outputs.sha }}
+        run: bash scripts/qualify_profile_browser.sh "$IMAGE"
 
       - name: Compare embedded Dashboard with the exact-source bundle artifact
         run: |

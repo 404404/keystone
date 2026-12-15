@@ -3,6 +3,7 @@ import { cn } from "cn"
 
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { Chip, Tone } from "@/lib/derive"
+import { useI18n } from "@/lib/i18n"
 
 export const toneText: Record<Tone | "neutral", string> = {
   ok: "text-success",
@@ -110,12 +111,13 @@ export function SoftBadge({
 }
 
 export function ChipList({ chips, className }: { chips: Chip[]; className?: string }) {
+  const { t } = useI18n()
   if (!chips.length) return null
   return (
     <div className={cn("flex flex-wrap gap-1.5", className)}>
       {chips.map((c) => (
-        <SoftBadge key={c.label} tone={c.tone} title={c.title}>
-          {c.label}
+        <SoftBadge key={c.label} tone={c.tone} title={c.title ? t(c.title) : undefined}>
+          {t(c.label)}
         </SoftBadge>
       ))}
     </div>

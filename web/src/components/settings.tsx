@@ -5,14 +5,9 @@ import { CameraAnalysisSettings, type ProfileApplyResult, type ProfileUpdate } f
 import { SectionHead } from "@/components/services"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet"
+import type { ProfileOperationsController } from "@/hooks/use-profile-operations"
 import type { CameraView } from "@/lib/derive"
+import { dashboardErrorText, safeDashboardErrorCode, useI18n } from "@/lib/i18n"
 import type { AiPortStatus, KeystoneStatus } from "@/lib/types"
 
 type SettingsTab = "cameras" | "defaults" | "runtime" | "diagnostics"
@@ -39,10 +34,11 @@ const TABS: { id: SettingsTab; label: string; icon: typeof Camera }[] = [
 ]
 
 function Stat({ label, value }: { label: string; value: string | number }) {
+  const { t, locale } = useI18n()
   return (
     <div className="min-w-0 rounded-md border bg-background px-3 py-2">
-      <dt className="text-[10px] uppercase tracking-wide text-muted-foreground">{label}</dt>
-      <dd className="mt-1 truncate font-mono text-sm tabular">{value}</dd>
+      <dt className="text-[10px] uppercase tracking-wide text-muted-foreground">{t(label)}</dt>
+      <dd className="mt-1 truncate font-mono text-sm tabular">{typeof value === "string" ? t(value) : new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(value)}</dd>
     </div>
   )
 }
@@ -52,6 +48,7 @@ function GlobalDefaults({ aiport, authenticated, onSave }: {
   authenticated: boolean
   onSave: (value: DefaultsUpdate) => Promise<DefaultsApplyResult | void>
 }) {
+  const { t } = useI18n()
   const defaults = aiport?.analysisDefaults
   const effective = defaults?.effective
   const initialized = useRef(false)
@@ -130,10 +127,10 @@ function GlobalDefaults({ aiport, authenticated, onSave }: {
       setSaved(draftKey)
       const restarted = result?.restartedCameras?.length ?? 0
       setSuccess(restarted
-        ? `Defaults saved. Analyzer readers restarted for ${restarted} camera${restarted === 1 ? "" : "s"}.`
-        : "Defaults saved. No analyzer reader restart was needed.")
+        ? t("Defaults saved. Analyzer readers restarted for {count} cameras.", { count: restarted })
+        : t("Defaults saved. No analyzer reader restart was needed."))
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Global defaults could not be saved.")
+      setError(safeDashboardErrorCode(cause instanceof Error ? cause.message : undefined))
     } finally {
       setBusy(false)
     }
@@ -142,8 +139,8 @@ function GlobalDefaults({ aiport, authenticated, onSave }: {
   return (
     <form onSubmit={(event) => void submit(event)} className="space-y-4 rounded-lg border bg-card p-4">
       <div>
-        <h3 className="text-sm font-semibold">Global analysis defaults</h3>
-        <p className="mt-1 text-xs text-muted-foreground">Blank numeric fields inherit Keystone configuration. Camera overrides remain in effect.</p>
+        <h3 className="text-sm font-semibold">{t("Global analysis defaults")}</h3>
+        <p className="mt-1 text-xs text-muted-foreground">{t("Blank numeric fields inherit Keystone configuration. Camera overrides remain in effect.")}</p>
       </div>
       <dl className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
         <Stat label="Effective analysis FPS" value={effective?.detectFps ?? "Unknown"} />
@@ -154,59 +151,60 @@ function GlobalDefaults({ aiport, authenticated, onSave }: {
       </dl>
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         <label className="space-y-1 text-xs">
-          <span>Analysis FPS</span>
-          <Input type="number" min="0.1" max="30" step="0.1" value={fps} onChange={(event) => setFps(event.target.value)} disabled={!authenticated || busy} placeholder={`Use ${effective?.detectFps ?? "config default"}`} />
+          <span>{t("Analysis FPS")}</span>
+          <Input type="number" min="0.1" max="30" step="0.1" value={fps} onChange={(event) => setFps(event.target.value)} disabled={!authenticated || busy} placeholder={t("Use {value}", { value: effective?.detectFps ?? t("config default") })} />
         </label>
         <label className="space-y-1 text-xs">
-          <span>Analysis max width</span>
-          <Input type="number" min="320" max="7680" step="2" value={width} onChange={(event) => setWidth(event.target.value)} disabled={!authenticated || busy} placeholder={`Use ${effective?.maxWidth ?? "config default"}`} />
+          <span>{t("Analysis max width")}</span>
+          <Input type="number" min="320" max="7680" step="2" value={width} onChange={(event) => setWidth(event.target.value)} disabled={!authenticated || busy} placeholder={t("Use {value}", { value: effective?.maxWidth ?? t("config default") })} />
         </label>
         <label className="space-y-1 text-xs">
-          <span>Snapshot max width</span>
-          <Input type="number" min="0" max="7680" step="2" value={snapshotWidth} onChange={(event) => setSnapshotWidth(event.target.value)} disabled={!authenticated || busy} placeholder={`Use ${effective?.snapshotMaxWidth ?? "config default"}`} />
+          <span>{t("Snapshot max width")}</span>
+          <Input type="number" min="0" max="7680" step="2" value={snapshotWidth} onChange={(event) => setSnapshotWidth(event.target.value)} disabled={!authenticated || busy} placeholder={t("Use {value}", { value: effective?.snapshotMaxWidth ?? t("config default") })} />
         </label>
         <label className="space-y-1 text-xs">
-          <span>Package detection default</span>
+          <span>{t("Package detection default")}</span>
           <select className="h-9 w-full rounded-lg border border-input bg-background px-2" value={packages} onChange={(event) => setPackages(event.target.value)} disabled={!authenticated || busy}>
-            <option value="default">Use Keystone config</option>
-            <option value="enabled" disabled={!aiport?.packageDetection?.enabled}>Enabled where Protect allows</option>
-            <option value="disabled">Disabled</option>
+            <option value="default">{t("Use Keystone config")}</option>
+            <option value="enabled" disabled={!aiport?.packageDetection?.enabled}>{t("Enabled where Protect allows")}</option>
+            <option value="disabled">{t("Disabled")}</option>
           </select>
         </label>
         <label className="space-y-1 text-xs">
-          <span>LPR provider default</span>
+          <span>{t("LPR provider default")}</span>
           <select className="h-9 w-full rounded-lg border border-input bg-background px-2" value={lpr} onChange={(event) => setLpr(event.target.value)} disabled={!authenticated || busy}>
-            <option value="default">Use Keystone config</option>
-            <option value="native" disabled={!aiport?.licensePlateRecognition}>Native LPR</option>
-            <option value="disabled">Disabled</option>
-            <option value="camera_osd" disabled>Camera OSD OCR · experimental, unavailable</option>
-            <option value="external" disabled>External Event · reserved</option>
+            <option value="default">{t("Use Keystone config")}</option>
+            <option value="native" disabled={!aiport?.licensePlateRecognition}>{t("Native LPR")}</option>
+            <option value="disabled">{t("Disabled")}</option>
+            <option value="camera_osd" disabled>{t("Camera OSD OCR · experimental, unavailable")}</option>
+            <option value="external" disabled>{t("External Event · reserved")}</option>
           </select>
         </label>
       </div>
       <div className="space-y-3 border-t pt-4">
         <div>
-          <h4 className="text-sm font-semibold">ONVIF profile refresh</h4>
-          <p className="mt-1 text-xs text-muted-foreground">Periodic refresh compares metadata first; new or changed profiles receive bounded TCP playback verification.</p>
+          <h4 className="text-sm font-semibold">{t("ONVIF profile refresh")}</h4>
+          <p className="mt-1 text-xs text-muted-foreground">{t("Periodic refresh compares metadata first; new or changed profiles receive bounded TCP playback verification.")}</p>
         </div>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={refreshOnStartup} onChange={(event) => setRefreshOnStartup(event.target.checked)} disabled={!authenticated || busy} /> Refresh profiles after pairing/startup</label>
-          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={automaticRefresh} onChange={(event) => setAutomaticRefresh(event.target.checked)} disabled={!authenticated || busy} /> Automatic profile refresh</label>
-          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={revalidateChanged} onChange={(event) => setRevalidateChanged(event.target.checked)} disabled={!authenticated || busy} /> Revalidate changed profiles</label>
-          <label className="space-y-1 text-xs"><span>Refresh interval (seconds)</span><Input type="number" min="60" max="86400" step="60" value={refreshInterval} onChange={(event) => setRefreshInterval(event.target.value)} disabled={!authenticated || busy} /></label>
-          <label className="space-y-1 text-xs"><span>Profile verification timeout (seconds, max 60)</span><Input type="number" min="5" max="60" step="1" value={verificationTimeout} onChange={(event) => setVerificationTimeout(event.target.value)} disabled={!authenticated || busy} /></label>
-          <label className="space-y-1 text-xs"><span>Analyzer activation timeout (seconds, max 60)</span><Input type="number" min="5" max="60" step="1" value={activationTimeout} onChange={(event) => setActivationTimeout(event.target.value)} disabled={!authenticated || busy} /></label>
+          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={refreshOnStartup} onChange={(event) => setRefreshOnStartup(event.target.checked)} disabled={!authenticated || busy} /> {t("Refresh profiles after pairing/startup")}</label>
+          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={automaticRefresh} onChange={(event) => setAutomaticRefresh(event.target.checked)} disabled={!authenticated || busy} /> {t("Automatic profile refresh")}</label>
+          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={revalidateChanged} onChange={(event) => setRevalidateChanged(event.target.checked)} disabled={!authenticated || busy} /> {t("Revalidate changed profiles")}</label>
+          <label className="space-y-1 text-xs"><span>{t("Refresh interval (seconds)")}</span><Input type="number" min="60" max="86400" step="60" value={refreshInterval} onChange={(event) => setRefreshInterval(event.target.value)} disabled={!authenticated || busy} /></label>
+          <label className="space-y-1 text-xs"><span>{t("Profile verification timeout (seconds, max 60)")}</span><Input type="number" min="5" max="60" step="1" value={verificationTimeout} onChange={(event) => setVerificationTimeout(event.target.value)} disabled={!authenticated || busy} /></label>
+          <label className="space-y-1 text-xs"><span>{t("Analyzer activation timeout (seconds, max 60)")}</span><Input type="number" min="5" max="60" step="1" value={activationTimeout} onChange={(event) => setActivationTimeout(event.target.value)} disabled={!authenticated || busy} /></label>
         </div>
       </div>
-      {!authenticated && <p className="text-xs text-muted-foreground">Sign in to edit settings. Runtime status stays read only.</p>}
-      {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+      {!authenticated && <p className="text-xs text-muted-foreground">{t("Sign in to edit settings. Runtime status stays read only.")}</p>}
+      {error && <p role="alert" className="text-xs text-destructive">{dashboardErrorText(t, error)}</p>}
       {success && <p role="status" className="text-xs text-emerald-700 dark:text-emerald-400">{success}</p>}
-      <Button type="submit" size="sm" disabled={!authenticated || busy || !dirty}>{busy ? "Applying…" : "Apply defaults"}</Button>
+      <Button type="submit" size="sm" disabled={!authenticated || busy || !dirty}>{busy ? t("Applying…") : t("Apply defaults")}</Button>
     </form>
   )
 }
 
 function ModelsRuntime({ status }: { status: KeystoneStatus }) {
+  const { t } = useI18n()
   const ap = status.aiport
   const detector = ap?.objectDetector
   const packageModel = ap?.packageDetector ?? ap?.packageDetection
@@ -214,7 +212,7 @@ function ModelsRuntime({ status }: { status: KeystoneStatus }) {
   return (
     <div className="grid gap-3 lg:grid-cols-2">
       <article className="space-y-3 rounded-lg border bg-card p-4">
-        <h3 className="flex items-center gap-2 text-sm font-semibold"><Cpu className="size-4" /> Object detector</h3>
+        <h3 className="flex items-center gap-2 text-sm font-semibold"><Cpu className="size-4" /> {t("Object detector")}</h3>
         <dl className="grid grid-cols-2 gap-2">
           <Stat label="State" value={detector?.state ?? "Unknown"} />
           <Stat label="Provider" value={detector?.provider ?? ap?.detectorProvider ?? "Unknown"} />
@@ -225,7 +223,7 @@ function ModelsRuntime({ status }: { status: KeystoneStatus }) {
         </dl>
       </article>
       <article className="space-y-3 rounded-lg border bg-card p-4">
-        <h3 className="flex items-center gap-2 text-sm font-semibold"><Settings2 className="size-4" /> Package detector</h3>
+        <h3 className="flex items-center gap-2 text-sm font-semibold"><Settings2 className="size-4" /> {t("Package detector")}</h3>
         <dl className="grid grid-cols-2 gap-2">
           <Stat label="Feature enabled" value={packageModel?.enabled == null ? "Unknown" : packageModel.enabled ? "Yes" : "No"} />
           <Stat label="Model state" value={String(packageModel?.state ?? (packageModel?.ready == null ? "Unknown" : packageModel.ready ? "Ready" : "Not ready"))} />
@@ -233,10 +231,10 @@ function ModelsRuntime({ status }: { status: KeystoneStatus }) {
           <Stat label="Successful scans since start" value={packageModel?.scansRun ?? "Unknown"} />
           <Stat label="Configured scan interval" value={packageModel?.scanIntervalSeconds == null ? "Unknown" : `${packageModel.scanIntervalSeconds}s`} />
         </dl>
-        <p className="text-xs text-muted-foreground">D-FINE stays lazy loaded and runs only when package detection is enabled by Protect and due for a scan.</p>
+        <p className="text-xs text-muted-foreground">{t("D-FINE stays lazy loaded and runs only when package detection is enabled by Protect and due for a scan.")}</p>
       </article>
       <article className="space-y-3 rounded-lg border bg-card p-4">
-        <h3 className="flex items-center gap-2 text-sm font-semibold"><ShieldCheck className="size-4" /> LPR and OSD OCR</h3>
+        <h3 className="flex items-center gap-2 text-sm font-semibold"><ShieldCheck className="size-4" /> {t("LPR and OSD OCR")}</h3>
         <dl className="grid grid-cols-2 gap-2">
           <Stat label="Native LPR" value={ap?.licensePlateRecognition == null ? "Unknown" : ap.licensePlateRecognition ? "Advertised" : "Unavailable"} />
           <Stat label="LPR model state" value={lpr?.state ?? (lpr?.ready == null ? "Unknown" : lpr.ready ? "Ready" : "Not ready")} />
@@ -248,10 +246,10 @@ function ModelsRuntime({ status }: { status: KeystoneStatus }) {
           <Stat label="Last inference" value={lpr?.lastInferMs == null ? "Unknown" : `${lpr.lastInferMs} ms`} />
           <Stat label="Plates recognized" value={lpr?.platesRecognized ?? "Unknown"} />
         </dl>
-        <p className="text-xs text-muted-foreground">Camera OSD OCR remains unavailable and disabled. The bundled CCT alphabet lacks Chinese provincial prefix characters, so it is not suitable for Chinese plate OCR.</p>
+        <p className="text-xs text-muted-foreground">{t("Camera OSD OCR remains unavailable and disabled. The bundled CCT alphabet lacks Chinese provincial prefix characters, so it is not suitable for Chinese plate OCR.")}</p>
       </article>
       <article className="space-y-3 rounded-lg border bg-card p-4">
-        <h3 className="flex items-center gap-2 text-sm font-semibold"><Cpu className="size-4" /> Decoder and inference runtime</h3>
+        <h3 className="flex items-center gap-2 text-sm font-semibold"><Cpu className="size-4" /> {t("Decoder and inference runtime")}</h3>
         <dl className="grid grid-cols-2 gap-2">
           <Stat label="Hardware acceleration" value={status.acceleration?.label ?? "Unknown"} />
           <Stat label="Video decode" value={status.acceleration?.ffmpegHwaccel ?? "Unknown"} />
@@ -264,7 +262,8 @@ function ModelsRuntime({ status }: { status: KeystoneStatus }) {
 }
 
 function Diagnostics({ cameras }: { cameras: CameraView[] }) {
-  if (!cameras.length) return <p className="rounded-lg border bg-card p-4 text-sm text-muted-foreground">No paired camera diagnostics are available.</p>
+  const { t } = useI18n()
+  if (!cameras.length) return <p className="rounded-lg border bg-card p-4 text-sm text-muted-foreground">{t("No paired camera diagnostics are available.")}</p>
   return (
     <div className="grid gap-3">
       {cameras.map((camera) => {
@@ -289,7 +288,7 @@ function Diagnostics({ cameras }: { cameras: CameraView[] }) {
               <Stat label="Last reader exit" value={a?.readerLastExitSource ?? "Unknown"} />
               <Stat label="Reconnect to first frame" value={a?.readerLastReconnectDurationMs == null ? "Unknown" : `${a.readerLastReconnectDurationMs}ms`} />
               <Stat label="Current recovery wait" value={a?.readerRecoveryWaitSeconds == null ? "None" : `${a.readerRecoveryWaitSeconds}s`} />
-              <Stat label="Last reader failure" value={a?.readerLastFailure ?? "None"} />
+              <Stat label="Last reader failure" value={a?.readerLastFailure ? dashboardErrorText(t, safeDashboardErrorCode(a.readerLastFailure)) : "None"} />
               <Stat label="Failed switches" value={a?.fallbackCount ?? "Unknown"} />
               <Stat label="Last frame age" value={a?.readerLastFrameAgeSeconds == null ? "Unknown" : `${a.readerLastFrameAgeSeconds}s`} />
               <Stat label="Relay video tag age" value={a?.readerSourceVideoTagAgeSeconds == null ? "Not observable" : `${a.readerSourceVideoTagAgeSeconds}s`} />
@@ -305,9 +304,9 @@ function Diagnostics({ cameras }: { cameras: CameraView[] }) {
               <Stat label="LPR scans · failures" value={`${a?.lprInferenceCount ?? "—"} · ${a?.lprInferenceFailures ?? "—"}`} />
               <Stat label="LPR P50 / P95" value={`${a?.lprInferenceP50Ms ?? "—"} / ${a?.lprInferenceP95Ms ?? "—"} ms`} />
             </dl>
-            <p className="text-xs text-muted-foreground">Reader restarts counts Reader generations, including normal process exits; use exit source and initiator to distinguish supervisor cleanup from process exit.</p>
-            {a?.failure && <p className="text-xs text-destructive">Failure: {a.failure}</p>}
-            {a?.switchFailure && <p className="text-xs text-destructive">Last switch: {a.switchFailure}</p>}
+            <p className="text-xs text-muted-foreground">{t("Reader restarts counts Reader generations, including normal process exits; use exit source and initiator to distinguish supervisor cleanup from process exit.")}</p>
+            {a?.failure && <p className="text-xs text-destructive">{t("Failure:")} {dashboardErrorText(t, safeDashboardErrorCode(a.failure))}</p>}
+            {a?.switchFailure && <p className="text-xs text-destructive">{t("Last switch:")} {dashboardErrorText(t, safeDashboardErrorCode(a.switchFailure))}</p>}
           </article>
         )
       })}
@@ -315,79 +314,18 @@ function Diagnostics({ cameras }: { cameras: CameraView[] }) {
   )
 }
 
-export function ManagementLoginDialog({ open, onOpenChange, configured, authenticated, onLogin, onLogout, error }: {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  configured: boolean
-  authenticated: boolean
-  onLogin: (password: string) => Promise<void>
-  onLogout: () => Promise<void>
-  error: string
-}) {
-  const [password, setPassword] = useState("")
-  const [busy, setBusy] = useState(false)
-
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (!password || busy) return
-    setBusy(true)
-    try {
-      await onLogin(password)
-      setPassword("")
-      onOpenChange(false)
-    } catch {
-      // The parent displays the generic, non-secret authentication error.
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="w-full sm:max-w-md">
-        <SheetHeader>
-          <SheetTitle>Dashboard management</SheetTitle>
-          <SheetDescription>Configuration changes require HTTPS, a signed-in session, same-origin requests and CSRF validation.</SheetDescription>
-        </SheetHeader>
-        <div className="space-y-4 px-4 pb-4">
-          {authenticated ? (
-            <>
-              <p className="text-sm text-muted-foreground">You are signed in. The session expires after eight hours.</p>
-              <Button type="button" variant="outline" onClick={() => void onLogout()}>Sign out</Button>
-            </>
-          ) : configured ? (
-            <form className="space-y-3" onSubmit={(event) => void submit(event)}>
-              <label className="block space-y-1 text-sm">
-                <span>Management password</span>
-                <Input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} />
-              </label>
-              {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
-              <Button type="submit" disabled={!password || busy}>{busy ? "Signing in…" : "Sign in"}</Button>
-            </form>
-          ) : (
-            <p className="text-sm text-muted-foreground">Management is disabled until WEB_MANAGEMENT_PASSWORD is configured.</p>
-          )}
-        </div>
-      </SheetContent>
-    </Sheet>
-  )
-}
-
-export function Settings({ status, cameras, refreshProfiles, updateProfile, updateDefaults, authenticated, managementConfigured, managementError, onLogin, onLogout }: {
+export function Settings({ status, cameras, refreshProfiles, updateProfile, updateDefaults, authenticated, profileOperations }: {
   status: KeystoneStatus
   cameras: CameraView[]
   refreshProfiles?: (deviceId: string) => Promise<void>
   updateProfile?: (request: ProfileUpdate) => Promise<ProfileApplyResult | void>
   updateDefaults?: (request: DefaultsUpdate) => Promise<DefaultsApplyResult | void>
   authenticated: boolean
-  managementConfigured: boolean
-  managementError: string
-  onLogin: (password: string) => Promise<void>
-  onLogout: () => Promise<void>
+  profileOperations: ProfileOperationsController
 }) {
+  const { t } = useI18n()
   const [tab, setTab] = useState<SettingsTab>("cameras")
   const [cameraId, setCameraId] = useState(cameras[0]?.id ?? "")
-  const [loginOpen, setLoginOpen] = useState(false)
   const selectedCamera = cameras.find((camera) => camera.id === cameraId) ?? cameras[0]
   const configuredDefaults = status.aiport?.analysisDefaults?.effective
   const selected = TABS.find((item) => item.id === tab) ?? TABS[0]
@@ -395,15 +333,12 @@ export function Settings({ status, cameras, refreshProfiles, updateProfile, upda
   return (
     <section id="settings" className="scroll-mt-20 space-y-5">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <SectionHead title="Settings" meta={authenticated ? "Management session active" : "Read only until sign in"} />
-        <Button type="button" variant={authenticated ? "outline" : "default"} size="sm" onClick={() => setLoginOpen(true)}>
-          {authenticated ? "Management session" : "Sign in to manage"}
-        </Button>
+        <SectionHead title={t("Settings")} meta={authenticated ? t("Management session active") : t("Read only until sign in")} />
       </div>
-      <div role="tablist" aria-label="Settings categories" className="flex gap-1 overflow-x-auto rounded-lg border bg-muted/30 p-1">
+      <div role="tablist" aria-label={t("Settings categories")} className="flex gap-1 overflow-x-auto rounded-lg border bg-muted/30 p-1">
         {TABS.map(({ id, label, icon: Icon }) => (
           <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => setTab(id)} className={`inline-flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-xs font-medium ${tab === id ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}>
-            <Icon className="size-3.5" />{label}
+            <Icon className="size-3.5" />{t(label)}
           </button>
         ))}
       </div>
@@ -412,21 +347,23 @@ export function Settings({ status, cameras, refreshProfiles, updateProfile, upda
           {cameras.length ? (
             <>
               <label className="block max-w-lg space-y-1 text-xs">
-                <span>Camera</span>
+                <span>{t("Camera")}</span>
                 <select className="h-9 w-full rounded-lg border border-input bg-background px-2" value={selectedCamera?.id ?? ""} onChange={(event) => setCameraId(event.target.value)}>
                   {cameras.map((camera) => <option key={camera.id} value={camera.id}>{camera.name} · {camera.id}</option>)}
                 </select>
               </label>
-              {selectedCamera && <CameraAnalysisSettings key={selectedCamera.id} camera={selectedCamera} refresh={refreshProfiles} updateProfile={updateProfile} authenticated={authenticated} globalDefaults={configuredDefaults} />}
+              {selectedCamera && <CameraAnalysisSettings key={selectedCamera.id} camera={selectedCamera} refresh={refreshProfiles} updateProfile={updateProfile} authenticated={authenticated} globalDefaults={configuredDefaults}
+                operation={profileOperations.operations[selectedCamera.id]}
+                retryOperation={() => profileOperations.retry(selectedCamera.id)}
+                dismissOperation={() => void profileOperations.dismiss(selectedCamera.id)} />}
             </>
-          ) : <p className="rounded-lg border bg-card p-4 text-sm text-muted-foreground">No paired cameras are available for configuration.</p>}
+          ) : <p className="rounded-lg border bg-card p-4 text-sm text-muted-foreground">{t("No paired cameras are available for configuration.")}</p>}
         </div>
       )}
-      {tab === "defaults" && <GlobalDefaults aiport={status.aiport} authenticated={authenticated} onSave={async (value) => { if (!updateDefaults) throw new Error("Global defaults are unavailable."); return await updateDefaults(value) }} />}
+      {tab === "defaults" && <GlobalDefaults aiport={status.aiport} authenticated={authenticated} onSave={async (value) => { if (!updateDefaults) throw new Error(t("Global defaults are unavailable.")); return await updateDefaults(value) }} />}
       {tab === "runtime" && <ModelsRuntime status={status} />}
       {tab === "diagnostics" && <Diagnostics cameras={cameras} />}
-      <ManagementLoginDialog open={loginOpen} onOpenChange={setLoginOpen} configured={managementConfigured} authenticated={authenticated} onLogin={onLogin} onLogout={onLogout} error={managementError} />
-      <span className="sr-only" aria-live="polite">{selected.label} settings</span>
+      <span className="sr-only" aria-live="polite">{t(selected.label)} {t("settings")}</span>
     </section>
   )
 }

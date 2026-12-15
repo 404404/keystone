@@ -619,6 +619,87 @@ async def test_onvif_profile_refresh_accepts_only_json_camera_id() -> None:
     assert refreshed == ["CAM1", "rtsp://user:fixture@192.0.2.10/main"]
 
 
+async def test_analysis_operation_get_uses_secure_session_without_write_csrf() -> None:
+    app = create_status_app(
+        lambda: {},
+        list,
+        analysis_profile_operation_status=lambda operation_id: (
+            {"status": "running", "progress": "starting"}
+            if operation_id == "0123456789abcdef0123456789abcdef"
+            else None
+        ),
+        management_password="fixture-dashboard-password",
+        management_trusted_proxies=["127.0.0.1/32"],
+    )
+    async with TestClient(TestServer(app)) as client:
+        secure_headers = {"X-Forwarded-Proto": "https", "Sec-Fetch-Site": "same-origin"}
+        path = "/api/analysis/profile/operations/0123456789abcdef0123456789abcdef"
+
+        unauthenticated = await client.get(path, headers=secure_headers)
+        assert unauthenticated.status == 401
+
+        origin = f"https://{client.make_url('/').raw_authority}"
+        login = await client.post(
+            "/api/management/session",
+            json={"password": "fixture-dashboard-password"},
+            headers={"Origin": origin, "X-Forwarded-Proto": "https"},
+        )
+        assert login.status == 200
+        session_cookies = {"keystone_management": login.cookies["keystone_management"].value}
+
+        # Real same-origin browser GETs commonly omit Origin and never send a
+        # write CSRF token. Fetch Metadata plus the live secure session suffice.
+        status = await client.get(path, headers=secure_headers, cookies=session_cookies)
+        assert status.status == 200
+        assert status.headers["Cache-Control"] == "no-store"
+        assert await status.json() == {"status": "running", "progress": "starting"}
+
+        cross_site = await client.get(
+            path,
+            headers={"X-Forwarded-Proto": "https", "Sec-Fetch-Site": "cross-site"},
+            cookies=session_cookies,
+        )
+        assert cross_site.status == 403
+
+        cross_origin = await client.get(
+            path,
+            headers={
+                **secure_headers,
+                "Origin": "https://attacker.invalid",
+            },
+            cookies=session_cookies,
+        )
+        assert cross_origin.status == 403
+
+        inconsistent_fetch_metadata = await client.get(
+            path,
+            headers={
+                **secure_headers,
+                "Origin": origin,
+                "Sec-Fetch-Site": "cross-site",
+            },
+            cookies=session_cookies,
+        )
+        assert inconsistent_fetch_metadata.status == 403
+
+        missing_origin_metadata = await client.get(
+            path,
+            headers={"X-Forwarded-Proto": "https"},
+            cookies=session_cookies,
+        )
+        assert missing_origin_metadata.status == 403
+
+        foreign_referer = await client.get(
+            path,
+            headers={
+                "X-Forwarded-Proto": "https",
+                "Referer": "https://attacker.invalid/dashboard",
+            },
+            cookies=session_cookies,
+        )
+        assert foreign_referer.status == 403
+
+
 async def test_analysis_defaults_update_requires_management_session_csrf_and_strict_body() -> None:
     updates: list[dict[str, Any]] = []
 

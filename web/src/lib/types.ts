@@ -435,6 +435,23 @@ export interface AnalysisStreamStatus {
   analysisFpsWindowSeconds?: number
   analysisFpsWindowSampleCount?: number
   analysisFpsWindowSpanSeconds?: number
+  analysisConsumerFpsObserved?: number | null
+  analysisConsumerFpsWindowSeconds?: number
+  analysisConsumerFpsWindowSampleCount?: number
+  analysisConsumerFpsWindowSpanSeconds?: number
+  analysisConsumerProcessingLastMs?: number | null
+  analysisConsumerQueueWaitP50Ms?: number | null
+  analysisConsumerQueueWaitP95Ms?: number | null
+  analysisConsumerProcessingP50Ms?: number | null
+  analysisConsumerProcessingP95Ms?: number | null
+  analysisFramesReceived?: number
+  analysisFramesQueued?: number
+  analysisFramesDequeued?: number
+  analysisFramesInFlight?: number
+  analysisFramesCompleted?: number
+  analysisFramesDropped?: number
+  analysisFramesDroppedByReason?: Record<string, number>
+  analysisQueueDepth?: number
   analysisFpsDegradedThreshold?: number
   analysisFrameStaleThresholdSeconds?: number
   inferenceFpsObserved?: number | null
@@ -472,6 +489,8 @@ export interface AnalysisStreamStatus {
   eventCount?: number
   streamMismatch?: boolean | null
   streamMismatchFields?: Record<string, boolean> | null
+  streamStructuralMismatch?: boolean | null
+  streamAdvisoryFields?: Record<string, boolean> | null
 }
 
 export interface OnvifProfileDiscovery {

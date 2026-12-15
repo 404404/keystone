@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { AlertTriangle, Cpu, Monitor, Moon, Pause, Play, RefreshCw, Sun } from "lucide-react"
+import { AlertTriangle, Cpu, Languages, LogIn, Menu, Monitor, Moon, Pause, Play, RefreshCw, Sun, UserRound } from "lucide-react"
 import { cn } from "cn"
 
 import { SoftBadge, StatusDot } from "@/components/status"
@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
@@ -21,6 +22,8 @@ import { POLL_INTERVAL_MS } from "@/hooks/use-keystone-data"
 import type { ThemePreference } from "@/hooks/use-theme"
 import type { AccelView } from "@/lib/derive"
 import { fmtClock } from "@/lib/format"
+import { supportedLocales, useI18n } from "@/lib/i18n"
+import { ManagementLoginDialog } from "@/components/management-login-dialog"
 
 /**
  * Keystone's mark: an archway of three stones, the blue one at the crown the
@@ -60,6 +63,7 @@ function LiveToggle({
   setLive: (v: boolean) => void
   lastUpdated: number | null
 }) {
+  const { t, locale } = useI18n()
   const copy = CONNECTION_COPY[connection]
   if (connection === "snapshot") {
     return (
@@ -67,10 +71,10 @@ function LiveToggle({
         <TooltipTrigger asChild>
           <span className="inline-flex h-7 items-center gap-2 rounded-md border px-2.5 text-xs font-medium text-muted-foreground">
             <StatusDot tone="off" />
-            Snapshot
+            {t("Snapshot")}
           </span>
         </TooltipTrigger>
-        <TooltipContent>Static export. Open the served dashboard for live data.</TooltipContent>
+        <TooltipContent>{t("Static export. Open the served dashboard for live data.")}</TooltipContent>
       </Tooltip>
     )
   }
@@ -83,10 +87,11 @@ function LiveToggle({
           size="sm"
           onClick={() => setLive(!live)}
           aria-pressed={live}
+          aria-label={t(copy.label)}
           className="gap-2 font-medium tabular"
         >
           <StatusDot tone={copy.tone} pulse={connection === "live" || connection === "demo"} />
-          {copy.label}
+          <span className="hidden sm:inline">{t(copy.label)}</span>
           {live ? (
             <Pause className="size-3 text-muted-foreground" />
           ) : (
@@ -96,17 +101,18 @@ function LiveToggle({
       </TooltipTrigger>
       <TooltipContent>
         {connection === "demo"
-          ? "Sample data, animated in your browser · click to pause"
+          ? t("Sample data, animated in your browser · click to pause")
           : live
-            ? `Refreshing every ${secs}s · click to pause`
-            : "Paused · click to resume"}
-        {lastUpdated && connection !== "demo" ? ` · updated ${fmtClock(lastUpdated)}` : ""}
+            ? t("Refreshing every {seconds}s · click to pause", { seconds: secs })
+            : t("Paused · click to resume")}
+        {lastUpdated && connection !== "demo" ? ` · ${t("updated {time}", { time: fmtClock(lastUpdated, locale) })}` : ""}
       </TooltipContent>
     </Tooltip>
   )
 }
 
 function AccelerationPopover({ accel }: { accel: AccelView }) {
+  const { t } = useI18n()
   return (
     <Popover>
       <PopoverTrigger asChild>
@@ -123,14 +129,14 @@ function AccelerationPopover({ accel }: { accel: AccelView }) {
           ) : (
             <Cpu className="size-3.5" strokeWidth={1.75} />
           )}
-          {accel.label}
+          {t(accel.label)}
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" className="max-h-[var(--radix-popover-content-available-height)] w-80 overflow-y-auto p-0">
         <div className="flex items-start justify-between gap-3 border-b px-4 py-3">
           <div>
-            <p className="text-sm font-medium tracking-tight">Inference acceleration</p>
-            <p className="font-mono text-xs text-muted-foreground">{accel.detail}</p>
+            <p className="text-sm font-medium tracking-tight">{t("Inference acceleration")}</p>
+            <p className="font-mono text-xs text-muted-foreground">{t(accel.detail)}</p>
           </div>
           {accel.precision && <SoftBadge mono>{accel.precision}</SoftBadge>}
         </div>
@@ -141,20 +147,20 @@ function AccelerationPopover({ accel }: { accel: AccelView }) {
               accel.warning ? "bg-warning-soft text-warning" : "bg-muted text-muted-foreground",
             )}
           >
-            {accel.warning ?? accel.note}
+            {t(accel.warning ?? accel.note ?? "")}
           </p>
         )}
         {(accel.devices.length > 0 || accel.videoDecode) && (
           <dl className="space-y-2 border-b px-4 py-3 text-xs">
             {accel.devices.length > 0 && (
               <div>
-                <dt className="font-medium">Detected hardware</dt>
+                <dt className="font-medium">{t("Detected hardware")}</dt>
                 <dd className="text-muted-foreground">{accel.devices.join(", ")}</dd>
               </div>
             )}
             {accel.videoDecode && (
               <div>
-                <dt className="font-medium">Video decode</dt>
+                <dt className="font-medium">{t("Video decode")}</dt>
                 <dd className="text-muted-foreground">{accel.videoDecode}</dd>
               </div>
             )}
@@ -176,22 +182,22 @@ function AccelerationPopover({ accel }: { accel: AccelView }) {
           </ul>
         ) : (
           <p className="px-4 py-3 text-sm text-muted-foreground">
-            This runtime doesn’t report per-model execution providers.
+            {t("This runtime doesn’t report per-model execution providers.")}
           </p>
         )}
         {accel.fallbacks.length > 0 && (
-          <ul aria-label="CPU fallbacks" className="space-y-2 border-t px-4 py-3 text-xs">
+          <ul aria-label={t("CPU fallbacks")} className="space-y-2 border-t px-4 py-3 text-xs">
             {accel.fallbacks.map(({ model, requestedProvider, reason }) => (
               <li key={model} className="break-words">
-                <p className="font-medium">{model} <SoftBadge tone="warn">CPU fallback</SoftBadge></p>
-                <p className="mt-1 text-muted-foreground">{requestedProvider}. {reason}</p>
+                <p className="font-medium">{model} <SoftBadge tone="warn">{t("CPU fallback")}</SoftBadge></p>
+                <p className="mt-1 text-muted-foreground">{requestedProvider}. {t(reason)}</p>
               </li>
             ))}
           </ul>
         )}
         {!!accel.diagnostics?.length && (
-          <ul aria-label="Acceleration diagnostics" className="space-y-2 border-t px-4 py-3 text-xs leading-relaxed text-warning">
-            {accel.diagnostics.map((hint) => <li key={hint}>{hint}</li>)}
+          <ul aria-label={t("Acceleration diagnostics")} className="space-y-2 border-t px-4 py-3 text-xs leading-relaxed text-warning">
+            {accel.diagnostics.map((hint) => <li key={hint}>{t(hint)}</li>)}
           </ul>
         )}
       </PopoverContent>
@@ -206,27 +212,49 @@ function ThemeMenu({
   preference: ThemePreference
   setPreference: (p: ThemePreference) => void
 }) {
+  const { t } = useI18n()
   const Icon = preference === "dark" ? Moon : preference === "light" ? Sun : Monitor
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="icon-sm" aria-label="Theme">
+        <Button variant="ghost" size="icon-sm" aria-label={t("Theme")}>
           <Icon className="size-4" strokeWidth={1.75} />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-40">
-        <DropdownMenuLabel>Appearance</DropdownMenuLabel>
+        <DropdownMenuLabel>{t("Appearance")}</DropdownMenuLabel>
         <DropdownMenuSeparator />
         <DropdownMenuRadioGroup value={preference} onValueChange={(v) => setPreference(v as ThemePreference)}>
           <DropdownMenuRadioItem value="system">
-            <Monitor strokeWidth={1.75} /> System
+            <Monitor strokeWidth={1.75} /> {t("System")}
           </DropdownMenuRadioItem>
           <DropdownMenuRadioItem value="light">
-            <Sun strokeWidth={1.75} /> Light
+            <Sun strokeWidth={1.75} /> {t("Light")}
           </DropdownMenuRadioItem>
           <DropdownMenuRadioItem value="dark">
-            <Moon strokeWidth={1.75} /> Dark
+            <Moon strokeWidth={1.75} /> {t("Dark")}
           </DropdownMenuRadioItem>
+        </DropdownMenuRadioGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
+}
+
+function LanguageMenu() {
+  const { locale, setLocale, t } = useI18n()
+  const short = locale === "en-US" ? "EN" : locale === "zh-CN" ? "简" : "繁"
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="ghost" size="sm" aria-label={t("Language")} title={t("Language")} className="gap-1 px-2">
+          <Languages className="size-4" /> <span className="text-xs">{short}</span>
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-40">
+        <DropdownMenuLabel>{t("Language")}</DropdownMenuLabel>
+        <DropdownMenuSeparator />
+        <DropdownMenuRadioGroup value={locale} onValueChange={(value) => setLocale(value as typeof locale)}>
+          {supportedLocales.map(({ id, label }) => <DropdownMenuRadioItem key={id} value={id}>{label}</DropdownMenuRadioItem>)}
         </DropdownMenuRadioGroup>
       </DropdownMenuContent>
     </DropdownMenu>
@@ -273,9 +301,10 @@ function useActiveSection(ids: string[]): string | null {
 }
 
 function SectionNav({ sections }: { sections: NavSection[] }) {
+  const { t, locale } = useI18n()
   const active = useActiveSection(sections.map((s) => s.id))
   return (
-    <nav aria-label="Sections" className="ml-4 hidden h-full items-stretch md:flex">
+    <nav aria-label={t("Sections")} className="ml-4 hidden h-full items-stretch xl:flex">
       {sections.map((s) => (
         <a
           key={s.id}
@@ -290,11 +319,29 @@ function SectionNav({ sections }: { sections: NavSection[] }) {
           {s.label}
           {s.tone && s.tone !== "ok" && <StatusDot tone={s.tone} />}
           {s.count != null && s.count > 0 && (
-            <span className="font-mono text-[11px] text-muted-foreground tabular">{s.count}</span>
+            <span className="font-mono text-[11px] text-muted-foreground tabular">{s.count.toLocaleString(locale)}</span>
           )}
         </a>
       ))}
     </nav>
+  )
+}
+
+function CompactSectionNav({ sections }: { sections: NavSection[] }) {
+  const { t } = useI18n()
+  return (
+    <div className="xl:hidden">
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button variant="ghost" size="icon-sm" aria-label={t("Sections")}><Menu className="size-4" /></Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start">
+          {sections.map((section) => (
+            <DropdownMenuItem key={section.id} asChild><a href={`#${section.id}`}>{section.label}</a></DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
   )
 }
 
@@ -309,6 +356,11 @@ export function SiteHeader({
   refresh,
   theme,
   setTheme,
+  managementConfigured,
+  managementAuthenticated,
+  managementError,
+  onLogin,
+  onLogout,
   sections,
 }: {
   appName: string
@@ -321,33 +373,64 @@ export function SiteHeader({
   refresh: () => void
   theme: ThemePreference
   setTheme: (p: ThemePreference) => void
+  managementConfigured: boolean
+  managementAuthenticated: boolean
+  managementError: string
+  onLogin: (password: string) => Promise<void>
+  onLogout: () => Promise<void>
   sections: NavSection[]
 }) {
+  const { t } = useI18n()
+  const [loginOpen, setLoginOpen] = useState(false)
+  const managementLabel = managementAuthenticated ? t("Management session") : t("Login")
   return (
     <header className="sticky top-0 z-40 border-b bg-background/85 backdrop-blur-md backdrop-saturate-150">
-      <div className="mx-auto flex h-14 max-w-[1200px] items-center gap-3 px-4 sm:px-6">
-        <a href="#top" className="flex items-center gap-2.5 rounded-md outline-offset-4">
+      <div className="mx-auto flex h-14 max-w-[1200px] items-center gap-2 px-3 sm:gap-3 sm:px-6">
+        <a href="#top" className="flex min-w-0 items-center gap-2.5 rounded-md outline-offset-4">
           <KeystoneMark />
-          <span className="text-[15px] font-semibold tracking-[-0.03em]">{appName}</span>
+          <span className="truncate text-[15px] font-semibold tracking-[-0.03em]">{appName}</span>
         </a>
         <SoftBadge mono className="hidden sm:inline-flex">
           v{version}
         </SoftBadge>
         <SectionNav sections={sections} />
-        <div className="ml-auto flex items-center gap-1.5">
+        <CompactSectionNav sections={sections} />
+        <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
           <div className="hidden md:block">
             <AccelerationPopover accel={accel} />
           </div>
           <Separator orientation="vertical" className="mx-1 hidden h-5 md:block" />
           {connection === "reconnecting" && (
-            <Button variant="ghost" size="icon-sm" onClick={refresh} aria-label="Retry now">
+            <Button variant="ghost" size="icon-sm" onClick={refresh} aria-label={t("Retry now")}>
               <RefreshCw className="size-3.5" />
             </Button>
           )}
           <LiveToggle connection={connection} live={live} setLive={setLive} lastUpdated={lastUpdated} />
+          <LanguageMenu />
           <ThemeMenu preference={theme} setPreference={setTheme} />
+          <Button
+            variant={managementAuthenticated ? "outline" : "default"}
+            size="sm"
+            disabled={!managementConfigured}
+            aria-label={managementLabel}
+            title={managementLabel}
+            onClick={() => setLoginOpen(true)}
+            className="gap-1.5 px-2 sm:px-3"
+          >
+            {managementAuthenticated ? <UserRound className="size-3.5" /> : <LogIn className="size-3.5" />}
+            <span className="hidden sm:inline">{managementLabel}</span>
+          </Button>
         </div>
       </div>
+      <ManagementLoginDialog
+        open={loginOpen}
+        onOpenChange={setLoginOpen}
+        configured={managementConfigured}
+        authenticated={managementAuthenticated}
+        onLogin={onLogin}
+        onLogout={onLogout}
+        error={managementError}
+      />
     </header>
   )
 }

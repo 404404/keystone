@@ -45,6 +45,7 @@ from keystone.aiport_flv import (
 from keystone.config import Config, load_config
 from keystone.discovery import build_discovery_response, parse_discovery_query
 from keystone.lpr import PlateDetection
+from keystone.onvif_substream import OnvifProfile, OnvifProfileStream
 from keystone.tls import (
     build_server_ssl_context,
     cert_fingerprint_sha256,
@@ -1809,6 +1810,61 @@ def _analyzer_camera(tmp_path, lpr=None):
     cam.tracker = SmartDetectTracker(device_id=cam.device_id, snapshots=svc.snapshots)
     svc._cameras[cam.device_id] = cam
     return svc, cam
+
+
+def test_analysis_status_classifies_bitrate_difference_as_advisory(tmp_path):
+    svc, cam = _analyzer_camera(tmp_path)
+    paired = OnvifProfileStream(
+        OnvifProfile(
+            token="profile-main",
+            encoding="H264",
+            width=2560,
+            height=1440,
+            fps=25,
+            bitrate_kbps=8192,
+            source_token="video-source-1",
+            source_config_token="source-config-1",
+        ),
+        "rtsp://localhost/main",
+        matches_paired_stream=True,
+        observed={"codec": "H264", "width": 2560, "height": 1440, "fps": 25.0, "bitrateKbps": 8200},
+        playback={"status": "playable"},
+        view_compatible=True,
+    )
+    selected = OnvifProfileStream(
+        OnvifProfile(
+            token="profile-minor",
+            encoding="H264",
+            width=640,
+            height=360,
+            fps=1,
+            bitrate_kbps=512,
+            source_token="video-source-1",
+            source_config_token="source-config-1",
+        ),
+        "rtsp://localhost/minor",
+        observed={"codec": "h264", "width": 640, "height": 360, "fps": 1.0, "bitrateKbps": 710},
+        playback={"status": "playable"},
+        view_compatible=True,
+    )
+    cam.profile_catalog = [paired, selected]
+    cam.analysis_mode = "profile"
+    cam.analysis_profile_token = "profile-minor"
+    cam.analysis_source_token = "video-source-1"
+    cam.analysis_source_config_token = "source-config-1"
+
+    state = svc._analysis_stream_status(cam, 100.0)
+
+    assert state["streamMismatch"] is True
+    assert state["streamMismatchFields"] == {
+        "codec": False,
+        "width": False,
+        "height": False,
+        "fps": False,
+        "bitrateKbps": True,
+    }
+    assert state["streamStructuralMismatch"] is False
+    assert state["streamAdvisoryFields"] == {"bitrateKbps": True}
 
 
 async def test_reader_diagnostics_report_low_fps_for_same_live_process(tmp_path):

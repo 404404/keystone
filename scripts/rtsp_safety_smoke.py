@@ -339,6 +339,7 @@ class _RTSPHandler(socketserver.BaseRequestHandler):
                 self._reply(headers, 200, "OK", extra="Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n")
             elif method == "DESCRIBE":
                 describe_path = uri.split("?", 1)[0]
+                rtpmap, fmtp, _ = fixture.media_for_path(describe_path)
                 if fixture.mode == "sdp-control":
                     control = f"rtsp://127.0.0.1:{fixture.canary.port}/foreign/control"
                     media_port = fixture.canary.port
@@ -352,8 +353,8 @@ class _RTSPHandler(socketserver.BaseRequestHandler):
                     "c=IN IP4 127.0.0.1\r\n"
                     "t=0 0\r\n"
                     f"m=video {media_port} RTP/AVP 96\r\n"
-                    f"a=rtpmap:96 {fixture.rtpmap}\r\n"
-                    f"{fixture.fmtp}"
+                    f"a=rtpmap:96 {rtpmap}\r\n"
+                    f"{fmtp}"
                     f"a=control:{control}\r\n"
                 ).encode()
                 self._reply(
@@ -399,9 +400,14 @@ class _RTSPHandler(socketserver.BaseRequestHandler):
                         if describe_path.endswith("/minor"):
                             while time.monotonic() < fixture.media_available_at:
                                 time.sleep(min(0.05, fixture.media_available_at - time.monotonic()))
+                        interval = (
+                            fixture.primary_frame_interval
+                            if not describe_path.endswith("/minor") and fixture.primary_frame_interval is not None
+                            else fixture.frame_interval
+                        )
                         stop_at = time.monotonic() + fixture.playback_duration
                         while time.monotonic() < stop_at:
-                            for packet in fixture.frame_packets:
+                            for packet in fixture.media_for_path(describe_path)[2]:
                                 repeated = bytearray(packet)
                                 struct.pack_into("!H", repeated, 6, sequence)
                                 struct.pack_into("!I", repeated, 8, timestamp)
@@ -409,9 +415,9 @@ class _RTSPHandler(socketserver.BaseRequestHandler):
                                 fixture.rtp_packets_sent += 1
                                 sequence = (sequence + 1) & 0xFFFF
                             timestamp = (
-                                timestamp + round(fixture.frame_interval * 90000)
+                                timestamp + round(interval * 90000)
                             ) & 0xFFFFFFFF
-                            time.sleep(fixture.frame_interval)
+                            time.sleep(interval)
                     except OSError:
                         pass
                 return
@@ -451,7 +457,9 @@ class _RTSPFixture:
         canary: _Canary,
         *,
         codec: str = "h264",
+        minor_media: tuple[str, list[bytes]] | None = None,
         frame_interval: float = 1 / 30,
+        primary_frame_interval: float | None = None,
         playback_duration: float = 10.0,
         first_frame_delay: float = 0.0,
     ) -> None:
@@ -466,30 +474,12 @@ class _RTSPFixture:
         self.non_tcp_setup = False
         self.silent_profile_path: str | None = None
         self.frame_interval = frame_interval
+        self.primary_frame_interval = primary_frame_interval
         self.playback_duration = playback_duration
         self.media_available_at = time.monotonic() + max(0.0, first_frame_delay)
         self.packets = _rtp_packets(nals, codec=codec)
-        self.frame_packets = _rtp_packets(nals, frame_count=1, codec=codec)
-        if codec == "hevc":
-            vps = next(nal for nal in nals if (nal[0] >> 1) & 0x3F == 32)
-            sps = next(nal for nal in nals if (nal[0] >> 1) & 0x3F == 33)
-            pps = next(nal for nal in nals if (nal[0] >> 1) & 0x3F == 34)
-            self.rtpmap = "H265/90000"
-            self.fmtp = (
-                "a=fmtp:96 "
-                f"sprop-vps={base64.b64encode(vps).decode()};"
-                f"sprop-sps={base64.b64encode(sps).decode()};"
-                f"sprop-pps={base64.b64encode(pps).decode()}\r\n"
-            )
-        else:
-            sps = next(nal for nal in nals if nal[0] & 0x1F == 7)
-            pps = next(nal for nal in nals if nal[0] & 0x1F == 8)
-            self.rtpmap = "H264/90000"
-            self.fmtp = (
-                "a=fmtp:96 packetization-mode=1;"
-                f"sprop-parameter-sets={base64.b64encode(sps).decode()},"
-                f"{base64.b64encode(pps).decode()}\r\n"
-            )
+        self.primary_media = self._media(codec, nals)
+        self.minor_media = self._media(*minor_media) if minor_media else self.primary_media
         self.server = _RTSPServer(("127.0.0.1", 0), _RTSPHandler)
         self.server.fixture = self  # type: ignore[attr-defined]
         self.port = int(self.server.server_address[1])
@@ -498,6 +488,33 @@ class _RTSPFixture:
         self.redirect_target = f"rtsp://127.0.0.1:{canary.port}/redirect-target"
         self._thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self._thread.start()
+
+    @staticmethod
+    def _media(codec: str, nals: list[bytes]) -> tuple[str, str, list[bytes]]:
+        if codec == "hevc":
+            vps = next(nal for nal in nals if (nal[0] >> 1) & 0x3F == 32)
+            sps = next(nal for nal in nals if (nal[0] >> 1) & 0x3F == 33)
+            pps = next(nal for nal in nals if (nal[0] >> 1) & 0x3F == 34)
+            rtpmap = "H265/90000"
+            fmtp = (
+                "a=fmtp:96 "
+                f"sprop-vps={base64.b64encode(vps).decode()};"
+                f"sprop-sps={base64.b64encode(sps).decode()};"
+                f"sprop-pps={base64.b64encode(pps).decode()}\r\n"
+            )
+        else:
+            sps = next(nal for nal in nals if nal[0] & 0x1F == 7)
+            pps = next(nal for nal in nals if nal[0] & 0x1F == 8)
+            rtpmap = "H264/90000"
+            fmtp = (
+                "a=fmtp:96 packetization-mode=1;"
+                f"sprop-parameter-sets={base64.b64encode(sps).decode()},"
+                f"{base64.b64encode(pps).decode()}\r\n"
+            )
+        return rtpmap, fmtp, _rtp_packets(nals, frame_count=1, codec=codec)
+
+    def media_for_path(self, path: str) -> tuple[str, str, list[bytes]]:
+        return self.minor_media if path.endswith("/minor") else self.primary_media
 
     def close(self) -> None:
         self.server.shutdown()
@@ -739,18 +756,27 @@ async def _assert_profile_activation(
     ffprobe: str,
     *,
     codec: str,
+    minor_codec: str | None = None,
     models_dir: Path | None = None,
 ) -> None:
+    minor_codec = minor_codec or codec
     canary = _Canary()
     nals = _hevc_frame_nals(ffmpeg) if codec == "hevc" else _frame_nals(ffmpeg, size="640x360")
+    minor_nals = (
+        _hevc_frame_nals(ffmpeg) if minor_codec == "hevc" else _frame_nals(ffmpeg, size="640x360")
+    ) if minor_codec != codec else nals
     fixture = _RTSPFixture(
         "normal",
         nals,
         canary,
         codec=codec,
-        frame_interval=1.25 if codec == "hevc" else 1.0,
-        playback_duration=18.0,
-        first_frame_delay=16.0 if codec == "hevc" else 0.0,
+        minor_media=(minor_codec, minor_nals),
+        frame_interval=1.25 if minor_codec == "hevc" else 1.0,
+        primary_frame_interval=1 / 25,
+        # Analyzer sessions must survive the whole sequence of real HTTP switches.
+        # Probe processes still close their own connections as soon as they finish.
+        playback_duration=300.0,
+        first_frame_delay=16.0 if minor_codec == "hevc" else 0.0,
     )
     onvif = _OnvifFixture(fixture.port)
     await onvif.start()
@@ -826,6 +852,7 @@ async def _assert_profile_activation(
         width=2560,
         height=1440,
         fps=25,
+        audio=False,
     )
     camera.enabled_types = (
         {"person", "vehicle", "package", "licensePlate"}
@@ -842,6 +869,10 @@ async def _assert_profile_activation(
         allowed_types=set(),
         frame_aspect=2560 / 1440,
     )
+    # The paired profile is verified through the real shared relay. Without it,
+    # discovery correctly leaves the paired profile ineligible for explicit selection.
+    camera.relay = service._create_camera_relay(camera)
+    camera.relay.start()
     service._cameras[camera_id] = camera
 
     async def discover(stream_url: str) -> list[OnvifProfileStream]:
@@ -854,6 +885,11 @@ async def _assert_profile_activation(
         dashboard_client, csrf_headers, cookies = await _open_authenticated_dashboard(service)
 
         async def post_profile(profile_token: str | None, *, expected_status: int = 200):
+            if profile_token is not None and expected_status == 200:
+                option = next((item for item in camera.profile_catalog if item.profile.token == profile_token), None)
+                reason = service._profile_eligibility_reason(camera, option) if option else "missing"
+                if reason:
+                    raise AssertionError(f"synthetic {profile_token} is not eligible: {reason}")
             started = time.monotonic()
             payload: dict[str, object] = {
                 "deviceId": camera_id,
@@ -883,7 +919,7 @@ async def _assert_profile_activation(
             while asyncio.get_running_loop().time() < deadline:
                 operation_response = await dashboard_client.get(
                     f"/api/analysis/profile/operations/{accepted['operationId']}",
-                    headers=csrf_headers,
+                    headers={"X-Forwarded-Proto": "https", "Sec-Fetch-Site": "same-origin"},
                     cookies=cookies,
                 )
                 if operation_response.status != 200:
@@ -908,8 +944,11 @@ async def _assert_profile_activation(
                 }
             )
             if terminal_status != expected_status:
+                reason = operation_error if isinstance(operation_error, str) and re.fullmatch(
+                    r"[a-z][a-z0-9_]{1,79}", operation_error
+                ) else "unknown"
                 raise AssertionError(
-                    f"analysis operation completed with status {terminal_status}; expected {expected_status}"
+                    f"analysis operation completed with status {terminal_status} ({reason}); expected {expected_status}"
                 )
             if operation_result is not None:
                 return operation_result
@@ -946,12 +985,12 @@ async def _assert_profile_activation(
         old_analyzer_task = camera.analyzer_task
         old_reader_generation = camera.analysis_reader_generation
 
-        fixture.media_available_at = time.monotonic() + (16.0 if codec == "hevc" else 0.0)
+        fixture.media_available_at = time.monotonic() + (16.0 if minor_codec == "hevc" else 0.0)
         discovery_started = time.monotonic()
         if not await service.refresh_onvif_profiles(camera_id):
             raise AssertionError("synthetic ONVIF profile discovery did not complete")
         discovery_elapsed_ms = round((time.monotonic() - discovery_started) * 1000, 2)
-        if codec == "hevc" and discovery_elapsed_ms < 15_000:
+        if minor_codec == "hevc" and discovery_elapsed_ms < 15_000:
             raise AssertionError("delayed HEVC profile unexpectedly passed before its media became available")
         if discovery_elapsed_ms > 60_000:
             raise AssertionError("HEVC profile verification exceeded its 60-second total budget")
@@ -963,7 +1002,7 @@ async def _assert_profile_activation(
         if (
             discovered.playback is None
             or discovered.playback.get("status") != "playable"
-            or observed.get("codec") != codec
+            or observed.get("codec") != minor_codec
             or observed.get("width") != 640
             or observed.get("height") != 360
             or not isinstance(observed.get("fps"), float)
@@ -1016,10 +1055,11 @@ async def _assert_profile_activation(
                 f"verified {codec.upper()} profile did not activate and complete multiple analyzer frames"
             )
         print(
-            f"RTSP_{codec.upper()}_PROFILE_ACTIVATION_OK "
+            f"RTSP_{minor_codec.upper()}_PROFILE_ACTIVATION_OK "
             + json.dumps(
                 {
                     "declaredCodec": minor_profile.encoding,
+                    "pairedCodec": codec,
                     "observedCodec": observed.get("codec"),
                     "observedWidth": observed.get("width"),
                     "observedHeight": observed.get("height"),
@@ -1066,6 +1106,31 @@ async def _assert_profile_activation(
             or camera.analysis_generation != camera.analysis_reader_analysis_generation
         ):
             raise AssertionError("Follow Protect did not resume real Analyzer consumer work")
+
+        # Repeat real HTTP transactions with the previous Analyzer running. The
+        # paired Profile and Follow Protect share the same physical source.
+        for token, expected_mode, expected_path in (
+            (minor_profile.token, "profile", "/minor"),
+            ("synthetic-main" if codec == "h264" else None,
+             "profile" if codec == "h264" else "follow_protect", "/main"),
+            (minor_profile.token, "profile", "/minor"),
+            (None, "follow_protect", "/main"),
+        ):
+            previous_task = camera.analyzer_task
+            completed_before = camera.analysis_consumer_last_completed_mono
+            result = await post_profile(token)
+            if (
+                result.get("mode") != expected_mode
+                or camera.analysis_mode != expected_mode
+                or not service._analysis_stream_url(camera).endswith(expected_path)
+                or camera.analysis_generation != camera.analysis_reader_analysis_generation
+                or camera.analysis_consumer_last_completed_mono <= completed_before
+                or camera.analysis_reader_process is None
+                or camera.analysis_reader_process.returncode is not None
+                or (previous_task is not camera.analyzer_task and previous_task and not previous_task.done())
+            ):
+                raise AssertionError("repeated profile switch did not complete on the requested reader")
+        print(f"RTSP_{codec.upper()}_{minor_codec.upper()}_SWITCH_CYCLES_OK", flush=True)
 
         original_verify = aiport_module.verify_rtsp_profile_transport
         original_profile_refresh_settings = service._profile_refresh_settings
@@ -1384,6 +1449,69 @@ def _trace_decode_failure(ffmpeg: str, url: str) -> dict[str, object]:
     }
 
 
+async def check_profile_restart(state_dir: Path) -> None:
+    """Run twice in the same disposable AIO container with a persistent state mount."""
+    ffmpeg = "/usr/bin/ffmpeg"
+    verify_profile_media_tools(ffmpeg, ffprobe_path="/usr/bin/ffprobe")
+    canary = _Canary()
+    fixture = _RTSPFixture("normal", _frame_nals(ffmpeg, size="640x360"), canary,
+                           frame_interval=1.0, primary_frame_interval=1 / 25, playback_duration=300.0)
+    onvif = _OnvifFixture(fixture.port)
+    await onvif.start()
+    original_discovery = aiport_module.discover_onvif_profiles
+
+    async def discover(stream_url: str) -> list[OnvifProfileStream]:
+        return await original_discovery(stream_url, ports=(onvif.port,))
+
+    aiport_module.discover_onvif_profiles = discover
+    config = Config(state_dir=state_dir)
+    config.aiport.enabled = True
+    config.ffmpeg_path = ffmpeg
+    config.resolve_defaults()
+    service = AiPortService(
+        config, expected_fingerprint="0" * 64,
+        detector=type("SyntheticDetector", (), {
+            "provider": "CPUExecutionProvider",
+            "status": lambda _self: {},
+            "detect": lambda _self, *_args, **_kwargs: asyncio.sleep(0, result=[]),
+        })(),
+    )
+    device_id = "SYNTHETICRESTARTCAMERA"
+    restoring = bool(service._analysis_profiles.get(device_id, {}).get("profileToken"))
+    try:
+        reply = await service._handle_onvif_stream_control(
+            {"deviceID": device_id, "streamUrl": f"{fixture.url}/main",
+             "width": 2560, "height": 1440, "fps": 25, "audio": False},
+            discover_substream=False,
+        )
+        if reply.get("status") != "started":
+            raise AssertionError("isolated pairing startup failed")
+        cam = service._cameras[device_id]
+        if not restoring:
+            if not await service.refresh_onvif_profiles(device_id):
+                raise AssertionError("isolated discovery failed before persistence")
+            await service.update_analysis_profile({"deviceId": device_id, "profileToken": "synthetic-minor"})
+        deadline = asyncio.get_running_loop().time() + 150
+        while (cam.analysis_mode != "profile" or len(cam.analysis_consumer_frame_times) < 3
+               or cam.analysis_generation != cam.analysis_reader_analysis_generation):
+            if asyncio.get_running_loop().time() >= deadline:
+                raise AssertionError("persisted profile did not resume real analysis")
+            await asyncio.sleep(0.1)
+        if (cam.analysis_profile_token != "synthetic-minor"
+                or cam.analysis_reader_input_mode != "direct_rtsp"
+                or not service._analysis_stream_url(cam).endswith("/minor")
+                or cam.analysis_reader_process is None or cam.analysis_reader_process.returncode is not None):
+            raise AssertionError("restored profile is not the active RTSP input")
+        print("RTSP_PROFILE_RESTART_RESTORED_OK" if restoring else "RTSP_PROFILE_RESTART_SAVED_OK", flush=True)
+    finally:
+        if device_id in service._cameras:
+            await service._stop_camera_pipelines(service._cameras[device_id])
+        aiport_module.discover_onvif_profiles = original_discovery
+        fixture.close()
+        await onvif.close()
+        canary.close()
+
+
 async def main(models_dir: Path | None = None) -> None:
     manifest = verify_profile_media_tools("/usr/bin/ffmpeg", ffprobe_path="/usr/bin/ffprobe")
     if manifest.get("rtsp_redirect_policy") != "reject":
@@ -1396,6 +1524,12 @@ async def main(models_dir: Path | None = None) -> None:
     )
     await _assert_profile_activation(
         "/usr/bin/ffmpeg", "/usr/bin/ffprobe", codec="hevc", models_dir=models_dir,
+    )
+    await _assert_profile_activation(
+        "/usr/bin/ffmpeg", "/usr/bin/ffprobe", codec="h264", minor_codec="hevc", models_dir=models_dir,
+    )
+    await _assert_profile_activation(
+        "/usr/bin/ffmpeg", "/usr/bin/ffprobe", codec="hevc", minor_codec="h264", models_dir=models_dir,
     )
     await _assert_redirect_blocked("/usr/bin/ffmpeg", "/usr/bin/ffprobe")
     await _assert_redirect_blocked("/usr/bin/ffmpeg", "/usr/bin/ffprobe", loop=True)
@@ -1410,5 +1544,10 @@ if __name__ == "__main__":
         type=Path,
         help="Optional read-only model tree containing yolox/, dfine-package/, and lpr/.",
     )
+    parser.add_argument("--restart-check-dir", type=Path,
+                        help="Persist a synthetic profile across two container starts in this directory.")
     args = parser.parse_args()
-    asyncio.run(main(models_dir=args.models_dir))
+    if args.restart_check_dir:
+        asyncio.run(check_profile_restart(args.restart_check_dir))
+    else:
+        asyncio.run(main(models_dir=args.models_dir))

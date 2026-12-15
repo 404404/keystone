@@ -350,6 +350,32 @@ def create_status_app(
             and request.headers.get("Sec-Fetch-Site", "same-origin").lower() == "same-origin"
         )
 
+    def _same_origin_read(request: web.Request) -> bool:
+        """Validate a credentialed read without requiring write-request CSRF tokens.
+
+        Browsers normally omit Origin on same-origin GET fetches and include
+        Sec-Fetch-Site. If Origin is present, it remains authoritative. When
+        Fetch Metadata is unavailable, a same-origin Referer is required.
+        """
+        origin = request.headers.get("Origin")
+        fetch_site = request.headers.get("Sec-Fetch-Site", "").strip().lower()
+        referer = request.headers.get("Referer")
+
+        if fetch_site and fetch_site != "same-origin":
+            return False
+        if origin:
+            return _same_origin(request)
+        if referer:
+            parsed_referer = urlsplit(referer)
+            referer_matches = (
+                parsed_referer.scheme in {"http", "https"}
+                and parsed_referer.netloc.lower() == request.host.lower()
+                and parsed_referer.username is None
+                and parsed_referer.password is None
+            )
+            return referer_matches
+        return fetch_site == "same-origin"
+
     def _is_secure_management_request(request: web.Request) -> bool:
         if request.secure:
             return True
@@ -384,6 +410,19 @@ def create_status_app(
             raise web.HTTPUnauthorized(text="Management authentication required")
         if not secrets.compare_digest(request.headers.get("X-CSRF-Token", ""), session[1]):
             raise web.HTTPForbidden(text="CSRF verification failed")
+        return session
+
+    def _require_management_read(request: web.Request) -> tuple[str, str]:
+        """Require HTTPS, same-origin browser context, and a live session for GETs."""
+        if not management_credential:
+            raise web.HTTPServiceUnavailable(text="Dashboard management is not configured")
+        if not _is_secure_management_request(request):
+            raise web.HTTPUpgradeRequired(text="HTTPS is required for management actions")
+        if not _same_origin_read(request):
+            raise web.HTTPForbidden(text="Same-origin request required")
+        session = _session(request)
+        if session is None:
+            raise web.HTTPUnauthorized(text="Management authentication required")
         return session
 
     async def api_management_login(request: web.Request) -> web.Response:
@@ -579,7 +618,7 @@ def create_status_app(
     async def api_analysis_profile_operation(request: web.Request) -> web.Response:
         if analysis_profile_operation_status is None:
             raise web.HTTPServiceUnavailable(text="Analysis profile operation status is unavailable")
-        _require_management(request)
+        _require_management_read(request)
         operation_id = request.match_info.get("operation_id", "")
         if not re.fullmatch(r"[0-9a-f]{32}", operation_id):
             raise web.HTTPNotFound(text="Analysis profile operation was not found")

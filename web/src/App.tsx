@@ -12,11 +12,14 @@ import { SiteHeader } from "@/components/site-header"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { useActivityHistory } from "@/hooks/use-activity-history"
 import { useKeystoneData } from "@/hooks/use-keystone-data"
+import { useProfileOperations } from "@/hooks/use-profile-operations"
 import { useNow, useTheme } from "@/hooks/use-theme"
 import type { FeedItem, ServiceId } from "@/lib/derive"
 import { deriveCameras, deriveServices, detectAcceleration, mergeFeed, overallHealth } from "@/lib/derive"
+import { useI18n } from "@/lib/i18n"
 
 export default function App() {
+  const { t } = useI18n()
   const data = useKeystoneData()
   const { preference, setPreference } = useTheme()
   const clock = useNow(1000)
@@ -43,16 +46,35 @@ export default function App() {
   const openService = services.find((s) => s.id === openServiceId) ?? null
 
   useEffect(() => {
-    void fetch("api/management/session", { cache: "no-store" })
-      .then(async (response) => response.ok ? response.json() as Promise<{ configured?: boolean; authenticated?: boolean; csrfToken?: string }> : null)
-      .then((session) => {
-        if (!session) return
+    let disposed = false
+    const refreshSession = async () => {
+      try {
+        const response = await fetch("api/management/session", { cache: "no-store" })
+        if (!response.ok) return
+        const session = await response.json() as { configured?: boolean; authenticated?: boolean; csrfToken?: string }
+        if (disposed) return
         setManagementConfigured(Boolean(session.configured))
         setManagementAuthenticated(Boolean(session.authenticated))
-        setManagementCsrf(session.csrfToken ?? "")
-      })
-      .catch(() => setManagementError("Management status is unavailable."))
+        setManagementCsrf(session.authenticated ? (session.csrfToken ?? "") : "")
+      } catch {
+        if (!disposed) setManagementError("Management status is unavailable.")
+      }
+    }
+    void refreshSession()
+    const timer = window.setInterval(() => void refreshSession(), 60_000)
+    return () => {
+      disposed = true
+      window.clearInterval(timer)
+    }
   }, [])
+
+  function expireManagementSession() {
+    setManagementAuthenticated(false)
+    setManagementCsrf("")
+    setManagementError("Session expired. Sign in again to continue.")
+  }
+
+  const profileOperations = useProfileOperations(managementAuthenticated, expireManagementSession, data.refresh)
 
   async function loginManagement(password: string) {
     setManagementError("")
@@ -67,6 +89,7 @@ export default function App() {
       const session = await response.json() as { csrfToken: string }
       setManagementCsrf(session.csrfToken)
       setManagementAuthenticated(true)
+      setManagementError("")
     } catch {
       setManagementError("Sign in failed. Confirm HTTPS access and the management password.")
       throw new Error("Management sign in failed")
@@ -75,14 +98,22 @@ export default function App() {
 
   async function logoutManagement() {
     try {
-      await fetch("api/management/session", {
+      const response = await fetch("api/management/session", {
         method: "DELETE",
         headers: { "X-CSRF-Token": managementCsrf },
         cache: "no-store",
       })
-    } finally {
+      if (response.status === 401) {
+        expireManagementSession()
+        return
+      }
+      if (!response.ok) throw new Error("logout failed")
       setManagementAuthenticated(false)
       setManagementCsrf("")
+      setManagementError("")
+    } catch {
+      setManagementError("Sign out failed. Check the secure connection and retry.")
+      throw new Error("Management sign out failed")
     }
   }
 
@@ -93,46 +124,44 @@ export default function App() {
       body: JSON.stringify({ deviceId }),
       cache: "no-store",
     })
-    if (!response.ok) throw new Error(`Profile refresh returned HTTP ${response.status}`)
+    if (!response.ok) throw new Error(`http_${response.status}`)
     await data.refresh()
     history.refresh()
   }
 
   async function updateAnalysisProfile(request: ProfileUpdate) {
-    const response = await fetch("api/analysis/profile", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-CSRF-Token": managementCsrf },
-      body: JSON.stringify(request),
-      cache: "no-store",
-    })
-    if (!response.ok) {
-      const message = (await response.text()).slice(0, 240) || `Analysis settings returned HTTP ${response.status}`
+    let response: Response
+    try {
+      response = await fetch("api/analysis/profile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": managementCsrf },
+        body: JSON.stringify(request),
+        cache: "no-store",
+      })
+    } catch {
+      // The server may have accepted the request before the connection failed.
+      profileOperations.track(request.deviceId, null)
       await data.refresh()
-      throw new Error(message)
+      return { status: "unconfirmed" }
     }
-    let result = await response.json() as { active?: boolean; mode?: string; readerRestarted?: boolean; status?: string; accepted?: boolean; operationId?: string }
-    if (response.status === 202 && result.operationId) {
-      const deadline = Date.now() + 195_000
-      while (Date.now() < deadline) {
-        await new Promise((resolve) => window.setTimeout(resolve, 1500))
-        const operationResponse = await fetch(`api/analysis/profile/operations/${encodeURIComponent(result.operationId)}`, {
-          headers: { "X-CSRF-Token": managementCsrf },
-          cache: "no-store",
-        })
-        if (!operationResponse.ok) throw new Error(`Analysis operation status returned HTTP ${operationResponse.status}`)
-        const operation = await operationResponse.json() as {
-          status?: string
-          error?: string
-          result?: typeof result
-        }
-        await data.refresh()
-        if (operation.status === "failed") throw new Error(operation.error ?? "Analysis profile operation failed.")
-        if (operation.status === "succeeded" && operation.result) {
-          result = operation.result
-          break
-        }
-      }
-      if (result.accepted) throw new Error("Analysis profile operation is still running. Check camera status before retrying.")
+    if (!response.ok) {
+      if (response.status === 401) expireManagementSession()
+      await data.refresh()
+      throw new Error(`http_${response.status}`)
+    }
+    let result: { active?: boolean; mode?: string; readerRestarted?: boolean; status?: string; accepted?: boolean; operationId?: string }
+    try {
+      result = await response.json()
+    } catch {
+      profileOperations.track(request.deviceId, null)
+      await data.refresh()
+      return { status: "unconfirmed" }
+    }
+    if (response.status === 202) {
+      const id = typeof result.operationId === "string" && /^[0-9a-f]{32}$/.test(result.operationId)
+        ? result.operationId : null
+      profileOperations.track(request.deviceId, id)
+      return { status: id ? "queued" : "unconfirmed" }
     }
     await data.refresh()
     history.refresh()
@@ -158,7 +187,10 @@ export default function App() {
       body: JSON.stringify(request),
       cache: "no-store",
     })
-    if (!response.ok) throw new Error((await response.text()).slice(0, 240) || `Global defaults returned HTTP ${response.status}`)
+    if (!response.ok) {
+      if (response.status === 401) expireManagementSession()
+      throw new Error(`http_${response.status}`)
+    }
     const result = await response.json() as { restartedCameras?: string[] }
     await data.refresh()
     history.refresh()
@@ -186,11 +218,16 @@ export default function App() {
           refresh={() => { data.refresh(); history.refresh() }}
           theme={preference}
           setTheme={setPreference}
+          managementConfigured={managementConfigured}
+          managementAuthenticated={managementAuthenticated}
+          managementError={managementError}
+          onLogin={loginManagement}
+          onLogout={logoutManagement}
           sections={[
-            { id: "services", label: "Services", tone: health.tone === "ok" ? undefined : health.tone },
-            { id: "cameras", label: "Cameras" },
-            { id: "settings", label: "Settings" },
-            { id: "activity", label: "Activity", count: history.counts?.all },
+            { id: "services", label: t("Services"), tone: health.tone === "ok" ? undefined : health.tone },
+            { id: "cameras", label: t("Cameras") },
+            { id: "settings", label: t("Settings") },
+            { id: "activity", label: t("Activity"), count: history.counts?.all },
           ]}
         />
         <main className="mx-auto max-w-[1200px] space-y-12 px-4 pb-16 sm:px-6">
@@ -219,12 +256,9 @@ export default function App() {
             cameras={cameras}
             refreshProfiles={data.connection === "live" && managementAuthenticated ? refreshOnvifProfiles : undefined}
             updateProfile={data.connection === "live" && managementAuthenticated ? updateAnalysisProfile : undefined}
+            profileOperations={profileOperations}
             updateDefaults={data.connection === "live" && managementAuthenticated ? updateAnalysisDefaults : undefined}
             authenticated={managementAuthenticated}
-            managementConfigured={managementConfigured}
-            managementError={managementError}
-            onLogin={loginManagement}
-            onLogout={logoutManagement}
           />
           <Activity
             history={history}

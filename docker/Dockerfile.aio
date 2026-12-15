@@ -218,7 +218,7 @@ PY
 WORKDIR /app
 COPY pyproject.toml LICENSE NOTICE README.md config.example.yaml ./
 COPY src/ ./src/
-COPY scripts/onvif_profile_verify.py scripts/rtsp_safety_smoke.py ./scripts/
+COPY scripts/onvif_profile_verify.py scripts/rtsp_safety_smoke.py scripts/profile_browser_fixture.py ./scripts/
 COPY --from=dashboard-build /build/src/keystone/ui/ ./src/keystone/ui/
 COPY docker/init-protect-db.sql docker/aio-entrypoint.sh ./docker/
 

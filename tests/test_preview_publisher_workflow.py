@@ -43,6 +43,10 @@ def test_publisher_uses_only_exact_v2_push_workflow_identities_and_baseline_evid
     assert "actions/workflows/$workflow_file" not in workflow
     assert "'Linux AMD64 Preview Push Qualification V2' 448331458 required-result" in workflow
     assert "'Baseline Regression Qualification V2' 448331457 compare" in workflow
+    assert "'CI Push Qualification V2' 448331459 dashboard" in workflow
+    for job in ("lint-and-test (3.12)", "lint-and-test (3.13)", "aio-image-qualification"):
+        assert job in workflow
+    assert '--jobs "$evidence/ci-jobs.json"' in workflow
     assert "python scripts/verify_preview_qualification.py resolve-run" in workflow
     assert "--workflow-path \"$workflow_path\"" in workflow
     assert "--workflow-name \"$workflow_name\"" in workflow
@@ -57,6 +61,7 @@ def test_publisher_uses_only_exact_v2_push_workflow_identities_and_baseline_evid
         "codex/c1-r2-profile-probe-reliability",
         "codex/c1-r3-analyzer-activation",
         "codex/c1-r4-unified-analysis",
+        "codex/dashboard-i18n-global-auth",
     ):
         assert branch in workflow
     assert 'for branch_name in "${branch_names[@]}"' in workflow
@@ -175,13 +180,17 @@ def test_dashboard_publisher_checks_the_settings_contract_and_layout_smoke_artif
 
 def test_browser_smoke_covers_authenticated_async_profile_status_poll():
     app = (ROOT / "web/src/App.tsx").read_text()
+    polling = (ROOT / "web/src/hooks/use-profile-operations.ts").read_text()
     browser = (ROOT / "web/browser-smoke.mjs").read_text()
 
-    assert 'api/analysis/profile/operations/${encodeURIComponent(result.operationId)}' in app
-    assert 'headers: { "X-CSRF-Token": managementCsrf }' in app
+    assert "profileOperations.track(" in app
+    assert 'api/analysis/profile/operations/${op.id}' in polling
+    assert 'response.status === 401' in polling
+    assert 'status: "unconfirmed"' in polling
     assert "const profileOperationResponse = page.waitForResponse" in browser
     assert "await profileOperationResponse" in browser
-    assert 'profileOperationCsrf, "fixture-csrf-token"' in browser
+    assert "assert.equal(profileOperationCsrf, undefined)" in browser
+    assert 'profileOperationFetchSite, "same-origin"' in browser
 
 
 def test_aio_qualification_builds_the_dashboard_bundle_tested_by_its_ci_job():
@@ -195,6 +204,18 @@ def test_aio_qualification_builds_the_dashboard_bundle_tested_by_its_ci_job():
     assert "name: dashboard-bundle-${{ steps.source.outputs.sha }}" in aio_job
     assert stage_bundle < image_build < bundle_compare
     assert 'cmp "$RUNNER_TEMP/aio-qualification/image-index.html"' in aio_job
+
+
+def test_aio_and_publisher_require_real_profile_restart_and_codec_cycles():
+    for workflow in ("ci.yml", "preview-publisher.yml"):
+        text = (ROOT / ".github/workflows" / workflow).read_text()
+        assert 'bash scripts/qualify_profile_restart.sh "$' in text
+        assert 'RTSP_${pair}_SWITCH_CYCLES_OK' in text
+        assert 'H264_H264 H264_HEVC HEVC_H264 HEVC_HEVC' in text
+    restart = (ROOT / "scripts/qualify_profile_restart.sh").read_text()
+    assert 'docker start -a "$name"' in restart
+    assert 'for phase in SAVED RESTORED' in restart
+    assert 'RTSP_PROFILE_RESTART_${phase}_OK' in restart
 
 
 def test_push_workflows_do_not_require_workflow_call_inputs_for_concurrency():
@@ -230,6 +251,7 @@ def test_v2_push_entries_match_only_qualified_development_branches():
         "codex/c1-r2-profile-probe-reliability",
         "codex/c1-r3-analyzer-activation",
         "codex/c1-r4-unified-analysis",
+        "codex/dashboard-i18n-global-auth",
     )
     entries = (
         ".github/workflows/preview-linux-amd64-push-v2.yml",

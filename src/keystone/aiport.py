@@ -4808,6 +4808,16 @@ class AiPortService:
             }
             for option in cam.profile_catalog
         ]
+        # Keep the legacy mismatch fields/boolean unchanged for API clients.
+        # Bitrate is variable in normal RTSP output, so expose it separately as
+        # an advisory while retaining codec, geometry and FPS as structural
+        # input mismatches in the new field.
+        advisory_mismatch_fields = {
+            key: value for key, value in mismatch_fields.items() if key == "bitrateKbps"
+        }
+        structural_mismatch_fields = {
+            key: value for key, value in mismatch_fields.items() if key != "bitrateKbps"
+        }
         profile_id = self._analysis_profile_id(cam, selected) if selected else None
         output_width, output_height = cam.analysis_output_resolution or (None, None)
         inference_samples = [
@@ -5127,6 +5137,10 @@ class AiPortService:
             "eventCount": cam.events_emitted,
             "streamMismatch": any(mismatch_fields.values()) if mismatch_fields else None,
             "streamMismatchFields": mismatch_fields or None,
+            "streamStructuralMismatch": (
+                any(structural_mismatch_fields.values()) if structural_mismatch_fields else None
+            ),
+            "streamAdvisoryFields": advisory_mismatch_fields or None,
         }
 
     @staticmethod
