@@ -1476,7 +1476,8 @@ async def check_profile_restart(state_dir: Path) -> None:
             "detect": lambda _self, *_args, **_kwargs: asyncio.sleep(0, result=[]),
         })(),
     )
-    device_id = "SYNTHETICRESTARTCAMERA"
+    # DeviceStateStore accepts the same 12-digit hexadecimal identity as paired cameras.
+    device_id = "020000000001"
     restoring = bool(service._analysis_profiles.get(device_id, {}).get("profileToken"))
     try:
         reply = await service._handle_onvif_stream_control(
