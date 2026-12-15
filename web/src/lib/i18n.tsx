@@ -6,6 +6,30 @@ export type Locale = "en-US" | "zh-CN" | "zh-TW"
 const STORAGE_KEY = "keystone.dashboard.locale"
 
 const zhCN: Record<string, string> = {
+  "Local AI Key for UniFi Protect": "UniFi Protect 本地 AI Key",
+  "Standalone Virtual AI Port for UniFi Protect": "UniFi Protect 独立虚拟 AI Port",
+  "Waiting for adoption in UniFi Protect": "等待在 UniFi Protect 中采用",
+  "Waiting for AI Port adoption in UniFi Protect": "等待在 UniFi Protect 中采用 AI Port",
+  "Pending adoption": "等待采用",
+  "AI Port adopted": "AI Port 已采用",
+  "All systems operational": "所有服务运行正常",
+  "All": "全部",
+  "Smart": "智能检测",
+  "Audio": "音频",
+  "Faces": "人脸",
+  "Plates": "车牌",
+  "Caption": "描述",
+  "Detection": "检测",
+  "Enhance": "增强",
+  "Plate": "车牌",
+  "Speech": "语音",
+  "Summary": "摘要",
+  "Latency": "延迟",
+  "Load time": "加载时间",
+  "Revision": "版本修订",
+  "UCP4 commands": "UCP4 命令数",
+  "Protect AI Summary off": "Protect AI 摘要已关闭",
+  "live": "实时",
   "The profile catalog is stale. Refresh profiles before selecting.": "码流目录已过期，请刷新后再选择。",
   "Playback evidence is stale. Refresh profiles before selecting.": "播放验证已过期，请刷新后再选择。",
   "The camera view could not be verified against the paired stream.": "无法确认摄像头视场与配对码流一致。",
@@ -745,6 +769,8 @@ export function translateMessage(locale: Locale, message: string, values?: Recor
 
 function translateDynamicMessage(locale: Locale, message: string): string {
   if (locale === "en-US") return message
+  const packageModel = /^([A-Za-z0-9_.-]+) packages$/.exec(message)
+  if (packageModel) return packageModel[1] + (locale === "zh-TW" ? " 套件" : " 包裹检测")
   const parts = message.split(" · ")
   if (parts.length > 1) {
     const translatedParts = parts.map((part) => translateDynamicMessage(locale, part))

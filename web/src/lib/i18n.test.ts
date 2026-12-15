@@ -20,6 +20,15 @@ describe("Dashboard locale messages", () => {
     expect(translateMessage("zh-TW", "Login")).toBe("登入")
   })
 
+  it("localizes overview, activity and model labels without changing model names", () => {
+    expect(translateMessage("zh-CN", "Local AI Key for UniFi Protect")).toBe("UniFi Protect 本地 AI Key")
+    expect(translateMessage("zh-CN", "Pending adoption")).toBe("等待采用")
+    expect(translateMessage("zh-CN", "D-FINE packages")).toBe("D-FINE 包裹检测")
+    expect(translateMessage("zh-TW", "D-FINE packages")).toBe("D-FINE 套件")
+    expect(translateMessage("zh-TW", "Faces")).toBe("人臉")
+    expect(translateMessage("en-US", "Pending adoption")).toBe("Pending adoption")
+  })
+
   it("localizes service copy and structured diagnostic labels", () => {
     expect(translateMessage("zh-CN", "Keystone presents itself to UniFi Protect as an AI Key over the UCP4 control channel."))
       .toContain("UCP4")

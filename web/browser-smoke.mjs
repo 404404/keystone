@@ -449,6 +449,9 @@ try {
   await page.getByRole("menuitemradio", { name: "简体中文" }).click()
   await page.getByRole("heading", { name: "设置" }).waitFor()
   await page.getByRole("button", { name: "管理会话" }).waitFor()
+  await page.getByText("UniFi Protect 本地 AI Key", { exact: true }).waitFor()
+  await page.getByText("等待采用", { exact: true }).first().waitFor()
+  await page.getByRole("radio", { name: /^全部/ }).waitFor()
   if (screenshotDir) {
     await page.screenshot({ path: join(screenshotDir, "settings-zh-CN-1280.png"), fullPage: true })
   }
@@ -460,6 +463,8 @@ try {
   await page.getByRole("heading", { name: "設定" }).waitFor()
   await page.getByRole("button", { name: "語言" }).waitFor()
   await page.getByRole("button", { name: "管理工作階段" }).waitFor()
+  await page.getByText("UniFi Protect 本機 AI Key", { exact: true }).waitFor()
+  await page.getByText("等待採用", { exact: true }).first().waitFor()
   if (screenshotDir) {
     await page.screenshot({ path: join(screenshotDir, "settings-zh-TW-1280.png"), fullPage: true })
   }
