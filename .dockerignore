@@ -17,5 +17,13 @@
 !NOTICE
 !src/
 !src/**
+!packages/
+!packages/keystone-perception/
+!packages/keystone-perception/src/
+!packages/keystone-perception/src/**
+!packages/keystone-perception/NOTICE
+!packages/keystone-perception/LICENSE
+!packages/keystone-perception/README.md
+!packages/keystone-perception/pyproject.toml
 **/__pycache__/
 **/*.pyc
