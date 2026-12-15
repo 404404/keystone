@@ -6,7 +6,7 @@ import asyncio
 import re
 import time
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 from io import BytesIO
 from itertools import count
@@ -15,7 +15,7 @@ from typing import Any, Protocol
 import aiohttp
 from PIL import Image
 
-from .adapters import MultimodalEmbedder, ObjectDetector
+from .adapters import MultimodalEmbedder, ObjectDetector, Region
 from .config import DetectorConfig, EngineConfig
 from .crops import (
     CaptionEvidence,
@@ -65,6 +65,16 @@ _DANGLING_WORDS = frozenset(
 )
 # Words that place a vehicle at rest, and words for anything it might be doing instead.
 _PARKED_WORDS = frozenset({"parked", "stationary"})
+_PARKED_ALT = "|".join(sorted(_PARKED_WORDS))
+_BARE_PARKED_SINGULAR_RE = re.compile(
+    rf"\b(?:is|remains|stays|sits)\s+(?:{_PARKED_ALT})\b(?=\s*(?:[.,;!]|$))", re.IGNORECASE
+)
+_BARE_PARKED_PLURAL_RE = re.compile(
+    rf"\b(?:are|remain|stay|sit)\s+(?:{_PARKED_ALT})\b(?=\s*(?:[.,;!]|$))", re.IGNORECASE
+)
+_PARKED_TOKEN_RE = re.compile(rf"(?P<neg>(?:\b(?:not|never)|n['\u2019]t)\s+)?\b(?:{_PARKED_ALT})\b", re.IGNORECASE)
+_MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([.,;!])")
 _MOVING_WORDS = frozenset(
     "arrive arrives arriving depart departs departing leave leaves leaving drive drives driving pull pulls "
     "pulling move moves moving enter enters entering exit exits exiting approach approaches approaching "
@@ -283,6 +293,14 @@ def _overlap(a: BoundingBox, b: BoundingBox) -> float:
     return w * h / smaller if w > 0 and h > 0 and smaller > 0 else 0.0
 
 
+def _middle_out(indices: Sequence[int], limit: int) -> list[int]:
+    """Up to ``limit`` of ``indices``, nearest their middle first; ties go to the later frame."""
+    if limit <= 0 or not indices:
+        return []
+    start = max(0, (len(indices) - limit + 1) // 2)
+    return list(indices[start : start + limit])
+
+
 async def _detect_tiled_animals(
     detector: ObjectDetector,
     images: Sequence[bytes],
@@ -290,18 +308,20 @@ async def _detect_tiled_animals(
     cfg: DetectorConfig,
     indices: Collection[int],
 ) -> list[list[BoundingBox]]:
-    """Add the animals a detector finds in 2x2 overlapping tiles of each high-resolution frame in ``indices``."""
+    """Add the animals a detector finds in 2x2 overlapping tiles of high-resolution frames in ``indices``.
+
+    At most ``cfg.tile_max_frames`` frames are tiled, those nearest the middle. New boxes are untracked.
+    """
     span = (1 + cfg.tile_overlap) / 2
     regions = [(x, y, x + span, y + span) for y in (0.0, 1 - span) for x in (0.0, 1 - span)]
 
     def tile_frames() -> list[tuple[int, list[bytes]]]:
-        tiled = []
+        large = []
         for i in sorted(indices):
             with Image.open(BytesIO(images[i])) as frame:
-                large = max(frame.size) >= cfg.tile_min_side
-            if large:
-                tiled.append((i, crop_jpegs(images[i], regions, _TILE_MAX_SIDE)))
-        return tiled
+                if max(frame.size) >= cfg.tile_min_side:
+                    large.append(i)
+        return [(i, crop_jpegs(images[i], regions, _TILE_MAX_SIDE)) for i in _middle_out(large, cfg.tile_max_frames)]
 
     tiled = await asyncio.to_thread(tile_frames)
     if not tiled:
@@ -323,7 +343,7 @@ async def _detect_tiled_animals(
             if all(_overlap(box, other) < 0.5 for other in kept):
                 kept.append(box)
         merged[i].extend(kept)
-    return link_tracks(merged)
+    return merged
 
 
 def _stationary(track: Sequence[BoundingBox]) -> bool:
@@ -358,6 +378,35 @@ def _parked_vehicles_only(
         if _subject_of(box.label, trigger_labels) == "vehicle":
             tracks[box.track_id].append(box)
     return bool(tracks) and None not in tracks and all(len(t) >= 2 and _stationary(t) for t in tracks.values())
+
+
+def _without_parked_claims(vision: VisionResult) -> VisionResult:
+    """``vision`` without saying a vehicle is parked or stationary, which one still cannot show."""
+
+    def strip(text: str) -> str:
+        cleaned, n1 = _BARE_PARKED_SINGULAR_RE.subn("is in view", text)
+        cleaned, n2 = _BARE_PARKED_PLURAL_RE.subn("are in view", cleaned)
+        changed = bool(n1 or n2)
+
+        def drop(match: re.Match[str]) -> str:
+            nonlocal changed
+            if match.group("neg"):
+                return match.group(0)
+            changed = True
+            return ""
+
+        cleaned = _PARKED_TOKEN_RE.sub(drop, cleaned)
+        if not changed:
+            return text
+        cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", _MULTI_SPACE_RE.sub(" ", cleaned)).strip()
+        return cleaned[:1].upper() + cleaned[1:] if text[:1].isupper() else cleaned
+
+    return replace(
+        vision,
+        description=strip(vision.description),
+        headline=strip(vision.headline) if vision.headline else vision.headline,
+        tags=[tag for tag in vision.tags if not (set(tokenize_words(tag)) & _PARKED_WORDS)],
+    )
 
 
 def _tracked_through_view(
@@ -402,12 +451,14 @@ async def analyze_event(
     config: EngineConfig | None = None,
     session: aiohttp.ClientSession | None = None,
     classifier: WildlifeClassifier | None = None,
+    _slots: _InferenceSlots | None = None,
 ) -> PerceptionResult:
     """Perceive one event: align frames, ground the VLM in close-ups, reconcile wildlife.
 
     ``vision_client`` is usually a :class:`~keystone_perception.vlm.VisionClient`. ``detector``
-    fills in boxes when no frame carries any. ``embedder`` enables the CLIP-style species
-    cross-check. ``session`` is reused to fetch ``media_url`` frames.
+    fills in boxes when no frame carries any; the engine links them into tracks.
+    ``embedder`` enables the CLIP-style species cross-check. ``session`` is reused to fetch
+    ``media_url`` frames.
     """
     if not req.frames:
         raise ValueError("A perception request needs at least one frame")
@@ -430,23 +481,28 @@ async def analyze_event(
     triggers = {t for t in req.trigger_labels if t in SUBJECT_TYPES}
     boxes = [list(f.boxes) for f in frames]
     if detector is None and req.options.detector == "motion_diff":
-        detector = MotionDiffDetector(replace(cfg.detector, kind="motion_diff"), reference=reference)
+        motion = MotionDiffDetector(replace(cfg.detector, kind="motion_diff"), reference=reference)
+        detector = _ServiceDetector(motion, _slots) if _slots is not None else motion
+    inner_detector = detector.detector if isinstance(detector, _ServiceDetector) else detector
     detect = detector is not None and not any(boxes)
     if detect:
         boxes = [list(b) for b in await detector.detect(images)]
         mark = lap("detect", mark)
-    # The frames the model will see.
+    # The frames the model will see (respecting both EngineConfig and VisionClient's own cap).
+    vision_max_frames = getattr(getattr(vision_client, "config", None), "max_frames", cfg.vision.max_frames)
+    max_frames = max(1, min(cfg.vision.max_frames, vision_max_frames))
     if req.mode == "live_fast":
         keep = [0]
     elif req.mode == "vehicle_delta":
-        keep = sorted({0, len(frames) - 1})
+        keep = sorted({0, len(frames) - 1})[:max_frames]
     else:
-        keep = _subject_frames(boxes, cfg.vision.max_frames, req.trigger_labels)
+        keep = _subject_frames(boxes, max_frames, req.trigger_labels)
     if (
         detect
         and "animal" in triggers
         and cfg.detector.tile_min_side
-        and not isinstance(detector, MotionDiffDetector)
+        and cfg.detector.tile_max_frames > 0
+        and not isinstance(inner_detector, MotionDiffDetector)
         and not any(_subject_of(b.label, req.trigger_labels) == "animal" for fb in boxes for b in fb)
     ):
         boxes = await _detect_tiled_animals(detector, images, boxes, cfg.detector, keep)
@@ -458,6 +514,12 @@ async def analyze_event(
         if rejected and not any(boxes):
             lap("total", started)
             return _rejected("reflection", (), timings)
+    if detect and (
+        getattr(inner_detector, "relink_tracks", False)
+        or not any(b.track_id is not None for fb in boxes for b in fb)
+    ):
+        # Stateless detector boxes become tracks here, once glare is gone and with frame timestamps.
+        boxes = link_tracks(boxes, [f.timestamp_ms for f in frames])
 
     all_boxes = boxes
     detections = [b for frame_boxes in boxes for b in frame_boxes]
@@ -559,6 +621,9 @@ async def analyze_event(
         lap("total", started)
         return _rejected(reason, detections, timings)
 
+    if len(frames) == 1 and "vehicle" in (vision.subjects or ()):
+        vision = _without_parked_claims(vision)
+
     english = req.options.language.strip().casefold() in {"", "en", "english"}
     language = "" if english else req.options.language
     confirmed = None
@@ -649,29 +714,119 @@ class UnsupportedAdapterError(ValueError):
     """A request named a detector or embedder this service does not offer."""
 
 
+class _InferenceSlots:
+    """Allow at most ``limit`` model calls at once (0: no limit).
+
+    A slot stays taken until the call's work finishes, even when the request awaiting it is
+    cancelled: ONNX Runtime cannot stop a thread mid-inference, so freeing the slot then would let
+    abandoned inference pile up behind it.
+    """
+
+    def __init__(self, limit: int) -> None:
+        if limit < 0:
+            raise ValueError("The concurrency limit must be 0 (none) or positive")
+        self._semaphore = asyncio.Semaphore(limit) if limit else None
+        self._in_flight: set[asyncio.Task[Any]] = set()
+
+    async def run(self, call: Callable[[], Awaitable[Any]]) -> Any:
+        semaphore = self._semaphore
+        if semaphore is None:
+            return await call()
+        await semaphore.acquire()
+        try:
+            coro = call()
+        except BaseException:
+            semaphore.release()
+            raise
+
+        async def guarded() -> Any:
+            try:
+                return await coro
+            finally:
+                self._in_flight.discard(task)
+                semaphore.release()
+
+        task = asyncio.ensure_future(guarded())
+        self._in_flight.add(task)
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        return await asyncio.shield(task)
+
+    async def drain(self) -> None:
+        """Wait for any still-running shielded inference tasks to finish."""
+        while pending := [task for task in self._in_flight if not task.done()]:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
 class _ServiceDetector:
     """Serialize only the first inference, whether from warm-up or an event."""
 
-    def __init__(self, detector: ObjectDetector) -> None:
+    def __init__(self, detector: ObjectDetector, slots: _InferenceSlots) -> None:
         self.detector = detector
-        self.lock = asyncio.Lock()
+        self.slots = slots
+        self._init: asyncio.Task[list[list[BoundingBox]]] | None = None
         self.ready = False
 
+    async def _detect(self, frames: Sequence[bytes]) -> list[list[BoundingBox]]:
+        return await self.slots.run(lambda: self.detector.detect(frames))
+
+    def _start_init(self, frames: Sequence[bytes]) -> asyncio.Task[list[list[BoundingBox]]]:
+        async def run() -> list[list[BoundingBox]]:
+            try:
+                boxes = await self._detect(frames)
+                self.ready = True
+                return boxes
+            finally:
+                if self._init is task:
+                    self._init = None
+
+        task = asyncio.ensure_future(run())
+        self._init = task
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        return task
+
+    async def _await_init(self) -> None:
+        if self._init is None:
+            return
+        try:
+            await asyncio.shield(self._init)
+        except Exception:
+            # A failed cold load does not taint waiting callers; they retry.
+            return
+
     async def detect(self, frames: Sequence[bytes]) -> list[list[BoundingBox]]:
-        if not self.ready:
-            async with self.lock:
-                if not self.ready:
-                    boxes = await self.detector.detect(frames)
-                    self.ready = True
-                    return boxes
-        return await self.detector.detect(frames)
+        while not self.ready:
+            if self._init is not None:
+                await self._await_init()
+                continue
+            return await asyncio.shield(self._start_init(frames))
+        return await self._detect(frames)
 
     async def warm(self) -> None:
-        async with self.lock:
-            if not self.ready:
-                jpeg, _, _ = encode_jpeg(Image.new("RGB", (64, 64)), 64)
-                await self.detector.detect([jpeg])
-                self.ready = True
+        while not self.ready:
+            if self._init is not None:
+                await self._await_init()
+                continue
+            jpeg, _, _ = encode_jpeg(Image.new("RGB", (64, 64)), 64)
+            await asyncio.shield(self._start_init([jpeg]))
+            return
+
+    async def drain(self) -> None:
+        while (task := self._init) is not None and not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+
+
+class _ServiceEmbedder:
+    """An embedder whose calls share the service's inference slots."""
+
+    def __init__(self, embedder: MultimodalEmbedder, slots: _InferenceSlots) -> None:
+        self.embedder = embedder
+        self.slots = slots
+
+    async def embed_text(self, text: str) -> list[float]:
+        return await self.slots.run(lambda: self.embedder.embed_text(text))
+
+    async def embed_image_crops(self, image: bytes, regions: list[Region]) -> list[list[float]]:
+        return await self.slots.run(lambda: self.embedder.embed_image_crops(image, regions))
 
 
 class PerceptionService:
@@ -679,7 +834,8 @@ class PerceptionService:
 
     ``motion_diff`` and ``none`` are built in. ``detectors`` and ``embedders`` map further names
     (``workers_ai_detr``, ``yolox``, ``clip``, ``workers_ai``) to factories, called once on
-    first use so heavy local models load lazily.
+    first use so heavy local models load lazily. ``max_concurrent_analyses`` (0: no limit) caps how
+    many requests run detection or crop embedding at once; vision model calls are not limited.
     """
 
     def __init__(
@@ -690,10 +846,13 @@ class PerceptionService:
         detectors: Mapping[str, Callable[[], ObjectDetector]] | None = None,
         embedders: Mapping[str, Callable[[], MultimodalEmbedder]] | None = None,
         session: aiohttp.ClientSession | None = None,
+        max_concurrent_analyses: int = 0,
     ) -> None:
         self.vision_client = vision_client
         self.config = config
         self.session = session
+        self.max_concurrent_analyses = max_concurrent_analyses
+        self._slots = _InferenceSlots(max_concurrent_analyses)
         self._factories: dict[str, Mapping[str, Callable[[], Any]]] = {
             "detector": dict(detectors or {}), "embedder": dict(embedders or {}),
         }
@@ -721,10 +880,12 @@ class PerceptionService:
             # Factories are synchronous. The detector and classifier lock their own lazy loads.
             adapter = factories[name]()
             if kind == "detector":
-                adapter = _ServiceDetector(adapter)
+                adapter = _ServiceDetector(adapter, self._slots)
             else:
                 wildlife = (self.config or EngineConfig()).wildlife
+                # Prompt embeddings are a one-off per process (or cached on disk), so they skip the slots.
                 self._classifiers[name] = WildlifeClassifier(adapter, config=wildlife)
+                adapter = _ServiceEmbedder(adapter, self._slots)
             self._built[kind, name] = adapter
         return self._built[kind, name]
 
@@ -765,12 +926,17 @@ class PerceptionService:
             config=self.config,
             session=self.session,
             classifier=self._classifiers.get(name),
+            _slots=self._slots,
         )
 
     async def close(self) -> None:
-        """Close the adapters this service built (those with an async ``close()``)."""
+        """Wait for in-flight inference, then close the adapters this service built."""
+        await self._slots.drain()
+        for adapter in tuple(self._built.values()):
+            if isinstance(adapter, _ServiceDetector):
+                await adapter.drain()
         for adapter in self._built.values():
-            target = adapter.detector if isinstance(adapter, _ServiceDetector) else adapter
+            target = adapter.detector if isinstance(adapter, _ServiceDetector) else adapter.embedder
             if (close := getattr(target, "close", None)) is not None:
                 await close()
         self._built.clear()
