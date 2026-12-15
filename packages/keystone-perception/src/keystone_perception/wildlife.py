@@ -4,9 +4,15 @@ in a multimodal (CLIP-style) embedding space."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import re
+import tempfile
+import zipfile
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -14,6 +20,7 @@ from .adapters import MultimodalEmbedder, TagVocabulary, l2_normalize
 from .config import WildlifeConfig
 from .taxonomy import (
     BIGRAM_SPECIES_ALIASES,
+    BIRD_SPECIES,
     OTHER_BIRD_BIGRAMS,
     OTHER_BIRD_SINGULARS,
     OTHER_NON_BIRD_BIGRAMS,
@@ -448,6 +455,43 @@ def extract_vlm_animals(description: str, tags: Sequence[str] = ()) -> VlmAnimal
     )
 
 
+_BIRDS = BIRD_SPECIES | OTHER_BIRD_SINGULARS | {" ".join(pair) for pair in OTHER_BIRD_BIGRAMS} | {"bird"}
+_PET_TIE_RE = re.compile(r"\b(?:dog|cat)\s*(?:or|/)\s*(?:a\s+|an\s+|small\s+)?(?:dog|cat)\b", re.IGNORECASE)
+
+
+def corroborated_species(
+    subclasses: set[str],
+    animals: Sequence[str],
+    description: str,
+    tags: Sequence[str],
+    *,
+    animal_evidence: str | None = None,
+) -> tuple[str | None, bool]:
+    """Return a VLM name supported by COCO and whether it breaks a dog/cat tie.
+
+    Never introduce a detector-only species. Wild canids often box as dogs.
+    """
+    named = _extract_structured_animals(animals, ["animal"])
+    prose = extract_vlm_animals(description, tags)
+    labels = set(named.canonical + named.other + prose.canonical + prose.other)
+    if named.denies_animals or prose.denies_animals or labels.intersection(prose.negated_canonical):
+        return None, False
+    if "bird" in subclasses and labels <= _BIRDS:
+        birds = labels - {"bird"} or labels
+        if len(birds) == 1:
+            return next(iter(birds)), False
+    supported = labels & subclasses & {"dog", "cat", "horse", "cow", "sheep", "bear"}
+    if len(supported) == 1:
+        if len(labels) == 1:
+            return next(iter(supported)), False
+        prose_pets = set(prose.canonical) & {"dog", "cat"}
+        if labels == {"dog", "cat"} and (
+            _PET_TIE_RE.search(description) or (animal_evidence == "uncertain" and len(prose_pets) < 2)
+        ):
+            return next(iter(supported)), True
+    return None, False
+
+
 def assess_animal_detail(
     evidence: str | None,
     animals: Sequence[str] | None,
@@ -658,6 +702,37 @@ def reconcile_wildlife_with_vlm(
     )
 
 
+_PROMPTS = [f"a security camera photo of a {sp} outdoors" for sp in SPECIES]
+_PROMPTS.extend(f"a security camera photo of {bg}" for bg in _BACKGROUND)
+_PROMPT_HASH = hashlib.sha256(json.dumps(_PROMPTS).encode()).hexdigest()
+
+
+def _read_prompts(path: Path, dimensions: int | None) -> np.ndarray | None:
+    try:
+        with np.load(path, allow_pickle=False) as data:
+            matrix = data["prompts"]
+        if matrix.ndim != 2 or len(matrix) != len(_PROMPTS) or matrix.dtype != np.float64:
+            return None
+        if dimensions is not None and matrix.shape[1] != dimensions:
+            return None
+        if np.allclose(np.linalg.norm(matrix, axis=1), 1):
+            return matrix
+    except (OSError, ValueError, KeyError, EOFError, TypeError, zipfile.BadZipFile):
+        pass
+    return None
+
+
+def _write_prompts(path: Path, matrix: np.ndarray) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            temp = Path(tmp) / path.name
+            np.savez(temp, prompts=matrix)
+            temp.replace(path)
+    except OSError:
+        pass  # A read-only or full cache must not prevent inference.
+
+
 class WildlifeClassifier:
     def __init__(
         self,
@@ -671,17 +746,34 @@ class WildlifeClassifier:
         self._prompts: np.ndarray | None = None
         self._lock = asyncio.Lock()
 
+    async def warm(self) -> np.ndarray:
+        async with self._lock:
+            if self._prompts is not None:
+                return self._prompts
+            dimensions = getattr(self.embedder, "dimensions", None)
+            identity = getattr(self.embedder, "cache_id", None) or getattr(self.embedder, "model_name", None)
+            path = None
+            if self.config.cache_dir and isinstance(identity, str) and identity.strip():
+                cls = type(self.embedder)
+                key = json.dumps([cls.__module__, cls.__qualname__, identity, dimensions, _PROMPT_HASH]).encode()
+                path = Path(self.config.cache_dir) / f"wildlife-{hashlib.sha256(key).hexdigest()}.npz"
+                self._prompts = await asyncio.to_thread(_read_prompts, path, dimensions)
+                if self._prompts is not None:
+                    return self._prompts
+
+            batch = getattr(self.embedder, "embed_texts", None)
+            vectors = await batch(_PROMPTS) if batch else [await self.embedder.embed_text(p) for p in _PROMPTS]
+            if len(vectors) != len(_PROMPTS):
+                raise ValueError("Expected one embedding per wildlife prompt")
+            self._prompts = np.asarray([l2_normalize(vec, dimensions) for vec in vectors])
+            if path:
+                await asyncio.to_thread(_write_prompts, path, self._prompts)
+            return self._prompts
+
     async def classify(self, embedding: list[float]) -> WildlifeResult | None:
         crop = l2_normalize(embedding)
-        async with self._lock:
-            if self._prompts is None:
-                subjects = [f"a {s} outdoors" for s in SPECIES] + list(_BACKGROUND)
-                vectors = []
-                for subject in subjects:
-                    vec = await self.embedder.embed_text(f"a security camera photo of {subject}")
-                    vectors.append(l2_normalize(vec))
-                self._prompts = np.asarray(vectors)
-        scores = self._prompts @ crop
+        prompts = self._prompts if self._prompts is not None else await self.warm()
+        scores = prompts @ crop
         candidates = scores[: len(SPECIES)]
         runner_up, best = np.argsort(candidates)[-2:]
         score = float(scores[best])
