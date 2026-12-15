@@ -4721,7 +4721,9 @@ class AiPortService:
         elif selected and selected.observed:
             observed = selected.observed
             observed_source = "onvif_profile_probe"
-        elif paired_observed:
+        elif paired_observed and (
+            cam.analysis_mode != "profile" or (selected is not None and selected.matches_paired_stream)
+        ):
             observed = paired_observed
             observed_source = "paired_stream_observation"
         else:

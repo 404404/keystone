@@ -1867,6 +1867,34 @@ def test_analysis_status_classifies_bitrate_difference_as_advisory(tmp_path):
     assert state["streamAdvisoryFields"] == {"bitrateKbps": True}
 
 
+@pytest.mark.parametrize("catalog_present", [False, True])
+def test_independent_profile_without_probe_does_not_report_paired_media(tmp_path, catalog_present):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.analysis_mode = "profile"
+    cam.analysis_profile_token = "profile-minor"
+    cam.profile_observed_paired = {"codec": "h264", "width": 2560, "height": 1440, "fps": 25}
+    if catalog_present:
+        cam.profile_catalog = [OnvifProfileStream(
+            OnvifProfile(
+                token="profile-minor", encoding="H264", width=640, height=360, fps=1, bitrate_kbps=512
+            ),
+            "rtsp://localhost/minor",
+            playback={"status": "failed"},
+        )]
+
+    state = svc._analysis_stream_status(cam, 100.0)
+
+    assert state["observed"] is None
+    assert state["observedSource"] is None
+    assert state["streamMismatch"] is None
+    assert state["inputResolution"]["width"] is None
+
+    cam.analysis_mode = "follow_protect"
+    state = svc._analysis_stream_status(cam, 100.0)
+    assert state["observedSource"] == "paired_stream_observation"
+    assert state["observed"]["width"] == 2560
+
+
 async def test_reader_diagnostics_report_low_fps_for_same_live_process(tmp_path):
     svc, cam = _analyzer_camera(tmp_path)
     stop = asyncio.Event()
