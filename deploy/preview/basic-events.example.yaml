@@ -1,0 +1,19 @@
+# Partial overlay for a separate Preview instance. Merge into its configuration.
+# Keep its identity, credentials, network and state directory independent.
+device:
+  enabled: false
+aiport:
+  enabled: true
+  detector_variant: yolox_tiny
+  detector_threads: 1
+  detect_fps: 1.0
+  analyze_max_width: 640
+  snapshot_max_width: 0
+  package_enabled: false
+  animal_clip_verify: false
+  audio_vad_enabled: false
+  audio_alarms_enabled: false
+faces:
+  enabled: false
+lpr:
+  enabled: false

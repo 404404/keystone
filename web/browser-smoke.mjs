@@ -83,6 +83,14 @@ const state = {
         configuredLprProvider: null,
         inferenceCount: 12,
         inferenceFailures: 0,
+        basicEventEvidence: {
+          supported: ["person", "vehicle", "animal"],
+          enabled: ["person", "vehicle"],
+          recognized: { person: 3, vehicle: 2, animal: 0 },
+          sentEnter: { person: 1, vehicle: 1, animal: 0 },
+          protectReceived: null,
+          recordingVerified: null,
+        },
         streamMismatch: true,
         streamMismatchFields: { codec: false, width: false, height: false, fps: false, bitrateKbps: true },
         streamStructuralMismatch: false,
@@ -443,6 +451,9 @@ try {
   await page.getByText("Reader generation", { exact: true }).waitFor()
   await page.getByRole("tab", { name: "Camera Settings" }).click()
   await page.getByText("Actual analysis frame:").waitFor()
+  await page.getByText("Basic event evidence", { exact: true }).waitFor()
+  assert(await page.getByText(/Recognized: 3.*Sent enter events: 1/).isVisible())
+  assert(await page.getByText("Protect receipt and recording verification: unknown").isVisible())
 
   // Locale is persistent and changing it does not clear the management session.
   await page.getByRole("button", { name: "Language" }).click()

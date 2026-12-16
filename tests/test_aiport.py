@@ -59,6 +59,42 @@ def _encode_jpeg(img: Image.Image) -> bytes:
     return buf.getvalue()
 
 
+async def _inline_inference(_camera, operation):
+    return await operation()
+
+
+def test_local_disabled_features_override_protect_requested_types(tmp_path):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.package_enabled = False
+    svc.config.lpr.enabled = False
+    svc.config.faces.enabled = False
+    svc._handle_smart_detect_settings({
+        "deviceID": cam.device_id,
+        "objectTypes": ["person", "vehicle", "animal", "package", "licensePlate", "face"],
+    })
+    assert svc._tracker_types(cam) == {"person", "vehicle", "animal"}
+    assert svc.status()["pairedCameras"][0]["effectiveSmartDetectTypes"] == ["animal", "person", "vehicle"]
+    assert not svc._package_enabled_for(cam)
+    assert not svc._lpr_ready_for(cam)
+
+
+async def test_basic_event_evidence_distinguishes_send_from_receipt(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.enabled_types = {"person", "vehicle"}
+    cam.basic_detection_counts.update({"person": 3, "vehicle": 2})
+    monkeypatch.setattr(svc, "_send_msg", AsyncMock(side_effect=[0, 1, 2]))
+    payload = {"edgeType": "enter", "descriptors": [{"objectType": "person"}]}
+    await svc._emit_smart_event(cam, payload)
+    await svc._emit_smart_event(cam, payload)
+    await svc._emit_smart_event(cam, {**payload, "edgeType": "moving"})
+    evidence = svc._analysis_stream_status(cam, 100.0)["basicEventEvidence"]
+    assert evidence["enabled"] == ["person", "vehicle"]
+    assert evidence["recognized"] == {"person": 3, "vehicle": 2, "animal": 0}
+    assert evidence["sentEnter"] == {"person": 1, "vehicle": 0, "animal": 0}
+    assert evidence["protectReceived"] is None
+    assert evidence["recordingVerified"] is None
+
+
 def _make_jpeg(color: tuple[int, int, int] = (200, 40, 40)) -> bytes:
     return _encode_jpeg(Image.new("RGB", (320, 180), color))
 
@@ -1806,6 +1842,9 @@ def _analyzer_camera(tmp_path, lpr=None):
     cfg.acceleration.ffmpeg_hwaccel = "vaapi"
     cfg.resolve_defaults()
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector(), lpr=lpr)
+    # These reader/clock tests use synthetic instantaneous subprocesses. The
+    # scheduler has separate concurrency and cancellation tests.
+    svc._basic_inference_gate.run = _inline_inference
     cam = PairedCameraState(device_id="GATE", stream_url="rtsp://localhost/gate")
     cam.tracker = SmartDetectTracker(device_id=cam.device_id, snapshots=svc.snapshots)
     svc._cameras[cam.device_id] = cam
@@ -3528,9 +3567,16 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
         return [Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))]
 
     monkeypatch.setattr(svc.detector, "detect", detect)
+    # The synthetic subprocess supplies source PTS independently of inference time.
+    async def source_pts(_clock, sequence, _timeout, **_kwargs):
+        return (sequence - 1) * 1000
+
+    monkeypatch.setattr(aiport.CameraClock, "_frame_pts", source_pts)
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
     proc = SimpleNamespace(
         stdout=SimpleNamespace(read=next_frame),
-        stderr=None,
+        stderr=stderr,
         returncode=0,
         wait=AsyncMock(return_value=0),
     )
@@ -3614,11 +3660,17 @@ async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
     async def fake_exec(*args, **_kwargs):
         assert args[args.index("-i") + 1] == "pipe:0"
         stdin = SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), is_closing=lambda: False, transport=None)
+        stderr = asyncio.StreamReader()
+        stderr.feed_eof()
         return SimpleNamespace(
-            stdin=stdin, stdout=SimpleNamespace(read=next_frame), stderr=None,
+            stdin=stdin, stdout=SimpleNamespace(read=next_frame), stderr=stderr,
             returncode=0, wait=AsyncMock(return_value=0),
         )
 
+    async def source_pts(_clock, sequence, _timeout, **_kwargs):
+        return (sequence - 1) * 1500
+
+    monkeypatch.setattr(aiport.CameraClock, "_frame_pts", source_pts)
     monkeypatch.setattr(svc.detector, "detect", detect)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     await svc._analyze_camera_loop(cam)

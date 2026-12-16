@@ -864,8 +864,7 @@ async def test_camera_analysis_settings_write_requires_management_and_rejects_ur
             "lprProvider": "disabled",
             "name": "Entry",
         },
-        {"deviceId": "CAM1", "profileToken": "minor", "maxWidth": None, "detectFps": None,
-         "name": "activation-failure"},
+        {"deviceId": "CAM1", "profileToken": "minor", "name": "activation-failure"},
     ]
 
 

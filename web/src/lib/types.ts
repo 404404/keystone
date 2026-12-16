@@ -293,6 +293,7 @@ export interface OnvifProfileOption {
   name: string
   token: string
   discovered?: boolean
+  matchesPairedStream?: boolean
   sourceMatched?: boolean
   playable?: boolean
   status?: "discovered" | "not_observed" | "incompatible" | "source_matched" | "playable" | "failed"
@@ -305,6 +306,12 @@ export interface OnvifProfileOption {
     transport?: string
     probeStage?: string
     probeComplete?: boolean
+    probeAttemptedAt?: string
+    probeAttempts?: number
+    probeExitCode?: number | null
+    probeElapsedMs?: number | null
+    cachedEvidenceStale?: boolean
+    cachedObservedAt?: string | null
     rtspNegotiated?: boolean | null
     mediaPackets?: number | null
     keyFrameObserved?: boolean | null
@@ -392,6 +399,16 @@ export interface AnalysisStreamStatus {
   protectDeclared?: OnvifVideoParameters
   observedPairedStream?: OnvifVideoParameters | null
   observedSource?: string | null
+  activeReaderObserved?: (OnvifVideoParameters & {
+    observedAt?: string
+    readerGeneration?: number
+    analysisGeneration?: number
+    profileMatched?: boolean | null
+    fpsSource?: string
+  }) | null
+  probeObserved?: (OnvifVideoParameters & { observedAt?: string }) | null
+  probePlayback?: OnvifProfileOption["playback"]
+  probeEvidenceStale?: boolean
   profileDiscoveryStatus?: string
   profileDiscoveryTimestamp?: string | null
   availableProfiles?: Array<{
@@ -431,6 +448,8 @@ export interface AnalysisStreamStatus {
   configuredLprProvider?: "native" | "disabled" | null
   friendlyNameOverride?: string | null
   analysisFpsTarget?: number | null
+  sourceFpsNominal?: number | null
+  analysisSourceRateLimited?: boolean
   analysisFpsObserved?: number | null
   analysisFpsWindowSeconds?: number
   analysisFpsWindowSampleCount?: number
@@ -487,6 +506,14 @@ export interface AnalysisStreamStatus {
   frameCount?: number
   detectionCount?: number
   eventCount?: number
+  basicEventEvidence?: {
+    supported: string[]
+    enabled: string[]
+    recognized: Record<string, number>
+    sentEnter: Record<string, number>
+    protectReceived: null
+    recordingVerified: null
+  }
   streamMismatch?: boolean | null
   streamMismatchFields?: Record<string, boolean> | null
   streamStructuralMismatch?: boolean | null

@@ -536,6 +536,9 @@ def profile_view_compatibility_result(
         candidate.source_mirror,
     )
     paired_view = (paired.source_bounds, paired.source_rotation, paired.source_mirror)
+    # A shared configuration token cannot override contradictory geometry.
+    if any(a is not None and b is not None and a != b for a, b in zip(candidate_view, paired_view, strict=True)):
+        return False, "source_view_mismatch"
     same_source_view = bool(
         candidate.source_config_token
         and candidate.source_config_token == paired.source_config_token

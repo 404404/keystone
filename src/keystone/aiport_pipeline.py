@@ -5,8 +5,58 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import Counter, deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import TypeVar
+from weakref import WeakValueDictionary
+
+T = TypeVar("T")
+
+
+class FairInferenceGate:
+    """Bound concurrent inference and take one slot per camera in FIFO order.
+
+    Running native inference survives caller cancellation until it finishes.
+    This keeps its slot occupied and prevents overlapping work for that camera.
+    """
+
+    def __init__(self, slots: int) -> None:
+        self._slots = asyncio.Semaphore(max(1, slots))
+        self._camera_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._tasks: set[asyncio.Task] = set()
+
+    async def run(self, camera_id: str, operation: Callable[[], Awaitable[T]]) -> T:
+        lock = self._camera_locks.get(camera_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._camera_locks[camera_id] = lock
+        started = False
+
+        async def execute() -> T:
+            nonlocal started
+            async with lock, self._slots:
+                started = True
+                return await operation()
+
+        task = asyncio.create_task(execute())
+        self._tasks.add(task)
+
+        def finish(done: asyncio.Task) -> None:
+            self._tasks.discard(done)
+            if not done.cancelled():
+                done.exception()  # Retrieve errors even if the caller was cancelled.
+
+        task.add_done_callback(finish)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not started:
+                task.cancel()
+            raise
+
+    async def drain(self) -> None:
+        while self._tasks:
+            await asyncio.gather(*tuple(self._tasks), return_exceptions=True)
 
 ANALYZER_PENDING_FRAMES = 2
 ANALYZER_PENDING_BYTES = 8 * 1024 * 1024

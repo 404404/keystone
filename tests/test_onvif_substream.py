@@ -116,6 +116,19 @@ def test_profile_source_token_must_be_explicit_and_view_mapping_must_be_proven()
     assert profile_view_compatibility(unknown_view, paired) is None
 
 
+@pytest.mark.parametrize("change", [
+    {"source_bounds": (10, 0, 1910, 1080)},
+    {"source_rotation": 90},
+    {"source_mirror": "on"},
+])
+def test_shared_source_configuration_cannot_override_conflicting_view(change):
+    paired = OnvifProfile("main", "H264", 1920, 1080, 25, 4096, "source-a",
+                          source_config_token="cfg-a", source_bounds=(0, 0, 1920, 1080),
+                          source_rotation=0, source_mirror="off")
+    candidate = replace(paired, token="sub", width=640, height=360, **change)
+    assert profile_view_compatibility_result(candidate, paired) == (False, "source_view_mismatch")
+
+
 def test_profile_view_compatibility_uses_observed_display_aspect_for_anamorphic_streams():
     paired = OnvifProfile(
         "main", "H264", 1920, 1080, 25, 4096, "source-a", source_config_token="cfg-a"
@@ -264,9 +277,12 @@ async def test_profile_refresh_keeps_analyzer_input_and_hides_rtsp_uri(tmp_path:
             "fps": 14.8,
             "observedAt": active_reader_observed_at,
         }
+        cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=123)
+        cam.analysis_reader_input_mode = "shared_flv"
+        cam.analysis_reader_analysis_generation = cam.analysis_generation
         status = svc.status()["pairedCameras"][0]
         assert status["analysisStream"]["observedAt"] == active_reader_observed_at
-        assert status["analysisStream"]["observedSource"] == "active_rtsp_reader"
+        assert status["analysisStream"]["observedSource"] == "paired_rtsp_reader"
         assert (
             status["analysisStream"]["observedAt"]
             != status["analysisStream"]["profileDiscoveryTimestamp"]
@@ -315,8 +331,9 @@ def _paired_and_minor_profiles() -> tuple[OnvifProfileStream, OnvifProfileStream
     return paired, minor
 
 
+@pytest.mark.parametrize("failure", ["exception", "failed", "timeout"])
 async def test_failed_profile_revalidation_preserves_old_evidence_as_ineligible_cache(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, failure: str
 ):
     cfg = Config(state_dir=tmp_path / "state")
     cfg.aiport.enabled = True
@@ -336,21 +353,84 @@ async def test_failed_profile_revalidation_preserves_old_evidence_as_ineligible_
     monkeypatch.setattr(
         "keystone.aiport.probe_paired_relay", AsyncMock(return_value=paired.observed)
     )
-    monkeypatch.setattr(
-        "keystone.aiport.verify_rtsp_profile_transport",
-        AsyncMock(side_effect=RuntimeError("synthetic probe failure")),
+    probe = (
+        AsyncMock(side_effect=RuntimeError("synthetic probe failure"))
+        if failure == "exception"
+        else AsyncMock(return_value={
+            "status": "failed" if failure == "failed" else "not_observed",
+            "reason": "probe_failed" if failure == "failed" else "probe_timeout",
+            "probeStage": "ffprobe_count_frames",
+            "probeExitCode": 1 if failure == "failed" else None,
+        })
     )
+    monkeypatch.setattr("keystone.aiport.verify_rtsp_profile_transport", probe)
 
     assert await svc.refresh_onvif_profiles(cam.device_id, trigger="manual")
 
     refreshed = next(item for item in cam.profile_catalog if item.profile.token == "minor")
     assert refreshed.observed == minor.observed
-    assert refreshed.playback["status"] == "not_observed"
+    assert refreshed.playback["status"] == ("failed" if failure == "failed" else "not_observed")
+    if failure != "exception":
+        assert refreshed.playback["reason"] == ("probe_failed" if failure == "failed" else "probe_timeout")
+        assert refreshed.playback["probeStage"] == "ffprobe_count_frames"
     assert refreshed.playback["cachedStatus"] == "playable"
     assert refreshed.playback["cachedEvidenceStale"] is True
+    assert refreshed.playback["cachedObservedAt"] == minor.observed["observedAt"]
     assert svc._profile_eligibility_reason(cam, refreshed) == "media_evidence_stale"
     assert cam.profile_discovery_status == "partial"
     assert cam.profile_catalog_stale is False
+    cam.profile_last_attempt_mono = 0
+    svc._profile_global_last_attempt_mono = 0
+    assert await svc.refresh_onvif_profiles(cam.device_id, trigger="scheduled")
+    repeated = next(item for item in cam.profile_catalog if item.profile.token == "minor")
+    assert repeated.observed == minor.observed
+    assert repeated.playback["cachedEvidenceStale"] is True
+
+
+@pytest.mark.parametrize("runtime_changed", [False, True])
+async def test_active_profile_probe_failure_only_blocks_changed_runtime(
+    tmp_path: Path, monkeypatch, runtime_changed: bool
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())
+    paired, minor = _paired_and_minor_profiles()
+    cam = PairedCameraState(device_id="CAM_ACTIVE", stream_url=paired.rtsp_url)
+    cam.profile_catalog = [paired, minor]
+    cam.analysis_mode = "profile"
+    cam.analysis_profile_token = minor.profile.token
+    cam.analysis_source_token = minor.profile.source_token
+    cam.analysis_source_config_token = minor.profile.source_config_token
+    cam.analysis_generation = 7
+    cam.analysis_reader_generation = 3
+    cam.analysis_reader_input_observed = {
+        **minor.observed,
+        "width": 320 if runtime_changed else 640,
+        "profileMatched": True,
+        "readerGeneration": 3,
+        "analysisGeneration": 7,
+    }
+    svc._cameras[cam.device_id] = cam
+    monkeypatch.setattr(svc, "_analysis_profile_is_active", lambda *_args: True)
+    monkeypatch.setattr("keystone.aiport.discover_onvif_profiles", AsyncMock(return_value=[paired, minor]))
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    monkeypatch.setattr("keystone.aiport.probe_paired_relay", AsyncMock(return_value=paired.observed))
+    monkeypatch.setattr(
+        "keystone.aiport.verify_rtsp_profile_transport",
+        AsyncMock(return_value={"status": "failed", "reason": "probe_failed"}),
+    )
+    analyzer = cam.analyzer_task = asyncio.create_task(asyncio.sleep(60))
+    try:
+        assert await svc.refresh_onvif_profiles(cam.device_id)
+        assert cam.analysis_blocked is runtime_changed
+        assert cam.analysis_generation == (8 if runtime_changed else 7)
+        refreshed = next(item for item in cam.profile_catalog if item.profile.token == "minor")
+        assert refreshed.playback["cachedEvidenceStale"] is True
+        assert svc._profile_eligibility_reason(cam, refreshed) == "media_evidence_stale"
+    finally:
+        analyzer.cancel()
+        await asyncio.gather(analyzer, return_exceptions=True)
 
 
 async def test_failed_onvif_refresh_blocks_cached_profile_selection(tmp_path: Path, monkeypatch):
@@ -615,6 +695,10 @@ async def test_analysis_profile_selection_persists_binding_without_changing_prot
         cam.analysis_status = "active"
         cam.latest_frame_at = 1.0
         cam.analysis_consumer_last_completed_mono = 1.0
+        cam.analysis_reader_input_id = svc._media_input_id(svc._analysis_stream_url(cam))
+        cam.analysis_reader_input_observed = {"codec": "h264", "width": 1920, "height": 1080}
+        cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=123)
+        cam.analysis_reader_analysis_generation = cam.analysis_generation
         cam.analysis_ready_event.set()
 
     monkeypatch.setattr(svc, "_ensure_analyzer", activate_analysis)
@@ -725,6 +809,66 @@ async def test_effective_noop_analysis_settings_do_not_restart_or_reset_camera(t
     assert cam.analyzer_task is task
     tracker.reset_geometry.assert_not_called()
     ensure_analyzer.assert_not_called()
+
+
+async def test_omitted_profile_preserves_fixed_intent_and_explicit_null_clears(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="020000000001", stream_url="rtsp://127.0.0.1/main")
+    cam.analysis_mode = "profile"
+    cam.analysis_profile_token = "minor"
+    cam.analysis_source_token = "source-a"
+    cam.analysis_source_config_token = "config-a"
+    cam.analysis_blocked = True  # Metadata edits work even while discovery is unavailable.
+    svc._cameras[cam.device_id] = cam
+    svc._analysis_profiles[cam.device_id] = {
+        "profileToken": "minor", "sourceToken": "source-a", "sourceConfigToken": "config-a",
+    }
+    restart = Mock()
+    monkeypatch.setattr(svc, "_ensure_analyzer", restart)
+    await svc.update_analysis_profile({"deviceId": cam.device_id, "name": "Entry"})
+    assert cam.analysis_profile_token == "minor" and cam.analysis_blocked
+    assert svc._analysis_profiles[cam.device_id]["sourceConfigToken"] == "config-a"
+    restart.assert_not_called()
+
+    def activate(_cam):
+        now = time.monotonic()
+        cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=123)
+        cam.analysis_reader_analysis_generation = cam.analysis_generation
+        cam.analysis_reader_input_id = svc._media_input_id(cam.stream_url)
+        cam.analysis_consumer_last_completed_mono = now
+        cam.analysis_ready_event.set()
+
+    monkeypatch.setattr(svc, "_ensure_analyzer", activate)
+    await svc.update_analysis_profile({"deviceId": cam.device_id, "profileToken": None})
+    assert cam.analysis_mode == "follow_protect"
+    assert "profileToken" not in svc._analysis_profiles[cam.device_id]
+
+
+async def test_locking_same_paired_source_preserves_reader_and_intent(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    paired, _ = _paired_and_minor_profiles()
+    cam = PairedCameraState(device_id="020000000001", stream_url=paired.rtsp_url)
+    cam.profile_catalog = [paired]
+    cam.analysis_generation = cam.analysis_reader_analysis_generation = 7
+    cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=123)
+    cam.analysis_reader_input_id = svc._media_input_id(cam.stream_url)
+    cam.latest_frame_at = cam.analysis_consumer_last_completed_mono = time.monotonic()
+    svc._cameras[cam.device_id] = cam
+    restart = Mock()
+    monkeypatch.setattr(svc, "_ensure_analyzer", restart)
+    result = await svc.update_analysis_profile({"deviceId": cam.device_id, "profileToken": paired.profile.token})
+    assert not result["readerRestarted"]
+    assert cam.analysis_generation == 7
+    assert cam.analysis_mode == "profile"
+    assert svc._analysis_profiles[cam.device_id]["profileToken"] == paired.profile.token
+    assert svc._analysis_profiles[cam.device_id]["sourceToken"] == paired.profile.source_token
+    restart.assert_not_called()
 
 
 async def test_camera_metadata_and_lpr_overrides_persist_without_reader_restart(tmp_path, monkeypatch):
@@ -1015,6 +1159,10 @@ async def test_profile_candidate_can_use_declared_paired_geometry_when_shared_re
         cam.analysis_reader_analysis_generation = cam.analysis_generation
         cam.analysis_reader_started_mono = now - 0.1
         cam.analysis_consumer_last_completed_mono = now
+        cam.analysis_reader_input_id = svc._media_input_id(svc._analysis_stream_url(cam))
+        cam.analysis_reader_input_observed = {
+            "codec": "h264", "width": 704, "height": 576,
+        }
         cam.analysis_ready_event.set()
 
     monkeypatch.setattr(svc, "_ensure_analyzer", start_analyzer)
@@ -1123,7 +1271,8 @@ async def test_candidate_that_fails_to_activate_restores_the_previous_analysis_s
     assert cam.analysis_switch_failure == expected_failure
     assert cam.analysis_fallback_count == 1
     assert cam.analysis_generation == 2
-    assert json.loads(svc._analysis_profile_path.read_text(encoding="utf-8"))["cameras"] == {}
+    assert svc._analysis_profiles == {}
+    assert not svc._analysis_profile_path.exists()
 
 
 @pytest.mark.parametrize(
@@ -1195,6 +1344,8 @@ async def test_profile_activation_uses_hardened_direct_rtsp_for_observed_codec(
         cam.analysis_reader_analysis_generation = cam.analysis_generation
         cam.analysis_reader_started_mono = now - 0.1
         cam.analysis_consumer_last_completed_mono = now
+        cam.analysis_reader_input_id = svc._media_input_id(svc._analysis_stream_url(cam))
+        cam.analysis_reader_input_observed = dict(verify.return_value["observed"])
         cam.analysis_ready_event.set()
 
     monkeypatch.setattr(svc, "_ensure_analyzer", start_analyzer)
@@ -1293,6 +1444,9 @@ async def test_profile_activation_waits_for_old_analyzer_cleanup_before_starting
         _cam.analysis_reader_analysis_generation = _cam.analysis_generation
         _cam.analysis_reader_started_mono = now - 0.1
         _cam.analysis_consumer_last_completed_mono = now
+        _cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=654)
+        _cam.analysis_reader_input_id = svc._media_input_id(svc._analysis_stream_url(_cam))
+        _cam.analysis_reader_input_observed = {"codec": "hevc", "width": 640, "height": 360}
         _cam.analysis_ready_event.set()
 
     monkeypatch.setattr(svc, "_ensure_analyzer", start_replacement)
@@ -1375,7 +1529,8 @@ async def test_profile_activation_exception_is_rolled_back_and_sanitized(tmp_pat
     assert cam.analysis_generation == 2
     assert cam.analysis_switch_failure == "candidate_activation_failed"
     assert starts == 2
-    assert json.loads(svc._analysis_profile_path.read_text(encoding="utf-8"))["cameras"] == {}
+    assert svc._analysis_profiles == {}
+    assert not svc._analysis_profile_path.exists()
 
 
 async def test_failed_candidate_validation_preserves_old_consumer_generation(tmp_path, monkeypatch):
@@ -1424,7 +1579,7 @@ async def test_failed_candidate_validation_preserves_old_consumer_generation(tmp
         await asyncio.gather(old_consumer, return_exceptions=True)
 
 
-async def test_candidate_persistence_failure_keeps_old_consumer_generation(tmp_path, monkeypatch):
+async def test_candidate_persistence_failure_rolls_back_after_consumer_validation(tmp_path, monkeypatch):
     cfg = Config(state_dir=tmp_path / "state")
     cfg.aiport.enabled = True
     cfg.resolve_defaults()
@@ -1459,16 +1614,27 @@ async def test_candidate_persistence_failure_keeps_old_consumer_generation(tmp_p
     def fail_persist(_settings):
         raise OSError("synthetic persistence failure")
 
+    def activate(_cam):
+        now = time.monotonic()
+        _cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=123)
+        _cam.analysis_reader_generation += 1
+        _cam.analysis_reader_analysis_generation = _cam.analysis_generation
+        _cam.analysis_reader_input_id = svc._media_input_id(svc._analysis_stream_url(_cam))
+        _cam.analysis_reader_input_observed = {"codec": "hevc", "width": 640, "height": 360}
+        _cam.analysis_consumer_last_completed_mono = now
+        _cam.analysis_ready_event.set()
+
+    monkeypatch.setattr(svc, "_ensure_analyzer", activate)
     monkeypatch.setattr(svc, "_write_analysis_profiles", fail_persist)
     try:
         try:
             await svc.update_analysis_profile({"deviceId": cam.device_id, "profileToken": "minor"})
-        except OSError as exc:
-            assert "synthetic persistence failure" in str(exc)
+        except ValueError as exc:
+            assert "previous analysis restored" in str(exc)
         else:
             raise AssertionError("Profile activated when the settings write failed")
-        assert cam.analysis_generation == 11
-        assert cam.analyzer_task is old_consumer and not old_consumer.cancelled()
+        assert cam.analysis_generation == 13
+        assert old_consumer.cancelled()
         assert cam.analysis_mode == "follow_protect"
         assert cam.analysis_profile_token is None
     finally:
@@ -1514,17 +1680,27 @@ async def test_pairing_stop_during_persist_restores_old_saved_entry(tmp_path, mo
 
     monkeypatch.setattr(svc, "_write_analysis_profiles", stop_pairing_after_save)
 
+    def activate(_cam):
+        now = time.monotonic()
+        _cam.analysis_reader_process = SimpleNamespace(returncode=None, pid=123)
+        _cam.analysis_reader_generation += 1
+        _cam.analysis_reader_analysis_generation = _cam.analysis_generation
+        _cam.analysis_reader_input_id = svc._media_input_id(svc._analysis_stream_url(_cam))
+        _cam.analysis_reader_input_observed = {"codec": "hevc", "width": 640, "height": 360}
+        _cam.analysis_consumer_last_completed_mono = now
+        _cam.analysis_ready_event.set()
+
+    monkeypatch.setattr(svc, "_ensure_analyzer", activate)
     try:
         try:
             await svc.update_analysis_profile({"deviceId": device_id, "profileToken": "minor"})
         except ValueError as exc:
-            assert "Camera pairing changed" in str(exc)
+            assert "Candidate could not be committed" in str(exc)
         else:
             raise AssertionError("stale pairing was allowed to commit")
         saved = json.loads(svc._analysis_profile_path.read_text(encoding="utf-8"))
         assert saved["cameras"][device_id] == {"packageEnabled": False}
-        assert cam.analysis_generation == 0
-        assert cam.analysis_mode == "follow_protect"
+        assert cam.analysis_generation > 0
     finally:
         cam.stopping_pipelines = False
 
@@ -1569,6 +1745,8 @@ async def test_saved_hevc_profile_is_reverified_and_restored_to_direct_reader(tm
         cam.analysis_reader_analysis_generation = cam.analysis_generation
         cam.analysis_reader_started_mono = now - 0.1
         cam.analysis_consumer_last_completed_mono = now
+        cam.analysis_reader_input_id = svc._media_input_id(svc._analysis_stream_url(cam))
+        cam.analysis_reader_input_observed = dict(verify.return_value["observed"])
         cam.analysis_ready_event.set()
 
     monkeypatch.setattr(svc, "_ensure_analyzer", activate)
@@ -1624,6 +1802,8 @@ async def test_first_discovery_does_not_invalidate_saved_profile_during_restore(
         cam.analysis_reader_analysis_generation = cam.analysis_generation
         cam.analysis_reader_started_mono = now - 0.1
         cam.analysis_consumer_last_completed_mono = now
+        cam.analysis_reader_input_id = svc._media_input_id(svc._analysis_stream_url(cam))
+        cam.analysis_reader_input_observed = dict(minor.observed)
         cam.analysis_ready_event.set()
 
     monkeypatch.setattr(svc, "_ensure_analyzer", activate)

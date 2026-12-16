@@ -163,9 +163,9 @@ function profileEligibilityLabel(reason?: string | null) {
 
 export type ProfileUpdate = {
   deviceId: string
-  profileToken: string | null
-  detectFps: number | null
-  maxWidth: number | null
+  profileToken?: string | null
+  detectFps?: number | null
+  maxWidth?: number | null
   snapshotMaxWidth?: number | null
   packageEnabled?: boolean | null
   lprProvider?: "native" | "disabled" | null
@@ -196,6 +196,10 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
   const status = discovery?.status ?? "not_requested"
   const label = t(DISCOVERY_LABEL[status] ?? "Discovery unavailable")
   const currentSelection = analysis?.mode === "profile" ? analysis.selectedProfileToken ?? "" : ""
+  const pairedOptions = discovery?.profiles?.filter((profile) =>
+    profile.matchesPairedStream && profile.status === "playable"
+      && profile.viewCompatible === true && profile.sourceMatched && !profile.eligibilityReason
+  ) ?? []
   const structuralMismatch = analysis?.streamStructuralMismatch ?? (
     analysis?.streamMismatchFields
       ? Object.entries(analysis.streamMismatchFields).some(([key, value]) => key !== "bitrateKbps" && value)
@@ -266,16 +270,15 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
 
   async function applySelection() {
     if (!updateProfile) return
-    const request: ProfileUpdate = {
-      deviceId: camera.id,
-      profileToken: selection || null,
-      detectFps: detectFps ? Number(detectFps) : null,
-      maxWidth: maxWidth ? Number(maxWidth) : null,
-      snapshotMaxWidth: snapshotMaxWidth ? Number(snapshotMaxWidth) : null,
-      packageEnabled: packageEnabled === "default" ? null : packageEnabled === "enabled",
-      lprProvider: lprProvider === "default" ? null : lprProvider as "native" | "disabled",
-      name: friendlyName.trim() || null,
-    }
+    const saved = JSON.parse(savedDraft) as typeof initial
+    const request: ProfileUpdate = { deviceId: camera.id }
+    if (selection !== saved.selection) request.profileToken = selection || null
+    if (detectFps !== saved.detectFps) request.detectFps = detectFps ? Number(detectFps) : null
+    if (maxWidth !== saved.maxWidth) request.maxWidth = maxWidth ? Number(maxWidth) : null
+    if (snapshotMaxWidth !== saved.snapshotMaxWidth) request.snapshotMaxWidth = snapshotMaxWidth ? Number(snapshotMaxWidth) : null
+    if (packageEnabled !== saved.packageEnabled) request.packageEnabled = packageEnabled === "default" ? null : packageEnabled === "enabled"
+    if (lprProvider !== saved.lprProvider) request.lprProvider = lprProvider === "default" ? null : lprProvider as "native" | "disabled"
+    if (friendlyName !== saved.friendlyName) request.name = friendlyName.trim() || null
     await perform(async () => {
       const result = await updateProfile(request)
       if (result?.status === "queued" || result?.status === "unconfirmed") return
@@ -380,6 +383,9 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
                     audio: profile.audio,
                   }, locale, t)}</p>
                   <p><span className="text-muted-foreground">{t("Observed:")}</span> {videoParameters(profile.observed, locale, t)}</p>
+                  {profile.playback?.cachedEvidenceStale && (
+                    <p className="text-amber-700 dark:text-amber-400">{t("Previous verified media")} · {profile.observed?.observedAt ? fmtShortDateTime(Date.parse(profile.observed.observedAt), locale) : "—"}</p>
+                  )}
                 </div>
               </div>
             ))}
@@ -412,6 +418,19 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
             {analysis?.readerLastFrameAgeSeconds != null ? ` · frame ${analysis.readerLastFrameAgeSeconds}s ago` : ""}
           </p>
           <p><span className="text-muted-foreground">{t("Last media observation:")}</span> {videoParameters(analysis?.observed, locale, t)}{analysis?.observedSource ? ` · ${t("source")}: ${t(analysis.observedSource.replaceAll("_", " "))}` : ""}</p>
+          {analysis?.activeReaderObserved && (
+            <p className="text-muted-foreground">
+              {t("Active reader input")} · {videoParameters(analysis.activeReaderObserved, locale, t)}
+              {analysis.activeReaderObserved.observedAt && ` · ${fmtShortDateTime(Date.parse(analysis.activeReaderObserved.observedAt), locale)}`}
+            </p>
+          )}
+          {analysis?.probePlayback && (
+            <p className={analysis.probeEvidenceStale ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground"}>
+              {t("Latest profile verification")}: {t(analysis.probePlayback.status ?? "unknown")}
+              {analysis.probePlayback.reason && ` · ${t(profileEligibilityLabel(analysis.probePlayback.reason) ?? "unknown")}`}
+              {analysis.probeEvidenceStale && ` · ${t("Previous verified media")}`}
+            </p>
+          )}
           <p>
             <span className="text-muted-foreground">{t("Actual analysis frame:")}</span>{" "}
             {videoParameters(analysis?.analysisResolution, locale, t)}
@@ -425,6 +444,7 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
             {analysis?.analysisConsumerFpsWindowSampleCount != null && ` (${analysis.analysisConsumerFpsWindowSampleCount} ${t("samples over {seconds}s", { seconds: analysis.analysisConsumerFpsWindowSpanSeconds ?? "—" })})`}
             {" · "}{t("YOLOX inference FPS:")} {analysis?.inferenceFpsObserved ?? "—"}
             {" · "}{t("Target FPS:")} {analysis?.analysisFpsTarget ?? "—"}
+            {analysis?.analysisSourceRateLimited && ` · ${t("Source rate limited")} (${analysis.sourceFpsNominal} FPS)`}
             {" · "}{t("Analysis max width:")} {analysis?.analysisMaxWidth ?? "—"}
             {" · "}{t(analysis?.decoderBackend ?? "unknown")} {t("decode")} · {analysis?.inferenceProvider ?? t("unknown")} {t("inference")}
             {" · "}{t("model")} {t(analysis?.modelStatus?.state ?? (analysis?.modelReady ? "ready" : "unloaded"))}
@@ -443,14 +463,30 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
             {analysis?.analysisConsumerProcessingLastMs != null && ` · ${t("Last frame processing:")} ${analysis.analysisConsumerProcessingLastMs} ms`}
           </p>
           <p className="text-muted-foreground">
-            {t("Model calls:")} YOLOX {fmtInt(analysis?.inferenceCount ?? 0, locale)}/{fmtInt(analysis?.inferenceFailures ?? 0, locale)} {t("failures")}
+            {t("Model calls:")} {t("attempts / successful / failed")} · YOLOX {fmtInt((analysis?.inferenceCount ?? 0) + (analysis?.inferenceFailures ?? 0), locale)}/{fmtInt(analysis?.inferenceCount ?? 0, locale)}/{fmtInt(analysis?.inferenceFailures ?? 0, locale)}
             {` · P50/P95 ${fmtLatency(analysis?.inferenceP50Ms, locale)}/${fmtLatency(analysis?.inferenceP95Ms, locale)}`}
-            {" · "}{t("Package")} {fmtInt(analysis?.packageInferenceCount ?? 0, locale)}/{fmtInt(analysis?.packageInferenceAttempts ?? 0, locale)}
+            {" · "}{t("Package")} {fmtInt(analysis?.packageInferenceAttempts ?? 0, locale)}/{fmtInt(analysis?.packageInferenceCount ?? 0, locale)}/{fmtInt(analysis?.packageInferenceFailures ?? 0, locale)}
             {` · P50/P95 ${fmtLatency(analysis?.packageInferenceP50Ms, locale)}/${fmtLatency(analysis?.packageInferenceP95Ms, locale)}`}
-            {" · "}{t("LPR")} {fmtInt(analysis?.lprInferenceCount ?? 0, locale)}/{fmtInt(analysis?.lprInferenceFailures ?? 0, locale)} {t("failures")}
+            {" · "}{t("LPR")} {fmtInt((analysis?.lprInferenceCount ?? 0) + (analysis?.lprInferenceFailures ?? 0), locale)}/{fmtInt(analysis?.lprInferenceCount ?? 0, locale)}/{fmtInt(analysis?.lprInferenceFailures ?? 0, locale)}
             {` · P50/P95 ${fmtLatency(analysis?.lprInferenceP50Ms, locale)}/${fmtLatency(analysis?.lprInferenceP95Ms, locale)}`}
             {" · "}{t("OCR calls are not exposed by this API.")}
           </p>
+          {analysis?.basicEventEvidence && (
+            <div className="space-y-1 text-muted-foreground">
+              <p>{t("Basic event evidence")}</p>
+              {(["person", "vehicle", "animal"] as const).map((kind) => {
+                const evidence = analysis.basicEventEvidence!
+                return <p key={kind}>
+                  {t(({ person: "Person", vehicle: "Vehicle", animal: "Animal" })[kind])}
+                  {" · "}{t("Supported")}: {evidence.supported.includes(kind) ? t("yes") : t("no")}
+                  {" · "}{t("Enabled")}: {evidence.enabled.includes(kind) ? t("yes") : t("no")}
+                  {" · "}{t("Recognized")}: {fmtInt(evidence.recognized[kind] ?? 0, locale)}
+                  {" · "}{t("Sent enter events")}: {fmtInt(evidence.sentEnter[kind] ?? 0, locale)}
+                </p>
+              })}
+              <p>{t("Protect receipt and recording verification")}: {t("unknown")}</p>
+            </div>
+          )}
           {analysis?.failure && <p className="text-destructive">{t("Status reason:")} {dashboardErrorText(t, safeDashboardErrorCode(analysis.failure))}</p>}
           {analysis?.switchFailure && <p className="text-destructive">{t("Last switch result:")} {dashboardErrorText(t, safeDashboardErrorCode(analysis.switchFailure))}</p>}
           <div className="grid gap-3 sm:grid-cols-2">
@@ -470,6 +506,13 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
                   </option>
                 )})}
               </select>
+              {pairedOptions.length === 1 && (
+                <Button type="button" variant="outline" size="sm"
+                  disabled={!authenticated || busy || operationPending || selection === pairedOptions[0].token}
+                  onClick={() => setSelection(pairedOptions[0].token)}>
+                  {t("Lock current paired stream for analysis")}
+                </Button>
+              )}
               {discovery?.profiles?.filter((profile) => profile.eligibilityReason).map((profile) => (
                 <p key={profile.token} className="text-[10px] text-muted-foreground">{profile.name}: {t(profileEligibilityLabel(profile.eligibilityReason) ?? "")}</p>
               ))}

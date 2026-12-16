@@ -1423,10 +1423,11 @@ def test_aiport_change_smart_detect_settings_keeps_license_plate(tmp_path: Path)
     assert cam.tracker.allowed_types == {"licensePlate", "vehicle"}
     svc._handle_smart_detect_settings({"deviceID": "CAM1", "objectTypes": ["vehicle"]})
     assert not cam.tracker.lpr_enabled
-    # Without a shared recognizer, licensePlate is retained but does not force vehicle tracking
+    # Preserve the requested setting without enabling an unavailable local recognizer.
     plain = _aiport(tmp_path / "plain", lpr=None)
     cam2 = PairedCameraState(device_id="CAM2", stream_url="rtsp://127.0.0.1/s2", enabled_types={"licensePlate"})
-    assert plain._tracker_types(cam2) == {"licensePlate"}
+    assert cam2.enabled_types == {"licensePlate"}
+    assert plain._tracker_types(cam2) == set()
 
 
 def _vehicle_det(x: float = 0.2) -> Detection:

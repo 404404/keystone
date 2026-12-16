@@ -7,6 +7,7 @@ import logging
 import struct
 import time
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from fractions import Fraction
 
 LOG = logging.getLogger(__name__)
@@ -179,11 +180,35 @@ class CameraClock:
             )
 
     async def read_stderr(
-        self, stream: asyncio.StreamReader, *, sequence_frames: bool = False
+        self, stream: asyncio.StreamReader, *, sequence_frames: bool = False,
+        on_stderr_line: Callable[[bytes], None] | None = None,
     ) -> bytes:
         tail = bytearray()
+        raw_tail = bytearray()
+        async def lines():
+            pending = bytearray()
+            skipping = False
+            while chunk := await stream.read(4096):
+                # Retain the bounded suffix even for an oversized diagnostic line.
+                # Hardware errors can occur at its end.
+                raw_tail.extend(chunk)
+                del raw_tail[:-4096]
+                pending.extend(chunk)
+                while (end := pending.find(b"\n")) >= 0:
+                    if not skipping:
+                        yield bytes(pending[:end + 1])
+                    del pending[:end + 1]
+                    skipping = False
+                if len(pending) > 16384:
+                    pending.clear()
+                    skipping = True
+            if pending and not skipping:
+                yield bytes(pending)
+
         try:
-            while line := await stream.readline():
+            async for line in lines():
+                if on_stderr_line is not None:
+                    on_stderr_line(line)
                 if line.startswith(b"keystone_frame "):
                     if not self.failed:
                         try:
@@ -210,7 +235,7 @@ class CameraClock:
         finally:
             self.frame_stats_eof = True
             self._frame_stats_arrived.set()
-        return bytes(tail)
+        return bytes(tail or raw_tail)
 
     async def frame_timestamp(
         self, read_wall_ms: int, read_mono_ms: int, *, pts_source: CameraClock | None = None,
@@ -244,13 +269,18 @@ class CameraClock:
             return read_wall_ms, None
         return self._timestamp_from_pts(pts_ms, read_wall_ms, read_mono_ms)
 
-    async def _frame_pts(self, sequence: int, timeout: float) -> int | None:
+    async def _frame_pts(
+        self, sequence: int, timeout: float, *, consume: bool = True,
+    ) -> int | None:
         if self.failed or sequence < self._frame_stats_discard_before:
             return None
         try:
             async with asyncio.timeout(timeout):
                 while True:
-                    pts_ms = self.frame_times_by_sequence.pop(sequence, None)
+                    pts_ms = (
+                        self.frame_times_by_sequence.pop(sequence, None)
+                        if consume else self.frame_times_by_sequence.get(sequence)
+                    )
                     if pts_ms is not None:
                         return pts_ms
                     if self.failed or self.frame_stats_eof or self.frame_stats_sequence >= sequence:

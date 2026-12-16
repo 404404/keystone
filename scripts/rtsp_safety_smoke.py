@@ -49,6 +49,7 @@ async def _open_authenticated_dashboard(
         events_provider=list,
         activity_provider=list,
         allowed_clients=("127.0.0.1/32",),
+        onvif_profile_refresh=service.refresh_onvif_profiles,
         analysis_profile_update=service.start_analysis_profile_update,
         analysis_profile_operation_status=service.get_analysis_profile_operation,
         management_password=_FIXTURE_DASHBOARD_PASSWORD,
@@ -339,6 +340,10 @@ class _RTSPHandler(socketserver.BaseRequestHandler):
                 self._reply(headers, 200, "OK", extra="Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n")
             elif method == "DESCRIBE":
                 describe_path = uri.split("?", 1)[0]
+                if fixture.reject_new_profile_path and describe_path.endswith(fixture.reject_new_profile_path):
+                    fixture.rejected_profile_requests += 1
+                    self._reply(headers, 404, "Not Found")
+                    return
                 rtpmap, fmtp, _ = fixture.media_for_path(describe_path)
                 if fixture.mode == "sdp-control":
                     control = f"rtsp://127.0.0.1:{fixture.canary.port}/foreign/control"
@@ -475,6 +480,8 @@ class _RTSPFixture:
         self.rtp_packets_sent = 0
         self.non_tcp_setup = False
         self.silent_profile_path: str | None = None
+        self.reject_new_profile_path: str | None = None
+        self.rejected_profile_requests = 0
         self.frame_interval = frame_interval
         self.primary_frame_interval = primary_frame_interval
         self.playback_duration = playback_duration
@@ -1037,7 +1044,7 @@ async def _assert_profile_activation(
             or camera.analysis_reader_input_mode != "direct_rtsp"
             or camera.analysis_reader_current_run_frames < 3
             or len(camera.analysis_consumer_frame_times) < 3
-            or snapshot_count < 3
+            or snapshot_count != 0  # 640px input reuses the analysis JPEG.
             or camera.analysis_output_resolution != (640, 360)
             or camera.analysis_reader_process is None
             or camera.analysis_reader_process.returncode is not None
@@ -1078,6 +1085,7 @@ async def _assert_profile_activation(
                     "readerFrames": camera.analysis_reader_current_run_frames,
                     "consumerCompletedFrames": len(camera.analysis_consumer_frame_times),
                     "snapshotOutputFrames": snapshot_count,
+                    "snapshotReusesAnalysisFrame": snapshot_frames is None,
                     "analysisResolution": camera.analysis_output_resolution,
                     "snapshotMaxWidth": service._effective_snapshot_width(camera),
                     "firstFrameMs": camera.analysis_reader_first_frame_ms,
@@ -1091,6 +1099,70 @@ async def _assert_profile_activation(
             ),
             flush=True,
         )
+
+        # Reject only new connections to the active substream. The live Analyzer
+        # must continue while an independently requested probe fails.
+        reader = camera.analysis_reader_process
+        generation = camera.analysis_generation
+        verified_observation = next(
+            item.observed for item in camera.profile_catalog if item.profile.token == minor_profile.token
+        )
+        fixture.reject_new_profile_path = "/minor"
+        camera.profile_last_attempt_mono = time.monotonic() - 31
+        service._profile_global_last_attempt_mono = time.monotonic() - 3
+        refresh_response = await dashboard_client.post(
+            "/api/onvif/profiles/refresh",
+            json={"deviceId": camera_id},
+            headers=csrf_headers,
+            cookies=cookies,
+        )
+        if refresh_response.status != 200 or not fixture.rejected_profile_requests:
+            raise AssertionError("active-profile refresh did not exercise the rejected RTSP connection")
+        refreshed = next(
+            item for item in camera.profile_catalog if item.profile.token == minor_profile.token
+        )
+        if (
+            not refreshed.playback
+            or refreshed.playback.get("status") == "playable"
+            or not refreshed.playback.get("cachedEvidenceStale")
+            or refreshed.observed != verified_observation
+        ):
+            raise AssertionError("failed refresh did not preserve explicitly stale verified evidence")
+        completed_after_refresh = camera.analysis_consumer_last_completed_mono
+        completion_deadline = time.monotonic() + 10
+        while (
+            camera.analysis_consumer_last_completed_mono <= completed_after_refresh
+            and time.monotonic() < completion_deadline
+        ):
+            await asyncio.sleep(0.1)
+        runtime = service._analysis_stream_status(camera, time.monotonic())
+        input_observation = runtime.get("activeReaderObserved") or {}
+        if (
+            camera.analysis_reader_process is not reader
+            or camera.analysis_generation != generation
+            or camera.analysis_consumer_last_completed_mono <= completed_after_refresh
+            or input_observation.get("codec") != minor_codec
+            or input_observation.get("width") != 640
+            or input_observation.get("height") != 360
+            or input_observation.get("profileMatched") is not True
+        ):
+            raise AssertionError("failed refresh interrupted or misreported the active Analyzer")
+        rejected_before = fixture.rejected_profile_requests
+        camera.profile_last_attempt_mono = time.monotonic() - 31
+        service._profile_global_last_attempt_mono = time.monotonic() - 3
+        if not await service.refresh_onvif_profiles(camera_id, verify_all=False, trigger="scheduled"):
+            raise AssertionError("scheduled metadata refresh failed")
+        if fixture.rejected_profile_requests != rejected_before:
+            raise AssertionError("scheduled refresh reopened the unchanged active RTSP source")
+        fixture.reject_new_profile_path = None
+        camera.profile_last_attempt_mono = time.monotonic() - 31
+        service._profile_global_last_attempt_mono = time.monotonic() - 3
+        if not await service.refresh_onvif_profiles(camera_id, trigger="manual"):
+            raise AssertionError("profile revalidation did not recover")
+        recovered = next(item for item in camera.profile_catalog if item.profile.token == minor_profile.token)
+        if not recovered.playback or recovered.playback.get("status") != "playable":
+            raise AssertionError("profile verification did not recover after RTSP rejection")
+        print(f"RTSP_{minor_codec.upper()}_ACTIVE_REFRESH_RECOVERY_OK", flush=True)
 
         follow_result = await post_profile(None)
         if follow_result.get("mode") != "follow_protect":

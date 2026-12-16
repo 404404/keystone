@@ -1397,7 +1397,8 @@ def test_build_analyzer_ffmpeg_args_with_and_without_vaapi():
         "videotoolbox_vld",
     ]
     assert vt[vt.index("-vf") + 1] == (
-        "fps=1.0,hwdownload,format=nv12,scale=w='trunc(min(iw,960)/2)*2':h=-2"
+        "select='isnan(prev_selected_t)+gt(floor(t*1.0),floor(prev_selected_t*1.0))+lt(t,prev_selected_t)',"
+        "hwdownload,format=nv12,scale=w='trunc(min(iw,960)/2)*2':h=-2"
     )
 
 
@@ -1423,12 +1424,12 @@ def test_analyzer_ffmpeg_caps_decoder_filter_and_encoder_threads(extra):
     assert before_input[before_input.index("-threads") + 1] == "2"
     assert before_input[before_input.index("-filter_threads") + 1] == "1"
     assert before_input[before_input.index("-filter_complex_threads") + 1] == "1"
-    # Each MJPEG output gets its own encoder thread cap right before its format.
+    # Each MJPEG output caps encoder threads and preserves source frame timing.
     outputs = args[i_idx:]
     starts = [i for i, a in enumerate(outputs) if a == "-f"]
     assert len(starts) == (2 if "snapshot_fd" in extra else 1)
     for start in starts:
-        assert outputs[start - 2 : start] == ["-threads", "1"]
+        assert outputs[start - 4 : start] == ["-threads", "1", "-fps_mode", "passthrough"]
 
 
 def test_direct_analysis_profile_reader_uses_tcp_only_without_changing_default_args():

@@ -494,6 +494,10 @@ async def verify_rtsp_profile_transport(
         "observed": None,
         "redirectRejected": False,
         "reason": "probe_budget_exhausted",
+        "probeAttemptedAt": datetime.now(UTC).isoformat(),
+        "probeAttempts": 0,
+        "probeExitCode": None,
+        "probeElapsedMs": None,
     }
     # Count packets rather than waiting for a media timestamp interval: some cameras
     # deliver packets with a slow or discontinuous clock, so a time interval may never
@@ -538,6 +542,11 @@ async def verify_rtsp_profile_transport(
         ]
         returncode, output, redirected, probe_status = await _run_probe_command(
             ffprobe_path, args, timeout=command_timeout, env=profile_media_environment()
+        )
+        result.update(
+            probeAttempts=_attempt + 1,
+            probeExitCode=returncode,
+            probeElapsedMs=round((loop.time() - started_at) * 1000, 2),
         )
         if redirected:
             result.update(status="incompatible", redirectRejected=True, reason="rtsp_redirect_rejected")

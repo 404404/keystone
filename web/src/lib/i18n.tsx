@@ -6,6 +6,18 @@ export type Locale = "en-US" | "zh-CN" | "zh-TW"
 const STORAGE_KEY = "keystone.dashboard.locale"
 
 const zhCN: Record<string, string> = {
+  "Basic event evidence": "基础事件证据",
+  "Supported": "支持",
+  "Recognized": "识别次数",
+  "Sent enter events": "已发送进入事件",
+  "Protect receipt and recording verification": "Protect 接收及录像确认",
+  "Lock current paired stream for analysis": "锁定当前配对流用于分析",
+  "Previous verified media": "上次验证的媒体",
+  "Active reader input": "当前读取器输入",
+  "Latest profile verification": "最近码流验证",
+  "attempts / successful / failed": "尝试 / 成功 / 失败",
+  "paired rtsp reader": "配对 RTSP 读取器",
+  "onvif profile probe cached": "缓存的 ONVIF 码流探测",
   "Local AI Key for UniFi Protect": "UniFi Protect 本地 AI Key",
   "Standalone Virtual AI Port for UniFi Protect": "UniFi Protect 独立虚拟 AI Port",
   "Waiting for adoption in UniFi Protect": "等待在 UniFi Protect 中采用",
@@ -259,6 +271,7 @@ const zhCN: Record<string, string> = {
   "Actual analysis frame:": "实际分析帧：",
   "measured": "测量时间",
   "Reader output FPS": "读取器输出 FPS",
+  "Source rate limited": "受源帧率限制",
   "Consumer completion FPS": "消费者完成 FPS",
   "Target FPS": "目标 FPS",
   "YOLOX inference FPS": "YOLOX 推理 FPS",

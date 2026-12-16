@@ -403,28 +403,64 @@ async def test_reverification_works_with_lazy_text_model(
 # ---------------------------------------------------------------------------
 
 
+def _sample_filter(rate=1.0):
+    return (
+        f"select='isnan(prev_selected_t)+gt(floor(t*{float(rate)}),"
+        f"floor(prev_selected_t*{float(rate)}))+lt(t,prev_selected_t)'"
+    )
+
+
 def test_analyzer_video_filter_strings():
-    assert analyzer_video_filter(1.0, 960) == "fps=1.0,scale=w='trunc(min(iw,960)/2)*2':h=-2"
-    assert analyzer_video_filter(2, 640) == "fps=2,scale=w='trunc(min(iw,640)/2)*2':h=-2"
-    assert analyzer_video_filter(1.0, 417) == "fps=1.0,scale=w='trunc(min(iw,416)/2)*2':h=-2"
+    assert analyzer_video_filter(1.0, 960) == _sample_filter() + ",scale=w='trunc(min(iw,960)/2)*2':h=-2"
+    assert analyzer_video_filter(2, 640) == _sample_filter(2) + ",scale=w='trunc(min(iw,640)/2)*2':h=-2"
+    assert analyzer_video_filter(1.0, 417) == _sample_filter() + ",scale=w='trunc(min(iw,416)/2)*2':h=-2"
     assert (
         analyzer_video_filter(1.0, 960, vaapi=True)
-        == "fps=1.0,scale_vaapi=w='trunc(min(iw,960)/2)*2':h=-2:format=nv12,hwdownload,format=nv12"
+        == _sample_filter() + ",scale_vaapi=w='trunc(min(iw,960)/2)*2':h=-2:format=nv12,hwdownload,format=nv12"
     )
+
+
+def test_real_ffmpeg_sampling_never_duplicates_slow_source():
+    import shutil
+    import subprocess
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("FFmpeg is required for the real sampling regression")
+    # A static picture is intentional. Identical pixels can still be distinct
+    # source frames, so count output timestamps instead of JPEG content.
+    result = subprocess.run(
+        [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+            "-i", "color=c=black:s=320x180:r=1:d=6",
+            "-vf", analyzer_video_filter(3, 320),
+            "-threads", "1", "-fps_mode", "passthrough",
+            "-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "keystone_frame {pts} {tb}",
+            "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+        ],
+        capture_output=True, timeout=20, check=True,
+    )
+    stamps = [
+        line.split()[1:] for line in result.stderr.decode().splitlines()
+        if line.startswith("keystone_frame ")
+    ]
+    assert len(stamps) == 6
+    assert len({tuple(stamp) for stamp in stamps}) == 6
+    assert result.stdout.count(b"\xff\xd8") == 6
 
 
 def test_analyzer_snapshot_filter_graphs():
     det = "scale=w='trunc(min(iw,960)/2)*2':h=-2"
     snap = "scale=w='trunc(min(iw,1920)/2)*2':h=-2"
     assert analyzer_video_filter(1.0, 960, snapshot_max_width=1920) == (
-        f"[0:v:0]fps=1.0,split=2[d][s];[d]{det}[det];[s]{snap}[snap]"
+        f"[0:v:0]{_sample_filter()},split=2[d][s];[d]{det}[det];[s]{snap}[snap]"
     )
     assert analyzer_video_filter(1.0, 960, hwaccel="videotoolbox", snapshot_max_width=1920) == (
-        f"[0:v:0]fps=1.0,hwdownload,format=nv12,split=2[d][s];[d]{det}[det];[s]{snap}[snap]"
+        f"[0:v:0]{_sample_filter()},hwdownload,format=nv12,split=2[d][s];[d]{det}[det];[s]{snap}[snap]"
     )
     # VA-API scales both branches on the GPU and downloads only the two scaled frames
     assert analyzer_video_filter(1.0, 960, hwaccel="vaapi", snapshot_max_width=1920) == (
-        "[0:v:0]fps=1.0,split=2[d][s];"
+        f"[0:v:0]{_sample_filter()},split=2[d][s];"
         "[d]scale_vaapi=w='trunc(min(iw,960)/2)*2':h=-2:format=nv12,hwdownload,format=nv12[det];"
         "[s]scale_vaapi=w='trunc(min(iw,1920)/2)*2':h=-2:format=nv12,hwdownload,format=nv12[snap]"
     )
@@ -439,7 +475,7 @@ def test_snapshot_output_keeps_detector_output_last_for_camera_clock():
         snapshot_max_width=1920,
         snapshot_fd=7,
     )
-    jpeg = ["-threads", "1", "-f", "image2pipe", "-vcodec", "mjpeg"]
+    jpeg = ["-threads", "1", "-fps_mode", "passthrough", "-f", "image2pipe", "-vcodec", "mjpeg"]
     assert args[args.index("-i") :] == [
         "-i", "rtsp://192.0.2.10/s1",
         "-filter_complex", analyzer_video_filter(1.0, 960, snapshot_max_width=1920),
@@ -607,12 +643,12 @@ async def test_analyzer_loop_uses_configured_width(
     if snapshot_width > 416:
         assert "-vf" not in cmd
         assert cmd[cmd.index("-filter_complex") + 1] == (
-            "[0:v:0]fps=1.0,split=2[d][s];[d]scale=w='trunc(min(iw,416)/2)*2':h=-2[det];"
+            f"[0:v:0]{_sample_filter()},split=2[d][s];[d]scale=w='trunc(min(iw,416)/2)*2':h=-2[det];"
             "[s]scale=w='trunc(min(iw,1920)/2)*2':h=-2[snap]"
         )
     else:  # a snapshot cap at or under the analyzer width adds no second output
         assert "-filter_complex" not in cmd
-        assert cmd[cmd.index("-vf") + 1] == "fps=1.0,scale=w='trunc(min(iw,416)/2)*2':h=-2"
+        assert cmd[cmd.index("-vf") + 1] == _sample_filter() + ",scale=w='trunc(min(iw,416)/2)*2':h=-2"
 
 
 # ---------------------------------------------------------------------------

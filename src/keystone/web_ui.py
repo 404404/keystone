@@ -592,10 +592,10 @@ def create_status_app(
         try:
             update = {
                 "deviceId": body["deviceId"].strip(),
-                "profileToken": profile_token,
-                "detectFps": detect_fps,
-                "maxWidth": max_width,
             }
+            for key in ("profileToken", "detectFps", "maxWidth"):
+                if key in body:
+                    update[key] = body[key]
             if "snapshotMaxWidth" in body:
                 update["snapshotMaxWidth"] = snapshot_width
             if "packageEnabled" in body:
