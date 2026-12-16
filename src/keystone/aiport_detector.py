@@ -22,6 +22,8 @@ from keystone_perception.color import (
     classify_person_color,
     classify_vehicle_color,
 )
+from keystone_perception.model_assets import YOLOX_SHA256, YOLOX_URLS
+from keystone_perception.onnx_models import _build_yolox_grids, _nms
 from keystone_perception.reflection import EXPOSURE_GRID_SHAPE
 from keystone_perception.reflection import exposure_gain as _exposure_gain
 from keystone_perception.reflection import roi_bounds as _roi_bounds
@@ -37,32 +39,6 @@ from .native_face import build_face_track_attributes, face_mask, link_person_tra
 from .ort_runtime import create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
-
-YOLOX_URLS: dict[str, tuple[str, int]] = {
-    "yolox_tiny": (
-        "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_tiny.onnx",
-        416,
-    ),
-    "yolox_s": (
-        "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_s.onnx",
-        640,
-    ),
-    "yolox_m": (
-        "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_m.onnx",
-        640,
-    ),
-    "yolox_l": (
-        "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_l.onnx",
-        640,
-    ),
-}
-
-YOLOX_SHA256: dict[str, str] = {
-    "yolox_tiny": "427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7",
-    "yolox_s": "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063",
-    "yolox_m": "21ff6cfdeb53b013bac2249599e55f00bff3cfdfdab37ed7a4620818c1d15b3f",
-    "yolox_l": "7860ae79de6c89a3c1eb72ae9a2756c0ccfbe04b7791bb5880afabd97855a411",
-}
 
 
 def _download_verified(url: str, dest: Path, expected_sha256: str) -> None:
@@ -225,41 +201,6 @@ def _decode_rgb(frame_bytes: bytes) -> Image.Image | None:
             return img.convert("RGB")
     except (OSError, ValueError):
         return None
-
-
-def _nms(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float = 0.45) -> list[int]:
-    if len(boxes) == 0:
-        return []
-    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
-    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
-    order = scores.argsort()[::-1]
-    keep: list[int] = []
-    while order.size > 0:
-        i = int(order[0])
-        keep.append(i)
-        if order.size == 1:
-            break
-        xx1 = np.maximum(x1[i], x1[order[1:]])
-        yy1 = np.maximum(y1[i], y1[order[1:]])
-        xx2 = np.minimum(x2[i], x2[order[1:]])
-        yy2 = np.minimum(y2[i], y2[order[1:]])
-        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
-        iou = inter / np.maximum(1e-6, areas[i] + areas[order[1:]] - inter)
-        order = order[1:][iou <= iou_thresh]
-    return keep
-
-
-def _build_yolox_grids(input_size: int) -> tuple[np.ndarray, np.ndarray]:
-    grids: list[np.ndarray] = []
-    strides: list[np.ndarray] = []
-    for stride in (8, 16, 32):
-        h = input_size // stride
-        w = input_size // stride
-        yv, xv = np.meshgrid(np.arange(h), np.arange(w), indexing="ij")
-        grid = np.stack((xv, yv), axis=2).reshape(1, -1, 2).astype(np.float32)
-        grids.append(grid)
-        strides.append(np.full((1, grid.shape[1], 1), stride, dtype=np.float32))
-    return np.concatenate(grids, axis=1), np.concatenate(strides, axis=1)
 
 
 class YoloxDetector:
