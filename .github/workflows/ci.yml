@@ -358,7 +358,7 @@ jobs:
           if grep -q '^build=0$' "$report/status.txt"; then
             run_check playwright-install npm install --no-save --package-lock=false playwright@1.65.0
             if grep -q '^playwright-install=0$' "$report/status.txt"; then
-              run_check browser-install npx playwright install --with-deps chromium
+              run_check browser-install bash ../scripts/install-playwright-chromium.sh
               if grep -q '^browser-install=0$' "$report/status.txt"; then
                 run_check browser-smoke node browser-smoke.mjs
                 if grep -q '^browser-smoke=0$' "$report/status.txt"; then
@@ -525,7 +525,7 @@ jobs:
         run: |
           npm ci
           npm install --no-save --package-lock=false playwright@1.65.0
-          npx playwright install --with-deps chromium
+          bash scripts/install-playwright-chromium.sh
 
       - name: Verify browser login and repeated switching against the actual AIO Analyzer
         env:
