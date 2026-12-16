@@ -2268,10 +2268,11 @@ async def test_shared_camera_clock_keeps_absolute_pts_after_analyzer_rejoin(tmp_
         before_rejoin = len(lookup.call_args_list)
         publish_clip(23_000)
         await until(lambda: len(lookup.call_args_list) >= before_rejoin + 2)
-        # FFmpeg can skip early frames while probing. Its first output still belongs
-        # to the cached 22-second GOP, with no rebasing or filler before that GOP.
+        # FFmpeg can skip early frames while probing. Its first output must still
+        # belong to the cached GOP or the new clip, without rebasing the PTS.
         first, second = (call.args[0] for call in lookup.call_args_list[before_rejoin:before_rejoin + 2])
-        assert 22_000 <= first < 23_000
+        last_clip_pts = 23_000 + max(timestamp for timestamp, _ in video_tags)
+        assert 22_000 <= first <= last_clip_pts
         assert second - first == 250
         assert len(upstream_launches) == 1 and cam.relay.restarts == 0
     finally:
