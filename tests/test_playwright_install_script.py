@@ -59,3 +59,13 @@ def test_playwright_install_fails_when_all_bounded_attempts_fail(tmp_path):
     assert len(calls.read_text(encoding="utf-8").splitlines()) == 3
     assert "failed after 3 attempts" in result.stderr
     assert "PLAYWRIGHT_CHROMIUM_INSTALL_OK" not in result.stdout
+
+
+def test_aio_browser_qualification_resolves_installer_from_web_directory():
+    workflow = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    step = workflow.split(
+        "- name: Install Chromium for the real Analyzer browser qualification", 1
+    )[1].split("\n      - ", 1)[0]
+
+    assert "working-directory: web" in step
+    assert "bash ../scripts/install-playwright-chromium.sh" in step

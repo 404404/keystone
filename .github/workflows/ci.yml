@@ -525,7 +525,7 @@ jobs:
         run: |
           npm ci
           npm install --no-save --package-lock=false playwright@1.65.0
-          bash scripts/install-playwright-chromium.sh
+          bash ../scripts/install-playwright-chromium.sh
 
       - name: Verify browser login and repeated switching against the actual AIO Analyzer
         env:
