@@ -775,6 +775,11 @@ async def _assert_profile_activation(
     minor_nals = (
         _hevc_frame_nals(ffmpeg) if minor_codec == "hevc" else _frame_nals(ffmpeg, size="640x360")
     ) if minor_codec != codec else nals
+    if codec == minor_codec == "h264":
+        # The paired profile declares 2560x1440. Exercise the fallback with
+        # a real matching input while keeping the independent stream at 640x360.
+        minor_nals = nals
+        nals = _frame_nals(ffmpeg, size="2560x1440")
     fixture = _RTSPFixture(
         "normal",
         nals,
@@ -879,8 +884,7 @@ async def _assert_profile_activation(
         allowed_types=set(),
         frame_aspect=2560 / 1440,
     )
-    # The paired profile is verified through the real shared relay. Without it,
-    # discovery correctly leaves the paired profile ineligible for explicit selection.
+    # Keep the real paired relay running throughout analysis switches.
     camera.relay = service._create_camera_relay(camera)
     camera.relay.start()
     service._cameras[camera_id] = camera
@@ -997,8 +1001,28 @@ async def _assert_profile_activation(
 
         fixture.media_available_at = time.monotonic() + (16.0 if minor_codec == "hevc" else 0.0)
         discovery_started = time.monotonic()
-        if not await service.refresh_onvif_profiles(camera_id):
-            raise AssertionError("synthetic ONVIF profile discovery did not complete")
+        original_paired_probe = aiport_module.probe_paired_relay
+        if codec == "h264" and minor_codec == "h264":
+            async def unavailable_paired_probe(*_args, **_kwargs):
+                return None
+
+            aiport_module.probe_paired_relay = unavailable_paired_probe
+        try:
+            if not await service.refresh_onvif_profiles(camera_id):
+                raise AssertionError("synthetic ONVIF profile discovery did not complete")
+        finally:
+            aiport_module.probe_paired_relay = original_paired_probe
+        if codec == "h264" and minor_codec == "h264":
+            paired = next(item for item in camera.profile_catalog if item.matches_paired_stream)
+            if (
+                not paired.playback
+                or paired.playback.get("transport") != "tcp"
+                or paired.playback.get("status") != "playable"
+                or not paired.playback.get("decodedFrames")
+                or (paired.observed or {}).get("width") != 2560
+            ):
+                raise AssertionError("paired RTSP fallback did not verify the real source")
+            print("RTSP_PAIRED_PROFILE_DIRECT_VERIFICATION_OK", flush=True)
         discovery_elapsed_ms = round((time.monotonic() - discovery_started) * 1000, 2)
         if minor_codec == "hevc" and discovery_elapsed_ms < 15_000:
             raise AssertionError("delayed HEVC profile unexpectedly passed before its media became available")

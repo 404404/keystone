@@ -2708,9 +2708,42 @@ class AiPortService:
                             option: OnvifProfileStream,
                             timeout: float,
                         ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+                            nonlocal observed
                             if option.matches_paired_stream:
                                 decoded_frames = (observed or {}).get("decodedFrames")
                                 relay_playable = isinstance(decoded_frames, int) and decoded_frames > 0
+                                if not relay_playable and option is paired_reference and ffprobe:
+                                    # Verify the uniquely paired ONVIF source when the local
+                                    # FLV probe cannot establish playback.
+                                    try:
+                                        async with self._profile_probe_semaphore:
+                                            playback = await verify_rtsp_profile_transport(
+                                                ffprobe, self.config.ffmpeg_path, option.rtsp_url,
+                                                transport="tcp", timeout=timeout,
+                                            )
+                                    except (OSError, RuntimeError, TimeoutError):
+                                        playback = {
+                                            "status": "not_observed", "reason": "paired_rtsp_probe_failed",
+                                        }
+                                    direct = playback.get("observed")
+                                    if playback.get("status") == "playable" and (
+                                        not direct or not playback.get("decodedFrames")
+                                    ):
+                                        playback = {
+                                            **playback, "status": "not_observed",
+                                            "reason": "no_decoded_frame",
+                                        }
+                                    elif playback.get("status") == "playable" and direct:
+                                        observed = direct
+                                        if (
+                                            direct.get("width") != option.profile.width
+                                            or direct.get("height") != option.profile.height
+                                        ):
+                                            playback = {
+                                                **playback, "status": "incompatible",
+                                                "reason": "profile_resolution_mismatch",
+                                            }
+                                    return observed, playback
                                 if relay_playable:
                                     reason = None
                                 elif isinstance(decoded_frames, int):

@@ -331,6 +331,43 @@ def _paired_and_minor_profiles() -> tuple[OnvifProfileStream, OnvifProfileStream
     return paired, minor
 
 
+@pytest.mark.parametrize(
+    ("probe_width", "expected_status", "expected_reason"),
+    [(2560, "playable", None), (640, "incompatible", "profile_resolution_mismatch")],
+)
+async def test_paired_profile_verifies_direct_rtsp_when_shared_probe_is_unavailable(
+    tmp_path, monkeypatch, probe_width, expected_status, expected_reason
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())
+    paired, minor = _paired_and_minor_profiles()
+    cam = PairedCameraState(device_id="CAM_PAIRED", stream_url=paired.rtsp_url)
+    cam.relay = SimpleNamespace(running=True, unavailable=False, avc_incompatible=False)
+    svc._cameras[cam.device_id] = cam
+    monkeypatch.setattr("keystone.aiport.discover_onvif_profiles", AsyncMock(return_value=[paired, minor]))
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    monkeypatch.setattr("keystone.aiport.probe_paired_relay", AsyncMock(return_value=None))
+    async def verify(_probe, _ffmpeg, url, **_kwargs):
+        observed = (
+            {**paired.observed, "width": probe_width}
+            if url == paired.rtsp_url else minor.observed
+        )
+        return {"status": "playable", "probeComplete": True, "decodedFrames": 2, "observed": observed}
+
+    probe = AsyncMock(side_effect=verify)
+    monkeypatch.setattr("keystone.aiport.verify_rtsp_profile_transport", probe)
+    assert await svc.refresh_onvif_profiles(cam.device_id, trigger="manual")
+    refreshed = next(item for item in cam.profile_catalog if item.matches_paired_stream)
+    assert refreshed.playback["status"] == expected_status
+    assert refreshed.playback.get("reason") == expected_reason
+    assert refreshed.observed["width"] == probe_width
+    assert any(call.args[2] == paired.rtsp_url for call in probe.await_args_list)
+    assert svc._profile_eligibility_reason(cam, refreshed) == expected_reason
+    assert cam.stream_url == paired.rtsp_url
+
+
 @pytest.mark.parametrize("failure", ["exception", "failed", "timeout"])
 async def test_failed_profile_revalidation_preserves_old_evidence_as_ineligible_cache(
     tmp_path: Path, monkeypatch, failure: str
@@ -610,13 +647,17 @@ async def test_paired_profile_does_not_report_unknown_shared_relay_media_as_zero
     monkeypatch.setattr("keystone.aiport.discover_onvif_profiles", AsyncMock(return_value=[option]))
     monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
     monkeypatch.setattr("keystone.aiport.probe_paired_relay", AsyncMock(return_value=None))
+    monkeypatch.setattr("keystone.aiport.verify_rtsp_profile_transport", AsyncMock(return_value={
+        "status": "not_observed", "reason": "probe_timeout", "decodedFrames": None,
+        "mediaPackets": None, "keyFrameObserved": None,
+    }))
 
     assert await svc.refresh_onvif_profiles(cam.device_id)
     profile = svc.status()["pairedCameras"][0]["profileDiscovery"]["profiles"][0]
 
     assert profile["status"] == "not_observed"
     assert profile["playable"] is False
-    assert profile["eligibilityReason"] == "shared_relay_codec_incompatible"
+    assert profile["eligibilityReason"] == "probe_timeout"
     assert profile["playback"]["mediaPackets"] is None
     assert profile["playback"]["keyFrameObserved"] is None
     assert profile["playback"]["decodedFrames"] is None
@@ -656,6 +697,10 @@ async def test_paired_profile_reports_zero_only_after_a_complete_zero_frame_prob
             "keyFrameObserved": False,
         }),
     )
+    monkeypatch.setattr("keystone.aiport.verify_rtsp_profile_transport", AsyncMock(return_value={
+        "status": "not_observed", "reason": "no_decoded_frame", "probeComplete": True,
+        "decodedFrames": 0, "mediaPackets": 0, "keyFrameObserved": False,
+    }))
 
     assert await svc.refresh_onvif_profiles(cam.device_id)
     profile = svc.status()["pairedCameras"][0]["profileDiscovery"]["profiles"][0]
