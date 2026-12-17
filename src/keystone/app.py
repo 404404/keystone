@@ -166,6 +166,7 @@ class KeystoneRuntime:
         emb_enabled = ai_key and self.config.embeddings.enabled and self.embedder is not None
         protect_ai = self.control.protect_ai_settings if self.control else {}
         inference = inference_health()
+        animals = self.worker.animal_reid if self.worker else None
         return {
             "app": APP_NAME,
             "version": APP_VERSION,
@@ -202,6 +203,8 @@ class KeystoneRuntime:
             },
             "searchDb": self.search_db.status(),
             "aiport": self.aiport.status() if self.aiport else {"enabled": False},
+            "animalReview": animals is not None,
+            "animalReid": animals.status() if animals else {"enabled": False},
             "worker": self.worker.status() if self.worker else {},
             "vision": {
                 "provider": self.config.vision.provider if ai_key else "disabled",
@@ -516,6 +519,13 @@ class KeystoneRuntime:
                 on_reset_notify=_on_reset_notify,
             )
 
+            if self.worker.animal_reid is not None:
+                self.worker.animal_reid.protect_allowed = self.control.allows_animal_summary
+                try:
+                    await asyncio.to_thread(self.worker.animal_reid.store.initialize)
+                except Exception:
+                    LOG.warning("Animal integration settings unavailable, keeping publication off")
+
             # 1. Start HTTPS management API (/api/info, /api/adopt)
             mgmt_app = self.control.create_mgmt_app()
             self._mgmt_runner = web.AppRunner(mgmt_app, access_log=None)
@@ -562,6 +572,7 @@ class KeystoneRuntime:
                 self._live_activity,
                 history=self.history,
                 allowed_clients=self.config.web.allowed_clients,
+                animal_shadow=self.worker.animal_reid if self.worker else None,
                 frame_cache=self.frame_cache,
                 event_clips=self.event_clips,
             )

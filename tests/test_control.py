@@ -2023,3 +2023,27 @@ async def test_control_abnormal_1006_reports_protect_74118_hint_for_non_ubiquiti
                 assert f"(MAC={mac}); stop Keystone" in ctrl.last_error
         else:
             assert "Protect 7.4.118+" not in ctrl.last_error
+
+
+async def test_animal_summary_needs_live_camera_permission(tmp_path):
+    cfg = Config(state_dir=tmp_path)
+    cfg.vision.provider = "disabled"
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["adopted"] = True
+    ctrl = ControlService(
+        cfg, store, client_ssl_context=None, expected_fingerprint="0" * 64,
+        job_handler=AsyncMock(), queue_status=dict,
+    )
+    ctrl.connected = True
+    assert not ctrl.allows_animal_summary(None)
+    await ctrl._dispatch_command("recognizeKeyFrames", {"camera": "cam1", "postVLM": True})
+    assert not ctrl.allows_animal_summary("cam1")
+    await ctrl._dispatch_command("changeAiInferAgentSettings", {"enableRAM": True})
+    assert ctrl.allows_animal_summary(None) and ctrl.allows_animal_summary("cam1")
+    assert not ctrl.get_info()["featureFlags"]["supportAiSummary"]["enabled"]
+    assert not ctrl.allows_animal_summary("cam2")
+    cfg.vision.allowed_cameras = ["cam2"]
+    assert not ctrl.allows_animal_summary(None)
+    cfg.vision.allowed_cameras.clear()
+    await ctrl._dispatch_command("recognizeKeyFrames", {"camera": "cam1", "postVLM": False})
+    assert not ctrl.allows_animal_summary("cam1")

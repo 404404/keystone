@@ -264,6 +264,16 @@ search:
       base_url: ""             # Reuse vision.base_url for Ollama vision, otherwise http://127.0.0.1:11434
       model: ""                # Reuse vision.model for Ollama vision, or specify an installed model
 
+# Calibrate locally. The dashboard can opt in to sharing accepted names in Protect AI Summary.
+animal_reid:
+  # enabled: true         # Optional. Legacy shadow: true also enables local recognition.
+  shadow: false           # Shadow mode blocks all name publication.
+  review_days: 30
+  review_limit: 500
+  # min_similarity:
+  # min_margin:
+  # single_min_similarity:   # Requires local calibration for a single eligible animal
+
 # Optional local face recognition. Disabled by default.
 # Gallery layout: <gallery_dir>/<Person Name>/*.jpg|png|webp (5-10 clear photos each; chmod 700).
 # The default InsightFace weights are licensed for non-commercial research. YuNet is MIT and SFace is Apache-2.0.

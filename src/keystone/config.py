@@ -22,6 +22,7 @@ from keystone_perception.config import (
     normalize_camera_id,
 )
 from keystone_perception.config import VisionConfig as PerceptionVisionConfig
+from yarl import URL
 
 from .brand import DEFAULT_HOSTNAME, env_var
 from .homebrew import resolve_tool
@@ -375,6 +376,17 @@ class SearchConfig:
 
 
 @dataclass
+class AnimalReidConfig:
+    enabled: bool | None = None
+    review_days: int = 30
+    review_limit: int = 500
+    shadow: bool = False
+    min_similarity: float | None = None
+    min_margin: float | None = None
+    single_min_similarity: float | None = None
+
+
+@dataclass
 class FacesConfig:
     """Local face detection and recognition against a known-faces gallery."""
 
@@ -489,6 +501,7 @@ class WebConfig:
     bind_host: str = "127.0.0.1"
     port: int = 8088
     allowed_clients: list[str] = field(default_factory=list)  # Empty allows any client
+    external_origin: str = ""
 
 
 MIN_ANALYZE_WIDTH = 320
@@ -632,6 +645,7 @@ class Config:
     vision: VisionConfig = field(default_factory=VisionConfig)
     acceleration: AccelerationConfig = field(default_factory=AccelerationConfig)
     embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
+    animal_reid: AnimalReidConfig = field(default_factory=AnimalReidConfig)
     faces: FacesConfig = field(default_factory=FacesConfig)
     enhance: EnhanceConfig = field(default_factory=EnhanceConfig)
     stt: SttConfig = field(default_factory=SttConfig)
@@ -746,7 +760,19 @@ class Config:
                 raise ValueError(f"cameras.{key}.substream_discovery must be a boolean")
 
     def validate_web(self) -> None:
-        """Normalize web.allowed_clients (raises ValueError on invalid entries)."""
+        """Validate the public dashboard origin and normalize allowed clients."""
+        origin = self.web.external_origin
+        if origin != "":
+            try:
+                url = URL(origin)
+                if (
+                    url.scheme != "https" or str(url.origin()) != origin
+                    or "*" in origin or any(c.isspace() for c in origin)
+                ):
+                    raise ValueError
+            except (TypeError, ValueError) as exc:
+                raise ValueError("web.external_origin must be an exact HTTPS origin, e.g. https://dashboard.example") from exc
+
         try:
             self.web.allowed_clients = normalize_trusted_peers(self.web.allowed_clients)
         except ValueError as exc:
@@ -1718,6 +1744,7 @@ def load_config(
         ("WEB_BIND_HOST", cfg.web, "bind_host", str),
         ("WEB_PORT", cfg.web, "port", int),
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
+        ("WEB_EXTERNAL_ORIGIN", cfg.web, "external_origin", str),
     ]
     # Dotted paths of every nested section, so an option such as search.translation.enabled
     # can be reported; a top-level-only map raised KeyError for those at startup.

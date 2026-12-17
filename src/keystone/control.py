@@ -325,6 +325,16 @@ class ControlService:
             return value
         return None
 
+    def allows_animal_summary(self, camera: str | None) -> bool:
+        """None asks whether any eligible camera has explicitly requested summaries."""
+        if not self.connected or self.protect_ai_settings.get("ram") is not True:
+            return False
+        return any(
+            enabled and bool(key) and (camera is None or key == camera)
+            and self.config.vision.allows_camera(key)
+            for key, enabled in self._post_vlm_by_camera.items()
+        )
+
     def get_info(self) -> dict[str, Any]:
         vision_on = self.config.vision.captions_enabled
         emb_on = self.config.embeddings.enabled
