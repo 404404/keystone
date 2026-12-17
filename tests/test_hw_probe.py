@@ -114,27 +114,31 @@ def test_kfd_access_and_owning_group(linux_devices, monkeypatch, accessible):
 
 def test_permissions_allow_rw_checks_the_mode_bits_that_apply(tmp_path, monkeypatch):
     node = tmp_path / "renderD128"
+    # Simulate a non-root device owner even when the test runner is root.
+    fake_os = SimpleNamespace(
+        stat=lambda path: SimpleNamespace(st_uid=1000, st_gid=1000, st_mode=os.stat(path).st_mode),
+        getuid=lambda: 1001,
+        getgid=lambda: 1001,
+        getgroups=lambda: [1000],
+    )
+    monkeypatch.setattr(hw_probe, "os", fake_os)
     assert not hw_probe.permissions_allow_rw(node)
     node.touch()
-    st = node.stat()
-    monkeypatch.setattr(os, "getuid", lambda: st.st_uid + 1)
-    monkeypatch.setattr(os, "getgid", lambda: st.st_gid + 1)
-    monkeypatch.setattr(os, "getgroups", lambda: [st.st_gid])
     for mode, allowed in ((0o660, True), (0o640, False), (0o606, False)):
         node.chmod(mode)
         assert hw_probe.permissions_allow_rw(node) is allowed, oct(mode)
 
-    monkeypatch.setattr(os, "getgroups", lambda: [])
+    monkeypatch.setattr(fake_os, "getgroups", lambda: [])
     for mode, allowed in ((0o660, False), (0o666, True)):
         node.chmod(mode)
         assert hw_probe.permissions_allow_rw(node) is allowed, oct(mode)
 
-    monkeypatch.setattr(os, "getuid", lambda: st.st_uid)
+    monkeypatch.setattr(fake_os, "getuid", lambda: 1000)
     for mode, allowed in ((0o600, True), (0o066, False)):
         node.chmod(mode)
         assert hw_probe.permissions_allow_rw(node) is allowed, oct(mode)
 
-    monkeypatch.setattr(os, "getuid", lambda: 0)
+    monkeypatch.setattr(fake_os, "getuid", lambda: 0)
     node.chmod(0o000)
     assert hw_probe.permissions_allow_rw(node)
 

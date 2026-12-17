@@ -1,0 +1,73 @@
+Description: Reject RTSP redirects and cross-origin SDP control targets
+Author: Keystone maintainers
+Forwarded: not-needed
+Last-Update: 2026-12-09
+
+Reject every RTSP 3xx response before its Location can be opened. Also reject
+absolute control URIs from SDP that would change the RTSP origin. Keystone's
+independent-profile path uses TCP interleaving and numeric source addresses;
+this patch provides a second, protocol-level boundary inside libavformat.
+
+--- a/libavformat/rtsp.c
++++ b/libavformat/rtsp.c
+@@ -1798,3 +1798,3 @@ int ff_rtsp_connect(AVFormatContext *s)
+     int lower_transport_mask = 0;
+-    int redirects = 0;
++    int i;
+     int default_port = RTSP_DEFAULT_PORT;
+@@ -1820,2 +1820,1 @@ int ff_rtsp_connect(AVFormatContext *s)
+-redirect:
+     memset(&reply1, 0, sizeof(reply1));
+@@ -2037,6 +2037,21 @@ int ff_rtsp_connect(AVFormatContext *s)
+     if (err)
+         goto fail;
+-
++    if (s->iformat) {
++        if (!rtsp_url_same_origin(s->url, rt->control_uri)) {
++            av_log(s, AV_LOG_ERROR, "Cross-origin SDP control URI rejected\n");
++            err = AVERROR(EACCES);
++            goto fail;
++        }
++        for (i = 0; i < rt->nb_rtsp_streams; i++) {
++            RTSPStream *rtsp_st = rt->rtsp_streams[i];
++            if (!rtsp_url_same_origin(s->url, rtsp_st->control_url)) {
++                av_log(s, AV_LOG_ERROR, "Cross-origin SDP media control URI rejected\n");
++                err = AVERROR(EACCES);
++                goto fail;
++            }
++        }
++    }
++
+     do {
+         int lower_transport = ff_log2_tab[lower_transport_mask &
+                                   ~(lower_transport_mask - 1)];
+@@ -2071,27 +2085,7 @@ int ff_rtsp_connect(AVFormatContext *s)
+     ff_rtsp_close_connections(s);
+     if (reply->status_code >=300 && reply->status_code < 400 && s->iformat) {
+-        char *new_url;
+-
+-        if (redirects++ >= 8 /* MAX_RTSP_REDIRECTS */) {
+-            av_log(s, AV_LOG_ERROR, "Too many RTSP redirects\n");
+-            err = AVERROR(EIO);
+-            goto fail2;
+-        }
+-        if (!rtsp_url_same_origin(s->url, reply->location)) {
+-            memset(rt->auth, 0, sizeof(rt->auth));
+-            memset(&rt->auth_state, 0, sizeof(rt->auth_state));
+-        }
+-        new_url = av_strdup(reply->location);
+-        if (!new_url) {
+-            err = AVERROR(ENOMEM);
+-            goto fail2;
+-        }
+-        ff_format_set_url(s, new_url);
+-        rt->session_id[0] = '\0';
+-        av_log(s, AV_LOG_INFO, "Status %d: Redirecting to %s\n",
+-               reply->status_code,
+-               s->url);
+-        goto redirect;
++        av_log(s, AV_LOG_ERROR, "RTSP redirects are disabled by Keystone\n");
++        err = AVERROR(EACCES);
+     }
+  fail2:
+     ff_network_close();

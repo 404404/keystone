@@ -1,0 +1,34 @@
+name: Cross-platform CI
+
+on:
+  push:
+    branches:
+      - main
+      - codex/onvif-independent-analysis
+      - codex/onvif-independent-analysis-clean
+      - codex/release-preparation-rc1
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cross-platform-ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  full-ci:
+    uses: ./.github/workflows/ci.yml
+    with:
+      source_sha: ${{ github.sha }}
+      linux_amd64_preview: false
+    permissions:
+      contents: read
+
+  homebrew-qualification:
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      source_sha: ${{ github.sha }}
+    permissions:
+      contents: read

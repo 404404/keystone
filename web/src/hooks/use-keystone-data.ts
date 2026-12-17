@@ -35,7 +35,7 @@ export interface KeystoneData {
   history: Sample[]
   live: boolean
   setLive: (live: boolean) => void
-  refresh: () => void
+  refresh: () => Promise<void>
 }
 
 function readSeed(): InitialPayload {

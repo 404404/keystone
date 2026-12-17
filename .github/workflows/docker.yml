@@ -1,32 +1,40 @@
 name: Docker
 
-# Publishes ghcr.io/seearms/keystone, keystone-postgres and keystone-aio (both in
-# one container, for Unraid) for amd64 and arm64. main pushes :edge; a vX.Y.Z tag
-# pushes :X.Y.Z, :X.Y and :latest. The Release workflow starts this workflow for the
-# tag it creates, because tags pushed with GITHUB_TOKEN don't trigger workflows.
-# Pull requests build the images without pushing.
-# Keystone and Keystone AIO also publish corresponding -intel and -cuda tags for amd64.
-#
-# Each platform builds on a native runner, because emulating arm64 with QEMU made the
-# pip install layer about ten times slower. On pushes, each build uploads its image by
-# digest and the merge job tags one multi-platform manifest per image.
-
+# Formal fork releases only. Pull requests build without publishing.
+# The Release workflow dispatches the verified version tag after full main CI.
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: docker-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify formal release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REPOSITORY" = "404404/keystone"
+          test "$GITHUB_REF_TYPE" = tag
+          python3 scripts/verify-fork-release.py --sha "$(git rev-parse HEAD)" --tag "$GITHUB_REF_NAME"
+
   image:
+    needs: gate
     runs-on: ${{ matrix.platform.runner }}
     permissions:
       contents: read
@@ -47,7 +55,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     env: &image-env
-      IMAGE: ghcr.io/seearms/${{ matrix.image.name }}
+      IMAGE: ghcr.io/404404/${{ matrix.image.name }}
 
     steps:
       - uses: actions/checkout@v4
@@ -66,7 +74,7 @@ jobs:
 
       - &ghcr-login
         uses: docker/login-action@v3
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'workflow_dispatch'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -77,16 +85,11 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
+          flavor: latest=false
           tags: &tags |
-            type=edge,branch=main
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha
           labels: &oci-labels |
-            org.opencontainers.image.url=https://keystone.armstr.ng
-            org.opencontainers.image.documentation=https://keystone.armstr.ng
-            org.opencontainers.image.authors=Colin Armstrong <colin@armstr.ng>
-            org.opencontainers.image.vendor=Colin Armstrong (https://armstr.ng)
+            org.opencontainers.image.source=https://github.com/404404/keystone
 
       - id: build
         uses: docker/build-push-action@v6
@@ -95,13 +98,13 @@ jobs:
           file: ${{ matrix.image.dockerfile }}
           platforms: linux/${{ matrix.platform.arch }}
           labels: ${{ steps.meta.outputs.labels }}
-          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ github.event_name == 'workflow_dispatch' }}
           cache-from: type=gha,scope=${{ env.IMAGE }}-${{ matrix.platform.arch }}
           # A pull request's cache would serve only that pull request and could evict main's.
-          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope={0}-{1}', env.IMAGE, matrix.platform.arch) || '' }}
+          cache-to: ${{ github.event_name == 'workflow_dispatch' && format('type=gha,mode=max,scope={0}-{1}', env.IMAGE, matrix.platform.arch) || '' }}
 
       - name: Export digest
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'workflow_dispatch'
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
@@ -110,7 +113,7 @@ jobs:
 
       # Arch comes first so the merge job's pattern for keystone doesn't also match keystone-aio.
       - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: digest-${{ matrix.platform.arch }}-${{ matrix.image.name }}
           path: ${{ runner.temp }}/digests/*
@@ -118,7 +121,7 @@ jobs:
           retention-days: 1
 
   merge:
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch'
     needs: image
     runs-on: ubuntu-latest
     permissions:
@@ -149,6 +152,7 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
+          flavor: latest=false
           tags: *tags
 
       - name: Tag the multi-platform image
@@ -161,6 +165,7 @@ jobs:
           docker buildx imagetools inspect "$IMAGE:$DOCKER_METADATA_OUTPUT_VERSION"
 
   intel:
+    needs: gate
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -185,7 +190,7 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
-          flavor: suffix=-intel,onlatest=true
+          flavor: suffix=-intel,latest=false
           tags: *tags
           labels: *oci-labels
 
@@ -195,13 +200,14 @@ jobs:
           file: ${{ matrix.image.dockerfile }}
           target: intel
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.event_name == 'workflow_dispatch' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ env.IMAGE }}-amd64-intel
-          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope={0}-amd64-intel', env.IMAGE) || '' }}
+          cache-to: ${{ github.event_name == 'workflow_dispatch' && format('type=gha,mode=max,scope={0}-amd64-intel', env.IMAGE) || '' }}
 
   cuda:
+    needs: gate
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -226,7 +232,7 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
-          flavor: suffix=-cuda,onlatest=true
+          flavor: suffix=-cuda,latest=false
           tags: *tags
           labels: *oci-labels
 
@@ -236,7 +242,7 @@ jobs:
           file: ${{ matrix.image.dockerfile }}
           target: cuda
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.event_name == 'workflow_dispatch' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           # Reuse the runtime stage cached by the amd64 image build, but export nothing:

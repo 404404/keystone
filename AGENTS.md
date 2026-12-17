@@ -11,6 +11,8 @@ Operational and development rules for working in this repository.
   - Dashboard (`web/`): whenever files under `web/` change, run `npm run typecheck && npm run lint && npm test && npm run build` inside `web/` and commit the updated `src/keystone/ui/index.html` bundle.
 - **Keep `ram_tags.txt` mappings valid:** every tag emitted into Protect `ramTags` or `keyTags` must exist verbatim in `src/keystone/data/ram_tags.txt` (enforced by `tests/test_search.py`).
 - **Keep this repo open-source-safe:** never commit private LAN/VLAN IPs, hostnames, MAC addresses, credentials, keys, tokens, or personal environment details into tracked files. Use RFC 5737 documentation IPs (`192.0.2.x`) in examples.
+- **Protect credentials:** never print, paste, or log environment-file values. Inspect only variable names and file locations when auditing secrets. Keep runtime `*.env` files out of Git and restrict them to the service owner (`0600` where supported); commit only `.env.example` files with placeholders. Never place real camera/NVR endpoints, authenticated RTSP URIs, passwords, API keys, certificates, or session tokens in fixtures, reports, screenshots, artifacts, or generated bundles.
+- **Treat output as exposure:** if a credential appears in a chat/tool output, CI log, artifact, or commit, treat it as compromised. Identify variable names and dependent services without repeating values, recommend rotation, and let the owner execute rotation. A public-push audit must inspect commit diffs, historical blobs, generated assets, fixtures, logs, and workflow artifacts without printing secret values.
 
 ## Releasing
 

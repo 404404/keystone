@@ -3,6 +3,7 @@ import { Check, Copy } from "lucide-react"
 import { cn } from "cn"
 
 import { Button } from "@/components/ui/button"
+import { useI18n } from "@/lib/i18n"
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v)
@@ -16,14 +17,15 @@ function humanizeKey(key: string): string {
 }
 
 function Value({ value }: { value: unknown }) {
+  const { t, locale } = useI18n()
   if (value === null || value === undefined || value === "") {
     return <span className="text-muted-foreground/70">—</span>
   }
   if (typeof value === "boolean") {
-    return <span className={value ? "text-success" : "text-muted-foreground"}>{value ? "true" : "false"}</span>
+    return <span className={value ? "text-success" : "text-muted-foreground"}>{t(value ? "Yes" : "No")}</span>
   }
   if (typeof value === "number") {
-    return <span className="tabular">{Number.isInteger(value) ? value.toLocaleString("en-US") : value}</span>
+    return <span className="tabular">{Number.isInteger(value) ? value.toLocaleString(locale) : value.toLocaleString(locale)}</span>
   }
   if (Array.isArray(value)) {
     if (!value.length) return <span className="text-muted-foreground/70">[]</span>
@@ -38,15 +40,16 @@ function Value({ value }: { value: unknown }) {
 
 /** Recursive key/value view of a raw status object, for diagnostics drawers. */
 export function KvTree({ data, depth = 0 }: { data: Record<string, unknown>; depth?: number }) {
+  const { t } = useI18n()
   const entries = Object.entries(data)
-  if (!entries.length) return <p className="py-2 text-sm text-muted-foreground">No fields reported.</p>
+  if (!entries.length) return <p className="py-2 text-sm text-muted-foreground">{t("No fields reported.")}</p>
   return (
     <dl className={cn("text-sm", depth > 0 && "ml-1 border-l pl-3")}>
       {entries.map(([k, v]) => {
         if (isPlainObject(v) && Object.keys(v).length) {
           return (
             <div key={k} className="py-1.5">
-              <dt className="mb-1 text-[13px] font-medium text-foreground">{humanizeKey(k)}</dt>
+              <dt className="mb-1 text-[13px] font-medium text-foreground">{t(humanizeKey(k))}</dt>
               <dd>
                 <KvTree data={v} depth={depth + 1} />
               </dd>
@@ -56,7 +59,7 @@ export function KvTree({ data, depth = 0 }: { data: Record<string, unknown>; dep
         return (
           <div key={k} className="flex items-baseline justify-between gap-4 border-b border-dashed py-1.5 last:border-b-0">
             <dt className="shrink-0 text-muted-foreground" title={k}>
-              {humanizeKey(k)}
+              {t(humanizeKey(k))}
             </dt>
             <dd className="min-w-0 text-right font-mono text-xs">
               <Value value={v} />
@@ -79,6 +82,7 @@ export function CopyButton({
   size?: "sm" | "xs"
   className?: string
 }) {
+  const { t } = useI18n()
   const [copied, setCopied] = useState(false)
   return (
     <Button
@@ -96,7 +100,7 @@ export function CopyButton({
       }}
     >
       {copied ? <Check className="text-success" /> : <Copy />}
-      {copied ? "Copied" : label}
+      {copied ? t("Copied") : t(label)}
     </Button>
   )
 }

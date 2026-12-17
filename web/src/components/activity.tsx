@@ -16,6 +16,7 @@ import type { HistoryCategory, HistoryRange } from "@/lib/activity-history"
 import type { FeedItem, KindTone } from "@/lib/derive"
 import { audioChip, CATEGORIES, itemKind, uniquePlates } from "@/lib/derive"
 import { dayKey, fmtClock, fmtDateTime, fmtDayLabel, fmtInt, fmtLatency, fmtRelative, num } from "@/lib/format"
+import { useI18n } from "@/lib/i18n"
 
 export const KIND_META: Record<KindTone, { icon: LucideIcon; tile: string; text: string }> = {
   detection: { icon: Scan, tile: "bg-muted text-foreground", text: "text-foreground" },
@@ -72,10 +73,11 @@ export function EventMedia({ item, size = "md" }: { item: FeedItem; size?: "md" 
 }
 
 export function PlateBadge({ plate, confidence }: { plate: string; confidence: number }) {
+  const { t } = useI18n()
   return (
     <span
       className="inline-flex h-5 items-center gap-1 rounded-[4px] border border-foreground/25 bg-background px-1.5 font-mono text-[11px] font-semibold tracking-wider text-foreground uppercase"
-      title={confidence > 0 ? `OCR confidence ${Math.round(confidence * 100)}%` : "License plate"}
+      title={confidence > 0 ? t("OCR confidence {percent}%", { percent: Math.round(confidence * 100) }) : t("License plate")}
     >
       {plate}
       {confidence > 0 && <span className="font-normal tracking-normal text-muted-foreground">{Math.round(confidence * 100)}%</span>}
@@ -84,6 +86,7 @@ export function PlateBadge({ plate, confidence }: { plate: string; confidence: n
 }
 
 export function IdentityBadges({ item }: { item: FeedItem }) {
+  const { t } = useI18n()
   return (
     <>
       {(item.identities ?? []).map((id, i) => {
@@ -92,7 +95,7 @@ export function IdentityBadges({ item }: { item: FeedItem }) {
         const src = String(id?.source ?? "face").toLowerCase()
         if (src === "propagated") {
           return (
-            <SoftBadge key={`${name}-${i}`} tone="info" title={id.fromCamera ? `Propagated from ${id.fromCamera}` : "Propagated identity"}>
+            <SoftBadge key={`${name}-${i}`} tone="info" title={id.fromCamera ? t("Propagated from {camera}", { camera: id.fromCamera }) : t("Propagated identity")}>
               <CornerDownRight className="size-3" />
               {name}
             </SoftBadge>
@@ -100,14 +103,14 @@ export function IdentityBadges({ item }: { item: FeedItem }) {
         }
         if (src === "lpr") {
           return (
-            <SoftBadge key={`${name}-${i}`} tone="warn" title="Vehicle matched by license plate">
+            <SoftBadge key={`${name}-${i}`} tone="warn" title={t("Vehicle matched by license plate")}>
               {name}
             </SoftBadge>
           )
         }
         const sim = num(id?.similarity)
         return (
-          <SoftBadge key={`${name}-${i}`} tone="ok" title={`Matched by ${src}${sim > 0 ? ` · ${Math.round(sim * 100)}% similarity` : ""}`}>
+          <SoftBadge key={`${name}-${i}`} tone="ok" title={t("Matched by {source}", { source: t(src) }) + (sim > 0 ? ` · ${t("{percent}% similarity", { percent: Math.round(sim * 100) })}` : "")}>
             {name}
           </SoftBadge>
         )
@@ -129,6 +132,7 @@ function EventRow({
   fresh: boolean
   onOpen: () => void
 }) {
+  const { t, locale } = useI18n()
   const kind = itemKind(item)
   const plates = uniquePlates(item)
   const audio = audioChip(item)
@@ -151,7 +155,7 @@ function EventRow({
         <EventMedia item={item} />
         <div className="min-w-0 space-y-1">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <span className={cn("text-xs font-medium", KIND_META[kind.tone].text)}>{kind.label}</span>
+            <span className={cn("text-xs font-medium", KIND_META[kind.tone].text)}>{t(kind.label)}</span>
             <span className="truncate text-sm font-medium">
               <Highlight text={item.cameraName} query={query} />
             </span>
@@ -167,7 +171,7 @@ function EventRow({
             </p>
           ) : (
             <p className={cn("line-clamp-2 text-sm", desc ? "text-foreground/90" : "text-muted-foreground")}>
-              {desc ? <Highlight text={desc} query={query} /> : "No description"}
+              {desc ? <Highlight text={desc} query={query} /> : t("No description")}
             </p>
           )}
           {(tags.length > 0 || rejected.length > 0) && (
@@ -185,7 +189,7 @@ function EventRow({
               )}
               {rejected.length > 0 && (
                 <span className="text-warning">
-                  Face rejected: {rejected.map(([k, v]) => `${k} ×${num(v)}`).join(", ")}
+                  {t("Face rejected:")} {rejected.map(([k, v]) => `${t(k)} ×${num(v)}`).join(", ")}
                 </span>
               )}
             </div>
@@ -194,15 +198,15 @@ function EventRow({
         <div className="flex flex-col items-end gap-0.5 pt-0.5 text-right">
           <time
             dateTime={ts > 0 && ts <= 8.64e15 ? new Date(ts).toISOString() : undefined}
-            title={fmtDateTime(ts)}
+            title={fmtDateTime(ts, locale)}
             className="font-mono text-xs tabular"
           >
-            {fmtClock(ts)}
+            {fmtClock(ts, locale)}
           </time>
-          <span className="text-xs text-muted-foreground tabular">{fmtRelative(ts, now)}</span>
+          <span className="text-xs text-muted-foreground tabular">{fmtRelative(ts, now, locale)}</span>
           {num(item.elapsedMs) > 0 && (
-            <span className="font-mono text-[11px] text-muted-foreground/80 tabular" title="Processing time">
-              {fmtLatency(item.elapsedMs)}
+            <span className="font-mono text-[11px] text-muted-foreground/80 tabular" title={t("Processing time")}>
+              {fmtLatency(item.elapsedMs, locale)}
             </span>
           )}
         </div>
@@ -218,6 +222,7 @@ export function Activity({ history, now, onOpen }: {
   now: number
   onOpen: (item: FeedItem) => void
 }) {
+  const { t, locale } = useI18n()
   const { page, range, counts, category, query, setCategory, setQuery } = history
   const feed = page?.items ?? EMPTY_FEED
   const inputRef = useRef<HTMLInputElement>(null)
@@ -250,29 +255,31 @@ export function Activity({ history, now, onOpen }: {
     const key = ts > 0 ? dayKey(ts) : "unknown"
     let g = groups[groups.length - 1]
     if (!g || g.key !== key) {
-      g = { key, label: ts > 0 ? fmtDayLabel(ts, now) : "Unknown time", items: [] }
+      g = { key, label: ts > 0 ? fmtDayLabel(ts, now, locale) : "Unknown time", items: [] }
       groups.push(g)
     }
     g.items.push(item)
   }
 
   const meta = page
-    ? `${fmtInt(page.matched)}${page.matched < page.counts.all ? ` of ${fmtInt(page.counts.all)}` : ""} event${page.counts.all === 1 ? "" : "s"}`
+    ? page.matched < page.counts.all
+      ? t("{matched} of {total} events", { matched: fmtInt(page.matched, locale), total: fmtInt(page.counts.all, locale) })
+      : t("{count} events", { count: fmtInt(page.counts.all, locale) })
     : ""
 
   return (
     <section id="activity" className="scroll-mt-28">
-      <SectionHead title="Activity">
+      <SectionHead title={t("Activity")}>
         <div className="flex items-center gap-3">
-          {history.fallback === "older-runtime" && <span className="text-xs text-muted-foreground">Recent activity only</span>}
+          {history.fallback === "older-runtime" && <span className="text-xs text-muted-foreground">{t("Recent activity only")}</span>}
           {meta && <span className="text-sm text-muted-foreground tabular">{meta}</span>}
           <select
-            aria-label="Activity time range"
+            aria-label={t("Activity time range")}
             value={range}
             onChange={(e) => history.setRange(e.target.value as HistoryRange)}
             className="h-8 cursor-pointer rounded-md border bg-card px-2 text-sm font-medium"
           >
-            {Object.entries(RANGES).map(([key, { label }]) => <option key={key} value={key}>{label}</option>)}
+            {Object.entries(RANGES).map(([key, { label }]) => <option key={key} value={key}>{t(label)}</option>)}
           </select>
         </div>
       </SectionHead>
@@ -285,12 +292,12 @@ export function Activity({ history, now, onOpen }: {
               size="sm"
               value={category}
               onValueChange={(v) => v && setCategory(v as HistoryCategory)}
-              aria-label="Filter events"
+              aria-label={t("Filter events")}
             >
               {CATEGORIES.map((c) => (
                 <ToggleGroupItem key={c.key} value={c.key} className="gap-1.5 px-2.5 text-[13px]">
-                  {c.label}
-                  <span className="font-mono text-[11px] text-muted-foreground tabular">{counts ? fmtInt(counts[c.key]) : "—"}</span>
+                  {t(c.label)}
+                  <span className="font-mono text-[11px] text-muted-foreground tabular">{counts ? fmtInt(counts[c.key], locale) : "—"}</span>
                 </ToggleGroupItem>
               ))}
             </ToggleGroup>
@@ -313,13 +320,13 @@ export function Activity({ history, now, onOpen }: {
               name="q"
               autoComplete="off"
               maxLength={512}
-              placeholder="Search cameras, captions, plates…"
-              aria-label="Search events"
+              placeholder={t("Search cameras, captions, plates…")}
+              aria-label={t("Search events")}
               type="search"
             />
             <InputGroupAddon align="inline-end">
               {query ? (
-                <InputGroupButton size="icon-xs" aria-label="Clear search" onClick={() => setQuery("")}>
+                <InputGroupButton size="icon-xs" aria-label={t("Clear search")} onClick={() => setQuery("")}>
                   <X />
                 </InputGroupButton>
               ) : (
@@ -331,36 +338,36 @@ export function Activity({ history, now, onOpen }: {
 
         {history.incomplete && (
           <p role="status" className="border-b px-4 py-3 text-sm text-warning">
-            Some activity in this period could not be saved. Event totals may be incomplete.
+            {t("Some activity in this period could not be saved. Event totals may be incomplete.")}
           </p>
         )}
         {history.fallback === "store-unavailable" && (
           <div role="status" className="flex items-center justify-between gap-3 border-b px-4 py-3 text-sm text-warning">
-            Saved history is unavailable. Showing recent activity.
-            <Button size="sm" variant="outline" onClick={history.refresh}>Retry</Button>
+            {t("Saved history is unavailable. Showing recent activity.")}
+            <Button size="sm" variant="outline" onClick={history.refresh}>{t("Retry")}</Button>
           </div>
         )}
         {history.error && (
           <div role="status" className="flex items-center justify-between gap-3 border-b px-4 py-3 text-sm text-warning">
-            {page ? "Activity could not refresh. Showing the last update." : "Could not load activity history."}
-            <Button size="sm" variant="outline" onClick={history.refresh}>Retry</Button>
+            {page ? t("Activity could not refresh. Showing the last update.") : t("Could not load activity history.")}
+            <Button size="sm" variant="outline" onClick={history.refresh}>{t("Retry")}</Button>
           </div>
         )}
         {!page ? (
-          !history.error && <p role="status" className="py-14 text-center text-sm text-muted-foreground">Loading activity…</p>
+          !history.error && <p role="status" className="py-14 text-center text-sm text-muted-foreground">{t("Loading activity…")}</p>
         ) : feed.length === 0 ? (
           <Empty className="rounded-none py-14">
             <EmptyHeader>
               <EmptyMedia variant="icon">
                 <Captions strokeWidth={1.75} />
               </EmptyMedia>
-              <EmptyTitle>{page.counts.all ? "No matching events" : "No recorded activity in this time range"}</EmptyTitle>
+              <EmptyTitle>{page.counts.all ? t("No matching events") : t("No recorded activity in this time range")}</EmptyTitle>
               <EmptyDescription>
                 {page.counts.all
-                  ? "Try another category or search term."
+                  ? t("Try another category or search term.")
                   : range === "30d"
-                    ? "No events are available for the last 30 days."
-                    : "Choose a longer range to see earlier events."}
+                    ? t("No events are available for the last 30 days.")
+                    : t("Choose a longer range to see earlier events.")}
               </EmptyDescription>
             </EmptyHeader>
           </Empty>
@@ -369,7 +376,7 @@ export function Activity({ history, now, onOpen }: {
             {groups.map((g) => (
               <div key={g.key}>
                 <p className="sticky top-14 z-10 border-b bg-card/95 px-4 py-1.5 text-[11.5px] font-medium text-muted-foreground backdrop-blur">
-                  {g.label}
+                  {t(g.label)}
                 </p>
                 <ul className="divide-y">
                   {g.items.map((item) => (
@@ -388,12 +395,12 @@ export function Activity({ history, now, onOpen }: {
           </div>
         )}
         {(history.hasPrevious || page?.nextCursor) && (
-          <nav aria-label="Activity pages" className="flex justify-end gap-2 border-t px-3 py-2">
+          <nav aria-label={t("Activity pages")} className="flex justify-end gap-2 border-t px-3 py-2">
             <Button variant="outline" size="sm" disabled={!history.hasPrevious} onClick={history.previous}>
-              <ChevronLeft /> Newer events
+              <ChevronLeft /> {t("Newer events")}
             </Button>
             <Button variant="outline" size="sm" disabled={!page?.nextCursor} onClick={history.next}>
-              Older events <ChevronRight />
+              {t("Older events")} <ChevronRight />
             </Button>
           </nav>
         )}

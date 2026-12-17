@@ -1,0 +1,29 @@
+name: Baseline Regression Qualification V2
+
+on:
+  push:
+    branches:
+      - codex/independent-analysis-camera-management
+      - codex/b2-r-reader-diagnostics
+      - codex/r5-bounded-analyzer-pipeline
+      - codex/c1-r-hevc-profile-activation
+      - codex/c1-r2-profile-probe-reliability
+      - codex/c1-r3-analyzer-activation
+      - codex/c1-r4-unified-analysis
+      - codex/dashboard-i18n-global-auth
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baseline-push-v2-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  baseline-qualification:
+    uses: ./.github/workflows/phase1-baseline-qualification.yml
+    with:
+      candidate_sha: ${{ github.sha }}
+      baseline_sha: 6ebdb322f4e32b20f77bed5a690a3884baf63698
+    permissions:
+      contents: read

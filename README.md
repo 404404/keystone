@@ -17,6 +17,8 @@ Protect adopts Keystone in **UniFi Protect → UniFi Devices** as a virtual AI K
 
 > Built by [Colin Armstrong](https://armstr.ng) (seeARMS on GitHub). Unofficial community project; not affiliated with or endorsed by Ubiquiti Inc. No vendor firmware, proprietary binaries, or vendor model weights are included. Tested on **UniFi Protect 7.3.74, 7.4.112, and 7.4.114**.
 
+This personal fork also develops optional per-camera ONVIF analysis-profile selection. It remains an experimental branch feature and is not part of an upstream Keystone release. See [implementation status and field-test limits](docs/independent-analysis-camera-management.md) before using it.
+
 ![UniFi Protect showing Keystone adopted as a virtual AI Key and AI Port](docs/images/protect-devices.png)
 
 ## What you get

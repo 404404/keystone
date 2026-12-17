@@ -13,10 +13,12 @@ import struct
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import BinaryIO
 from urllib.parse import parse_qs, urlsplit
 
 from .aiport_camera_clock import CameraClock
+from .ffmpeg_security import profile_media_environment
 from .tls import cert_fingerprint_sha256, normalize_fingerprint
 
 LOG = logging.getLogger(__name__)
@@ -36,6 +38,42 @@ _STDERR_DRAIN_TIMEOUT = 0.2
 _CLOCK_STARTUP_ERROR = re.compile(r"\b(?:prft|mp4)\b|unrecognized option|option .*not found", re.IGNORECASE)
 _LOCAL_QUEUE_BYTES = 8 * 1024 * 1024
 _LOCAL_GAP_MS = 1000  # A longer jump between video tags is a gap in the camera's video
+_FFMPEG_VIDEO_INPUT_RE = re.compile(
+    r"Stream #0:\d+.*?: Video:\s*(?P<codec>[^,\s]+)[^\n]*?"
+    r"\b(?P<width>\d{2,5})x(?P<height>\d{2,5})\b"
+    r"(?:\s+\[SAR\s+(?P<sar>\d{1,5}:\d{1,5})\s+DAR\s+(?P<dar>\d{1,5}:\d{1,5})\])?"
+    r"(?:,\s*(?P<fps>\d+(?:\.\d+)?)\s*fps\b)?"
+)
+
+
+def parse_ffmpeg_video_input(line: str) -> dict[str, int | float | str] | None:
+    """Parse only public media metadata from an FFmpeg input stream line."""
+    match = _FFMPEG_VIDEO_INPUT_RE.search(line)
+    if match is None:
+        return None
+    try:
+        width = int(match.group("width"))
+        height = int(match.group("height"))
+    except (TypeError, ValueError):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    observed: dict[str, int | float | str] = {
+        "codec": match.group("codec").casefold(),
+        "width": width,
+        "height": height,
+    }
+    for name, key in (("sar", "sampleAspectRatio"), ("dar", "displayAspectRatio")):
+        if value := match.group(name):
+            numerator, denominator = value.split(":", 1)
+            if int(numerator) > 0 and int(denominator) > 0:
+                observed[key] = value
+    if value := match.group("fps"):
+        try:
+            observed["fps"] = float(value)
+        except ValueError:
+            pass
+    return observed
 
 
 def redact_credentials(text: str) -> str:
@@ -386,6 +424,18 @@ class LocalFlvSubscription:
         self.late_from_ms = 0
         self.late_until_ms = 0
 
+    @property
+    def queue_depth(self) -> int:
+        return self._queue.qsize()
+
+    @property
+    def queued_bytes(self) -> int:
+        return self._queued_bytes
+
+    @property
+    def queue_capacity(self) -> int:
+        return self._queue.maxsize
+
     def frame_timing(self, media_ms: float, now_mono: float) -> tuple[int, int] | None:
         """Return a decoded frame's FLV time and how long it waited to be decoded.
 
@@ -489,11 +539,13 @@ class FlvStreamRelay:
         clock_offset_ms: Callable[[], int] | None = None,
         camera_clock: bool = False,
         local_consumers_wanted: Callable[[], bool] | None = None,
+        hardened_profile: bool = False,
         vaapi_transcode: VaapiTranscode | None = None,
         max_consecutive_failures: int = 0,
         on_unavailable: Callable[[], None] | None = None,
     ) -> None:
         self.ffmpeg_path = ffmpeg_path
+        self._hardened_profile = hardened_profile
         self._vaapi_transcode = vaapi_transcode
         self.transcoding = False
         self._transcode_verified = False  # True once a re-encoded stream has reached Protect
@@ -551,6 +603,8 @@ class FlvStreamRelay:
         self._stream_established = False
         self._last_stderr = ""
         self._consecutive_failures = 0
+        self._reading_input_metadata = False
+        self.input_observed: dict[str, object] | None = None
 
         self.running = False
         self.last_stream_clock_ms = 0
@@ -1139,12 +1193,15 @@ class FlvStreamRelay:
         return True
 
     async def _stream_once(self) -> None:
+        self._reading_input_metadata = False
+        self.input_observed = None
         args = [
             self.ffmpeg_path,
             "-nostdin",
             "-hide_banner",
             "-loglevel",
-            "error",
+            "info",
+            "-nostats",
             "-fflags",
             "+genpts+nobuffer",
             "-rtsp_transport",
@@ -1251,6 +1308,7 @@ class FlvStreamRelay:
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **({"env": profile_media_environment()} if self._hardened_profile else {}),
             **({"pass_fds": (probe_write.fileno(),)} if probe_write is not None else {}),
         )
         self._proc = proc
@@ -1483,8 +1541,21 @@ class FlvStreamRelay:
             line = await proc.stderr.readline()
             if not line:
                 return
+            raw_text = line.decode("utf-8", errors="replace").strip()
+            if raw_text.startswith("Input #0,"):
+                self._reading_input_metadata = True
+            elif raw_text.startswith("Output #"):
+                self._reading_input_metadata = False
+            elif self._reading_input_metadata:
+                observed = parse_ffmpeg_video_input(raw_text)
+                if observed is not None:
+                    self.input_observed = {
+                        **observed,
+                        "source": "active_rtsp_reader",
+                        "observedAt": datetime.now(UTC).isoformat(),
+                    }
             text = redact_stream_urls(
-                line.decode("utf-8", errors="replace").strip(),
+                raw_text,
                 stream_url=self.rtsp_url,
             )
             if text:

@@ -11,8 +11,10 @@ import type { AccelView, CameraView, HealthView, ServiceView } from "@/lib/deriv
 import { cameraTotals, captionFailureStreak, JOB_FAILING_AFTER, overviewSummary } from "@/lib/derive"
 import { fmtInt, fmtLatency, fmtRelative, fmtShortDateTime, num } from "@/lib/format"
 import type { KeystoneStatus } from "@/lib/types"
+import { useI18n } from "@/lib/i18n"
 
 function CopyChip({ label, value }: { label: string; value: string }) {
+  const { t } = useI18n()
   const [copied, setCopied] = useState(false)
   const copy = async () => {
     try {
@@ -40,7 +42,7 @@ function CopyChip({ label, value }: { label: string; value: string }) {
           )}
         </button>
       </TooltipTrigger>
-      <TooltipContent>{copied ? "Copied" : `Copy ${label}`}</TooltipContent>
+      <TooltipContent>{copied ? t("Copied") : t("Copy {label}", { label: t(label) })}</TooltipContent>
     </Tooltip>
   )
 }
@@ -70,17 +72,18 @@ export function Overview({
   now: number
   onOpenService: (s: ServiceView) => void
 }) {
+  const { t, locale } = useI18n()
   const ctrl = status.control ?? {}
   const protect = (ctrl.protectVersion ?? "").trim()
   const HealthIcon = HEALTH_ICON[health.tone]
   const overview = overviewSummary(status)
 
-  const summary: string[] = [overview.adoption]
+  const summary: string[] = [t(overview.adoption)]
   if (protect) summary.push(`Protect ${protect}`)
-  summary.push(health.detail)
-  if (demo) summary.push("sample data")
-  else if (generatedAt) summary.push(`snapshot from ${fmtShortDateTime(generatedAt)}`)
-  else if (lastUpdated) summary.push(`updated ${fmtRelative(lastUpdated, now)}`)
+  summary.push(t(health.detail))
+  if (demo) summary.push(t("sample data"))
+  else if (generatedAt) summary.push(t("snapshot from {time}", { time: fmtShortDateTime(generatedAt, locale) }))
+  else if (lastUpdated) summary.push(t("updated {time}", { time: fmtRelative(lastUpdated, now, locale) }))
 
   const ids: { label: string; value: string }[] = []
   if (status.mac) ids.push({ label: "MAC", value: status.mac })
@@ -89,10 +92,10 @@ export function Overview({
 
   return (
     <section id="top" className="scroll-mt-20 pt-10 pb-2 sm:pt-14">
-      <p className="text-[13px] font-medium text-muted-foreground">{overview.subtitle}</p>
+      <p className="text-[13px] font-medium text-muted-foreground">{t(overview.subtitle)}</p>
       <h1 className="mt-2 flex items-center gap-3 text-3xl font-semibold tracking-[-0.045em] text-balance sm:text-[40px] sm:leading-[1.1]">
         <HealthIcon className={cn("size-7 shrink-0 sm:size-8", toneText[health.tone])} strokeWidth={2} />
-        {health.title}
+        {t(health.title)}
       </h1>
       <p className="mt-3 max-w-[68ch] text-base text-muted-foreground">{summary.join(" · ")}</p>
 
@@ -106,9 +109,9 @@ export function Overview({
               className="group inline-flex h-7 items-center gap-2 rounded-md border bg-card pr-1.5 pl-2 text-xs transition-colors hover:border-border-strong"
             >
               <StatusBadge tone={s.tone} className="-ml-1 h-5">
-                {s.state}
+                {t(s.state)}
               </StatusBadge>
-              <span className="font-medium">{s.title}</span>
+              <span className="font-medium">{t(s.title)}</span>
               <ChevronRight className="size-3.5 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
             </button>
           ))}
@@ -132,13 +135,13 @@ export function Overview({
           {accel.warning && (
             // The header popover that explains this is hidden on small screens.
             <p className="w-full rounded-md bg-warning-soft px-2.5 py-2 text-xs leading-relaxed text-warning md:hidden">
-              {accel.warning}
+              {t(accel.warning)}
             </p>
           )}
         </div>
       )}
 
-      <StatTiles status={status} cameras={cameras} history={history} snapshot={Boolean(generatedAt)} />
+      <StatTiles status={status} cameras={cameras} history={history} snapshot={Boolean(generatedAt)} locale={locale} />
     </section>
   )
 }
@@ -158,16 +161,17 @@ function Tile({
   children?: React.ReactNode
   tone?: "error" | "warn"
 }) {
+  const { t } = useI18n()
   return (
     <div className="flex min-h-[116px] flex-col rounded-lg border bg-card px-5 pt-4 pb-4">
-      <p className="text-[13px] font-medium text-muted-foreground">{label}</p>
+      <p className="text-[13px] font-medium text-muted-foreground">{t(label)}</p>
       <p className="mt-2.5 flex items-baseline gap-1.5 truncate">
         <span className="text-xl font-medium tracking-[-0.025em] tabular">{value}</span>
-        {unit && <span className="text-sm text-muted-foreground">{unit}</span>}
+        {unit && <span className="text-sm text-muted-foreground">{t(unit)}</span>}
       </p>
       {children}
       {sub && (
-        <p className={cn("mt-auto pt-1 text-[13px] text-muted-foreground tabular", tone && toneText[tone])}>{sub}</p>
+        <p className={cn("mt-auto pt-1 text-[13px] text-muted-foreground tabular", tone && toneText[tone])}>{typeof sub === "string" ? t(sub) : sub}</p>
       )}
     </div>
   )
@@ -188,12 +192,15 @@ function StatTiles({
   cameras,
   history,
   snapshot,
+  locale,
 }: {
   status: KeystoneStatus
   cameras: CameraView[]
   history: Sample[]
   snapshot: boolean
+  locale: string
 }) {
+  const { t } = useI18n()
   const totals = cameraTotals(cameras)
   const fps = rate(history, "frames")
   const currentFps = fps.length ? fps[fps.length - 1] : null
@@ -206,35 +213,41 @@ function StatTiles({
     <div className="mt-8 grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
       <Tile
         label="Cameras"
-        value={fmtInt(totals.count)}
+        value={fmtInt(totals.count, locale)}
         unit={totals.count ? "paired" : undefined}
-        sub={totals.count ? `${totals.streaming} streaming · ${totals.bytesLabel} relayed` : "No AI Port cameras yet"}
+        sub={totals.count
+          ? t("{count} streaming · {bytes} relayed", { count: fmtInt(totals.streaming, locale), bytes: totals.bytesLabel })
+          : t("No AI Port cameras yet")}
       />
       <Tile
         label="Frames analyzed"
-        value={currentFps != null ? currentFps.toFixed(1) : fmtInt(totals.frames)}
+        value={currentFps != null ? new Intl.NumberFormat(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(currentFps) : fmtInt(totals.frames, locale)}
         unit={currentFps != null ? "fps" : undefined}
         sub={
           currentFps != null
-            ? `${fmtInt(totals.frames)} total`
+            ? t("{count} total", { count: fmtInt(totals.frames, locale) })
             : snapshot || !totals.count
-              ? `Across ${totals.count} camera${totals.count === 1 ? "" : "s"}`
-              : "Live rate appears after a few seconds"
+              ? t("Across {count} cameras", { count: fmtInt(totals.count, locale) })
+              : t("Live rate appears after a few seconds")
         }
       >
-        {fps.length >= 2 && <Sparkline values={fps} className="mt-2" label="Frames analyzed per second" />}
+        {fps.length >= 2 && <Sparkline values={fps} className="mt-2" label={t("Frames analyzed per second")} />}
       </Tile>
       <Tile
         label="Captions"
-        value={fmtInt(done)}
+        value={fmtInt(done, locale)}
         unit="done"
         tone={captionFailureStreak(wrk) >= JOB_FAILING_AFTER ? "error" : undefined}
-        sub={`${fmtLatency(wrk.avgLatencyMs)} avg${failed ? ` · ${fmtInt(failed)} failed` : ""}`}
+        sub={t("{latency} avg{failure}", { latency: fmtLatency(wrk.avgLatencyMs, locale), failure: failed ? ` · ${fmtInt(failed, locale)} ${t("failed")}` : "" })}
       />
       <Tile
         label="Smart detections since startup"
-        value={fmtInt(ap.totalSmartEvents)}
-        sub={`${fmtInt(ap.totalAudioEvents)} audio · ${fmtInt(ap.totalFaces)} faces · ${fmtInt(ap.totalPlates)} plates`}
+        value={fmtInt(ap.totalSmartEvents, locale)}
+        sub={t("{audio} audio · {faces} faces · {plates} plates", {
+          audio: fmtInt(ap.totalAudioEvents, locale),
+          faces: fmtInt(ap.totalFaces, locale),
+          plates: fmtInt(ap.totalPlates, locale),
+        })}
       />
     </div>
   )

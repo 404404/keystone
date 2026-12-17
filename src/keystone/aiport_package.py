@@ -37,7 +37,7 @@ from PIL import Image
 from .aiport_detector import Detection, _iou_norm, _nms
 from .brand import USER_AGENT
 from .embedder import Embedder, OllamaTextEmbedder
-from .ort_runtime import guard_session
+from .ort_runtime import guard_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
 
@@ -373,6 +373,7 @@ class DFinePackageDetector:
         self._session_factory = session_factory
 
         self._session: Any = None
+        self._load_state = "unloaded"
         self._input_name = "pixel_values"
         self._input_fp16 = False
         self._prepare_lock = asyncio.Lock()
@@ -461,10 +462,13 @@ class DFinePackageDetector:
     async def prepare(self) -> None:
         async with self._prepare_lock:
             if self._session is not None:
+                self._load_state = "ready"
                 return
+            self._load_state = "loading"
             try:
                 await asyncio.to_thread(self._load_sync)
                 self.last_error = None
+                self._load_state = "ready"
                 LOG.info(
                     "D-FINE package detector ready (%s@%s, quant=%s, threads=%d, clip=%s)",
                     DFINE_REPO,
@@ -475,6 +479,7 @@ class DFinePackageDetector:
                 )
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
+                self._load_state = "failed"
                 raise
 
     def detect_raw_sync(
@@ -598,6 +603,8 @@ class DFinePackageDetector:
             "model": f"{DFINE_REPO}@{DFINE_COMMIT[:12]}",
             "quantization": self.quantization,
             "ready": self.ready,
+            "state": "ready" if self.ready else self._load_state,
+            "provider": session_provider_label(self._session) if self._session is not None else None,
             "clipVerify": self.clip_verify,
             "clipAvailable": self.clip_available(),
             "scansRun": self.scans_run,

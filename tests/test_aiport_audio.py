@@ -1726,6 +1726,7 @@ async def test_lazy_loading_silero_only_vs_yamnet_only_vs_both_shared_ffmpeg(
 async def test_flv_relay_recovers_from_header_failure(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
     startup_error: str | None,
     fallback_reason: str | None,
 ):
@@ -1753,7 +1754,9 @@ async def test_flv_relay_recovers_from_header_failure(
                 f"log_path = pathlib.Path({str(log_file)!r})",
                 "attempt = int(state_path.read_text()) if state_path.exists() else 0",
                 "attempt += 1",
-                "state_path.write_text(str(attempt))",
+                "state_tmp = state_path.with_suffix('.tmp')",
+                "state_tmp.write_text(str(attempt))",
+                "state_tmp.replace(state_path)",
                 "has_audio = '-an' not in sys.argv",
                 "with log_path.open('a') as f:",
                 "    f.write(f'{attempt}:{int(has_audio)}\\n')",
@@ -1779,6 +1782,7 @@ async def test_flv_relay_recovers_from_header_failure(
                 "out.write(bytes([0x46, 0x4c, 0x56, 0x01, flags, 0, 0, 0, 9, 0, 0, 0, 0]))",
                 "out.write(meta + avc + (aac if has_audio else b''))",
                 "out.flush()",
+                "state_path.with_name(f'ready-{attempt}').touch()",
                 "frames = 4 if attempt == 2 else 60",
                 "ts = 0",
                 "for i in range(frames):",
@@ -1793,6 +1797,33 @@ async def test_flv_relay_recovers_from_header_failure(
         encoding="utf-8",
     )
     fake_ffmpeg.chmod(fake_ffmpeg.stat().st_mode | stat.S_IXUSR)
+
+    if startup_error is None:
+        # The short header deadline tests a stalled stream, not interpreter startup.
+        # Wait for each real fixture process to reach its intended state before
+        # handing it to the relay; a busy runner can otherwise kill it mid-startup.
+        create_subprocess = asyncio.create_subprocess_exec
+
+        async def spawn_ready_fixture(*args, **kwargs):
+            attempt = int(state_file.read_text()) + 1 if state_file.exists() else 1
+            process = await create_subprocess(*args, **kwargs)
+            if args[0] == str(fake_ffmpeg):
+                try:
+                    async with asyncio.timeout(10):
+                        ready = tmp_path / f"ready-{attempt}"
+                        while True:
+                            if attempt == 1 and log_file.exists() and log_file.read_text().startswith("1:"):
+                                break
+                            if attempt > 1 and ready.exists():
+                                break
+                            await asyncio.sleep(0.01)
+                except BaseException:
+                    process.kill()
+                    await process.wait()
+                    raise
+            return process
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn_ready_fixture)
 
     received: list[bytearray] = []
 

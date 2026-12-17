@@ -1,15 +1,9 @@
-name: Release
+name: Fork Release
 
-# Publishes a release when a new APP_VERSION reaches main. scripts/release.py prepares the
-# release pull request. After it merges and CI passes on main, this workflow tags the tested
-# commit vX.Y.Z, publishes the GitHub release from CHANGELOG.md, and starts the Docker and
-# Homebrew workflows for the tag: a tag pushed with GITHUB_TOKEN doesn't trigger them itself.
-# Each step skips what is already done, so rerunning this workflow, or the next CI run on main,
-# finishes a release that stopped partway. A fully published version changes nothing.
-
+# A main push must pass the full Cross-platform CI before a fork release is created.
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [Cross-platform CI]
     types: [completed]
     branches: [main]
 
@@ -17,35 +11,45 @@ permissions:
   contents: read
 
 concurrency:
-  group: release
+  group: fork-release
   cancel-in-progress: false
 
 jobs:
   release:
-    # Only CI runs for pushes to this repository's main, never pull requests from forks.
     if: >-
+      github.repository == '404404/keystone' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
-      contents: write # Push the tag and create the release
-      actions: write # Start the Docker and Homebrew workflows
+      contents: write
+      actions: write
     env:
       GH_TOKEN: ${{ github.token }}
       SHA: ${{ github.event.workflow_run.head_sha }}
+      CI_RUN: ${{ github.event.workflow_run.id }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
 
-      - name: Find the version
-        run: echo "TAG=v$(python3 scripts/release.py --current)" >> "$GITHUB_ENV"
-
-      - name: Tag the tested commit
+      - name: Verify qualification and fork version
         run: |
+          python3 scripts/verify-fork-release.py --sha "$SHA" --run "$CI_RUN"
+          python3 scripts/release.py --release-body >/dev/null
+
+      - name: Tag the qualified commit
+        run: |
+          TAG="v$(python3 scripts/release.py --current)"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
           if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
-            echo "$TAG is already tagged."
+            git fetch origin "refs/tags/$TAG:refs/tags/$TAG"
+            test "$(git rev-parse "$TAG^{commit}")" = "$SHA" || {
+              echo "::error::Existing release tag points at another commit"; exit 1;
+            }
           else
             git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
               tag -a "$TAG" -m "Keystone $TAG" "$SHA"
@@ -55,18 +59,12 @@ jobs:
       - name: Publish the GitHub release
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "$TAG is already released."
+            echo "Release already exists."
           else
             python3 scripts/release.py --release-body > "$RUNNER_TEMP/notes.md"
             gh release create "$TAG" --verify-tag --title "Keystone $TAG" --notes-file "$RUNNER_TEMP/notes.md"
           fi
 
-      - name: Start the Docker and Homebrew builds
-        run: |
-          for workflow in docker.yml homebrew.yml; do
-            if [ -n "$(gh run list --workflow "$workflow" --branch "$TAG" --limit 1 --json databaseId --jq '.[].databaseId')" ]; then
-              echo "$workflow has already run for $TAG."
-            else
-              gh workflow run "$workflow" --ref "$TAG"
-            fi
-          done
+      # Token-created tags do not trigger push workflows. Homebrew upstream publishing is excluded.
+      - name: Dispatch formal Docker publication
+        run: gh workflow run docker.yml --ref "$TAG"

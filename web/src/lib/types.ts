@@ -173,10 +173,16 @@ export interface FacesStatus {
 export interface LprStatus {
   enabled?: boolean
   ready?: boolean
+  state?: string
   nativeProtect?: boolean
+  detectorProvider?: string
+  ocrProvider?: string
+  framesScanned?: number
+  platesDetected?: number
   detector?: string
   ocr?: string
   platesRecognized?: number
+  eventsAnalyzed?: number
   aiKeyPlates?: number
   aiKeyUploads?: number
   lastInferMs?: number
@@ -211,6 +217,13 @@ export interface DetectorInfo {
   enabled?: boolean
   ready?: boolean
   model?: string
+  state?: string
+  provider?: string
+  scansRun?: number
+  scanIntervalSeconds?: number
+  inferenceCount?: number
+  inferenceFailures?: number
+  lastInferMs?: number | null
   detections?: number
   eventsEmitted?: number
   totalPackages?: number
@@ -237,6 +250,10 @@ export interface PairedCamera {
   enabledTypes?: string[]
   licensePlateEnabled?: boolean
   packageEnabled?: boolean
+  packageEnabledOverride?: boolean | null
+  lprProvider?: string
+  lprProviderOverride?: string | null
+  friendlyName?: string | null
   audioSpeakEnabled?: boolean
   audioVadRunning?: boolean
   audioTypes?: string[]
@@ -253,6 +270,269 @@ export interface PairedCamera {
   packagesDetected?: number
   vaapiActive?: boolean
   hwaccelBackend?: "vaapi" | "videotoolbox" | null
+  profileDiscovery?: OnvifProfileDiscovery
+  analysisStream?: AnalysisStreamStatus
+}
+
+export interface OnvifVideoParameters {
+  codec?: string | null
+  encoding?: string | null
+  width?: number | null
+  height?: number | null
+  fps?: number | null
+  bitrateKbps?: number | null
+  sampleSeconds?: number | null
+  sampleAspectRatio?: string | null
+  displayAspectRatio?: string | null
+  observedAt?: string | null
+  source?: string
+  audio?: boolean
+}
+
+export interface OnvifProfileOption {
+  name: string
+  token: string
+  discovered?: boolean
+  matchesPairedStream?: boolean
+  sourceMatched?: boolean
+  playable?: boolean
+  status?: "discovered" | "not_observed" | "incompatible" | "source_matched" | "playable" | "failed"
+  viewCompatible?: boolean | null
+  eligibilityReason?: string | null
+  selected?: boolean
+  active?: boolean
+  playback?: {
+    status?: string
+    transport?: string
+    probeStage?: string
+    probeComplete?: boolean
+    probeAttemptedAt?: string
+    probeAttempts?: number
+    probeExitCode?: number | null
+    probeElapsedMs?: number | null
+    cachedEvidenceStale?: boolean
+    cachedObservedAt?: string | null
+    rtspNegotiated?: boolean | null
+    mediaPackets?: number | null
+    keyFrameObserved?: boolean | null
+    decodedFrames?: number | null
+    verification?: string
+    reason?: string
+  } | null
+  encoding?: string
+  width?: number
+  height?: number
+  fps?: number | null
+  bitrateKbps?: number | null
+  audio?: boolean
+  observed?: OnvifVideoParameters | null
+}
+
+export interface AnalysisStreamStatus {
+  schemaVersion?: number
+  deviceId?: string
+  pairingGeneration?: number
+  counterEpoch?: string
+  analysisGeneration?: number
+  readerAnalysisGeneration?: number | null
+  mode?: "follow_protect" | "profile"
+  activeAnalysisStream?: "protect_paired" | "onvif_profile" | null
+  selectedAnalysisProfile?: string | null
+  activeAnalysisProfile?: string | null
+  selectedProfileToken?: string | null
+  activeProfileToken?: string | null
+  status?: string
+  statusReason?: string | null
+  failure?: string | null
+  switchFailure?: string | null
+  readerRunning?: boolean
+  readerProcessAlive?: boolean
+  readerTaskRunning?: boolean
+  readerPid?: number | null
+  readerGeneration?: number
+  readerStartedAt?: string | null
+  readerLastExitAt?: string | null
+  readerLastExitCode?: number | null
+  readerLastExitSource?: string | null
+  readerLastExitInitiator?: string | null
+  readerLastExitSignal?: number | null
+  readerLastCleanupRequested?: boolean | null
+  readerLastCleanupDurationMs?: number | null
+  readerLastReconnectDurationMs?: number | null
+  readerLastReconnectAt?: string | null
+  readerRecoveryWaitSeconds?: number | null
+  readerLastRunSeconds?: number | null
+  readerLastRunFrames?: number | null
+  readerLastFailure?: string | null
+  readerFirstFrameLatencyMs?: number | null
+  readerLastFrameAgeSeconds?: number | null
+  readerCurrentGenerationFrameCount?: number
+  readerCurrentGenerationFps?: number | null
+  readerOutputFrameAt?: string | null
+  readerOutputFrameAgeSeconds?: number | null
+  readerOutputCondition?: string | null
+  readerLoopStage?: string | null
+  readerLoopStageAgeSeconds?: number | null
+  readerActiveOperation?: string | null
+  readerProcessingDurationMs?: number | null
+  readerStdoutChunkAgeSeconds?: number | null
+  readerStdoutChunkAt?: string | null
+  readerStdoutReadWaitSeconds?: number | null
+  readerStdoutLastReadWaitMs?: number | null
+  readerStdoutLastChunkBytes?: number | null
+  readerStdoutChunkCount?: number
+  readerStdoutBytesSinceFrame?: number
+  readerPendingOutputBytes?: number
+  readerInputMode?: string | null
+  readerInputPacketVisibility?: string | null
+  readerSourceVideoTagAgeSeconds?: number | null
+  readerRelayQueueDepth?: number | null
+  readerRelayQueueBytes?: number | null
+  readerRelayQueueCapacity?: number | null
+  readerRestarts?: number
+  analysisInputRelayRestarts?: number
+  protectRelayRestarts?: number
+  readerQueueOverflows?: number
+  readerRelayRunning?: boolean
+  fallbackCount?: number
+  lastSwitch?: string | null
+  protectDeclared?: OnvifVideoParameters
+  observedPairedStream?: OnvifVideoParameters | null
+  observedSource?: string | null
+  activeReaderObserved?: (OnvifVideoParameters & {
+    observedAt?: string
+    readerGeneration?: number
+    analysisGeneration?: number
+    profileMatched?: boolean | null
+    fpsSource?: string
+  }) | null
+  probeObserved?: (OnvifVideoParameters & { observedAt?: string }) | null
+  probePlayback?: OnvifProfileOption["playback"]
+  probeEvidenceStale?: boolean
+  profileDiscoveryStatus?: string
+  profileDiscoveryTimestamp?: string | null
+  availableProfiles?: Array<{
+    profileId?: string | null
+    name?: string
+    status?: string
+    discovered?: boolean
+    sourceMatched?: boolean
+    playable?: boolean
+    viewCompatible?: boolean | null
+    selected?: boolean
+    active?: boolean
+    declared?: OnvifVideoParameters
+    observed?: OnvifVideoParameters | null
+    observedAt?: string | null
+    playback?: OnvifProfileOption["playback"]
+  }>
+  declared?: OnvifVideoParameters
+  observed?: OnvifVideoParameters | null
+  observedAt?: string | null
+  inputResolution?: {
+    width?: number | null
+    height?: number | null
+    sampleAspectRatio?: string | null
+    displayAspectRatio?: string | null
+  }
+  analysisResolution?: { width?: number | null; height?: number | null }
+  analysisResolutionMeasuredAt?: string | null
+  analysisMaxWidth?: number | null
+  configuredAnalysisFps?: number | null
+  configuredAnalysisMaxWidth?: number | null
+  configuredSnapshotMaxWidth?: number | null
+  effectiveSnapshotMaxWidth?: number | null
+  effectivePackageDetection?: boolean
+  configuredPackageDetection?: boolean | null
+  effectiveLprProvider?: string
+  configuredLprProvider?: "native" | "disabled" | null
+  friendlyNameOverride?: string | null
+  analysisFpsTarget?: number | null
+  sourceFpsNominal?: number | null
+  analysisSourceRateLimited?: boolean
+  analysisFpsObserved?: number | null
+  analysisFpsWindowSeconds?: number
+  analysisFpsWindowSampleCount?: number
+  analysisFpsWindowSpanSeconds?: number
+  analysisConsumerFpsObserved?: number | null
+  analysisConsumerFpsWindowSeconds?: number
+  analysisConsumerFpsWindowSampleCount?: number
+  analysisConsumerFpsWindowSpanSeconds?: number
+  analysisConsumerProcessingLastMs?: number | null
+  analysisConsumerQueueWaitP50Ms?: number | null
+  analysisConsumerQueueWaitP95Ms?: number | null
+  analysisConsumerProcessingP50Ms?: number | null
+  analysisConsumerProcessingP95Ms?: number | null
+  analysisFramesReceived?: number
+  analysisFramesQueued?: number
+  analysisFramesDequeued?: number
+  analysisFramesInFlight?: number
+  analysisFramesCompleted?: number
+  analysisFramesDropped?: number
+  analysisFramesDroppedByReason?: Record<string, number>
+  analysisQueueDepth?: number
+  analysisFpsDegradedThreshold?: number
+  analysisFrameStaleThresholdSeconds?: number
+  inferenceFpsObserved?: number | null
+  inferenceCount?: number
+  inferenceFailures?: number
+  inferenceLastMs?: number | null
+  inferenceP50Ms?: number | null
+  inferenceP95Ms?: number | null
+  packageInferenceCount?: number
+  packageInferenceAttempts?: number
+  packageInferenceFailures?: number
+  packageInferenceLastMs?: number | null
+  packageInferenceP50Ms?: number | null
+  packageInferenceP95Ms?: number | null
+  lprInferenceCount?: number
+  lprInferenceFailures?: number
+  lprInferenceLastMs?: number | null
+  lprInferenceP50Ms?: number | null
+  lprInferenceP95Ms?: number | null
+  decoderBackend?: string | null
+  inferenceProvider?: string | null
+  modelReady?: boolean
+  modelStatus?: {
+    state?: string
+    ready?: boolean
+    provider?: string
+    inferenceCount?: number
+    inferenceFailures?: number
+    lastInferMs?: number | null
+    lastErrorType?: string | null
+  }
+  analysisLagMs?: number
+  frameCount?: number
+  detectionCount?: number
+  eventCount?: number
+  basicEventEvidence?: {
+    supported: string[]
+    enabled: string[]
+    recognized: Record<string, number>
+    sentEnter: Record<string, number>
+    protectReceived: null
+    recordingVerified: null
+  }
+  streamMismatch?: boolean | null
+  streamMismatchFields?: Record<string, boolean> | null
+  streamStructuralMismatch?: boolean | null
+  streamAdvisoryFields?: Record<string, boolean> | null
+}
+
+export interface OnvifProfileDiscovery {
+  status?: "not_requested" | "discovering" | "ready" | "partial" | "no_verified_profiles" | "unavailable"
+  lastRefresh?: string | null
+  lastSuccessfulRefresh?: string | null
+  lastRefreshAttempt?: string | null
+  refreshTrigger?: string | null
+  nextScheduledRefresh?: string | null
+  detectedChanges?: string[]
+  cacheFresh?: boolean
+  refreshInProgress?: boolean
+  protectDeclared?: OnvifVideoParameters
+  observedPaired?: OnvifVideoParameters | null
+  profiles?: OnvifProfileOption[]
 }
 
 export interface AiPortStatus {
@@ -261,6 +541,7 @@ export interface AiPortStatus {
   adopted?: boolean
   model?: string
   mac?: string
+  licensePlateRecognition?: boolean
   lastError?: string | null
   totalSmartEvents?: number
   totalAudioEvents?: number
@@ -268,6 +549,39 @@ export interface AiPortStatus {
   totalPlates?: number
   totalPackages?: number
   detectorProvider?: string
+  analysisDefaults?: {
+    configured?: {
+      detectFps?: number
+      maxWidth?: number
+      snapshotMaxWidth?: number
+      packageEnabled?: boolean
+      lprProvider?: "native" | "disabled"
+    }
+    effective?: {
+      detectFps?: number
+      maxWidth?: number
+      snapshotMaxWidth?: number
+      packageEnabled?: boolean
+      lprProvider?: string
+    }
+  }
+  profileRefreshSettings?: {
+    refreshProfilesOnStartup?: boolean
+    automaticProfileRefresh?: boolean
+    profileRefreshIntervalSeconds?: number
+    profileVerificationTimeoutSeconds?: number
+    analysisActivationTimeoutSeconds?: number
+    revalidateChangedProfiles?: boolean
+  }
+  objectDetector?: {
+    state?: string
+    ready?: boolean
+    provider?: string
+    inferenceCount?: number
+    inferenceFailures?: number
+    lastInferMs?: number | null
+    lastErrorType?: string | null
+  }
   audioVadEnabled?: boolean
   audioVad?: DetectorInfo
   audioClassifier?: DetectorInfo
