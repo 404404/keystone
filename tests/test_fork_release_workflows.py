@@ -1,0 +1,67 @@
+"""Guard the fork's formal release path independently of Preview publishing."""
+
+import runpy
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github" / "workflows"
+
+
+def workflow(name):
+    # BaseLoader preserves the YAML 1.2 spelling of the 'on' key.
+    return yaml.load((WORKFLOWS / name).read_text(), Loader=yaml.BaseLoader)
+
+
+def test_release_listens_to_full_main_ci_and_fork_only():
+    ci = workflow("ci-push.yml")
+    release = workflow("release.yml")
+    assert ci["name"] == "Cross-platform CI"
+    assert ci["on"]["pull_request"]["branches"] == ["main"]
+    assert ci["jobs"]["full-ci"]["with"]["linux_amd64_preview"] == "false"
+    assert release["on"]["workflow_run"]["workflows"] == [ci["name"]]
+    assert release["on"]["workflow_run"]["branches"] == ["main"]
+    assert "404404/keystone" in release["jobs"]["release"]["if"]
+    assert "github.event.workflow_run.event == 'push'" in release["jobs"]["release"]["if"]
+    assert "homebrew" not in str(release["jobs"]).lower()
+
+
+def test_formal_docker_has_no_floating_or_upstream_tags():
+    docker = workflow("docker.yml")
+    assert set(docker["on"]) == {"pull_request", "workflow_dispatch"}
+    assert docker["jobs"]["image"]["env"]["IMAGE"] == "ghcr.io/404404/${{ matrix.image.name }}"
+    assert docker["jobs"]["image"]["needs"] == "gate"
+    for name in ("intel", "cuda"):
+        assert docker["jobs"][name]["needs"] == "gate"
+    text = (WORKFLOWS / "docker.yml").read_text()
+    assert "type=semver,pattern={{version}}" in text
+    assert "latest=false" in text
+    assert "onlatest=true" not in text
+    assert "ghcr.io/seearms" not in text
+
+
+def test_qualification_rejects_other_refs_and_shas(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    validate = runpy.run_path(str(ROOT / "scripts" / "verify-fork-release.py"))["validate_run"]
+    sha = "a" * 40
+    run = {
+        "path": ".github/workflows/ci-push.yml",
+        "event": "push",
+        "head_branch": "main",
+        "head_sha": sha,
+        "status": "completed",
+        "conclusion": "success",
+        "head_repository": {"full_name": "404404/keystone"},
+    }
+    assert validate(run, sha)
+    for key, value in (
+        ("path", ".github/workflows/ci-push-v2.yml"),
+        ("event", "pull_request"),
+        ("head_branch", "preview"),
+        ("head_sha", "b" * 40),
+        ("status", "in_progress"),
+        ("conclusion", "failure"),
+        ("head_repository", {"full_name": "other/keystone"}),
+    ):
+        assert not validate({**run, key: value}, sha)

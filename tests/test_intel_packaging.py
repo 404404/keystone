@@ -72,7 +72,7 @@ def test_intel_install_script_drivers_only_mode():
 
 
 @pytest.mark.parametrize("variant", ["intel", "cuda"])
-def test_gpu_workflow_builds_only_amd64_and_pushes_only_outside_prs(variant):
+def test_gpu_workflow_builds_only_amd64_and_publishes_only_verified_dispatch(variant):
     workflow = yaml.load((ROOT / ".github/workflows/docker.yml").read_text(), Loader=yaml.BaseLoader)
     assert "pull_request" in workflow["on"]
     images = workflow["jobs"]["image"]["strategy"]["matrix"]
@@ -89,18 +89,15 @@ def test_gpu_workflow_builds_only_amd64_and_pushes_only_outside_prs(variant):
     }
     actions = {step.get("uses"): step["with"] for step in job["steps"] if "with" in step}
     metadata = actions["docker/metadata-action@v5"]
-    assert metadata["flavor"] == f"suffix=-{variant},onlatest=true"
-    assert metadata["tags"].splitlines() == [
-        "type=edge,branch=main",
-        "type=semver,pattern={{version}}",
-        "type=semver,pattern={{major}}.{{minor}}",
-        "type=sha",
-    ]
+    assert metadata["flavor"] == f"suffix=-{variant},latest=false"
+    assert metadata["tags"].splitlines() == ["type=semver,pattern={{version}}"]
+    assert job["needs"] == "gate"
+    assert workflow["jobs"]["gate"]["steps"][-1]["if"] == "github.event_name == 'workflow_dispatch'"
     build = actions["docker/build-push-action@v6"]
     assert build["target"] == variant
     assert build["platforms"] == "linux/amd64"
     assert build["tags"] == "${{ steps.meta.outputs.tags }}"
-    assert build["push"] == "${{ github.event_name != 'pull_request' }}"
+    assert build["push"] == "${{ github.event_name == 'workflow_dispatch' }}"
 
 
 def _build_step(job):

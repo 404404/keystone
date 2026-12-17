@@ -6,12 +6,14 @@ on:
       - main
       - codex/onvif-independent-analysis
       - codex/onvif-independent-analysis-clean
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: cross-platform-ci-${{ github.sha }}
+  group: cross-platform-ci-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
