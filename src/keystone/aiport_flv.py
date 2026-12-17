@@ -574,6 +574,9 @@ DEFAULT_VIDEO_HEADER_TIMEOUT = 15.0
 _VIDEO_STALL_TIMEOUT_SECONDS = 20.0  # Matches the stdout read timeout, which audio alone keeps from firing
 DEFAULT_AUDIO_RETRY_COOLDOWN = 60.0  # Retry audio on reconnect after a transient startup timeout
 DEFAULT_AUDIO_RETRY_MAX_COOLDOWN = 300.0
+# Header failures after which a healthy video-only stream stops retrying audio on its own (#408).
+# Each retry restarts the stream, so a camera with no usable audio falls back to retrying on reconnect.
+_LIVE_AUDIO_RETRY_LIMIT = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -1115,6 +1118,16 @@ class FlvStreamRelay:
         with contextlib.suppress(ProcessLookupError):
             proc.terminate()
             self._audio_upgrade_pending = True
+
+    def _live_audio_retry_due(self, now_mono: float) -> bool:
+        """A healthy video-only stream never reconnects, so it has to retry audio itself (#408)."""
+        return (
+            self.include_audio
+            and not self._use_audio
+            and 0 < self._audio_header_failures <= _LIVE_AUDIO_RETRY_LIMIT
+            and now_mono >= self._next_audio_retry_mono
+            and (self._audio_wanted is None or bool(self._sinks) or self._audio_wanted())
+        )
 
     @property
     def has_local_consumers(self) -> bool:
@@ -2066,6 +2079,16 @@ class FlvStreamRelay:
                     and data[1] == 0x01
                     and protect_data is not None
                 )
+                # Swap in audio at a GOP boundary once Protect has the video-only stream.
+                if is_keyframe and self._stream_established and self._live_audio_retry_due(now_mono):
+                    LOG.info(
+                        "FLV relay retrying audio for %s (%s) on its video-only stream",
+                        self.device_id,
+                        self.stream_name or ",".join(self._sinks),
+                    )
+                    self._use_audio = True
+                    self._audio_upgrade_pending = True
+                    break
                 if is_keyframe and sequence_dims is not None:
                     # Protect initializes live view from the sequence header sent at connect and
                     # ignores later in-band SPS changes. Sources that ramp resolution at startup
