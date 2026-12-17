@@ -11,6 +11,17 @@ release review. Run scripts/release.py VERSION --notes FILE in a dedicated relea
 The full Cross-platform CI push on this repository's main must succeed for the exact
 current main SHA. Fork Release checks the workflow identity, push event, repository,
 branch, SHA, version and release notes before creating the version tag and GitHub release.
+Full CI includes the macOS Python, Ruff and FFmpeg checks, AIO image
+qualification, and Homebrew Formula generation, installation and tests. The
+formal AIO job requires successful macOS tests. A cancelled or queued macOS
+job leaves qualification incomplete. GitHub's hosted runner capacity can
+delay or cancel a job before a runner starts; inspect its check annotations.
+The Linux AMD64 Preview workflow remains a separate, faster qualification
+path and does not establish formal release eligibility.
+
+Homebrew tests use a local tap and the fork's source archive. No upstream
+Homebrew tap is updated. The full CI run includes the Homebrew result on
+pull requests targeting main and on main pushes.
 An existing tag must resolve to the same commit. The Docker workflow is dispatched on that
 tag and independently verifies the exact main CI run and tag before publishing to
 ghcr.io/404404. It publishes full version tags only. Preview tags and their qualification
