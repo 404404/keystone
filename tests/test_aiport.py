@@ -4302,8 +4302,11 @@ async def test_flv_relay_reencodes_h265_with_vaapi(
     try:
         relay.start()
         async with asyncio.timeout(3):
-            while not relay.avc_incompatible:
+            # The incompatible flag can be set while subprocess cleanup is still
+            # running. Unavailable is published after the terminal error.
+            while not relay.unavailable:
                 await asyncio.sleep(0.05)
+        assert relay.avc_incompatible
         passthrough, *retries = map(json.loads, seen.read_text().splitlines())
         assert passthrough[passthrough.index("-c:v") + 1] == "copy"
         assert AiPortService._local_flv_relay(cam) is None

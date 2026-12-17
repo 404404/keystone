@@ -18,6 +18,7 @@ def test_release_listens_to_full_main_ci_and_fork_only():
     ci = workflow("ci-push.yml")
     release = workflow("release.yml")
     assert ci["name"] == "Cross-platform CI"
+    assert "codex/release-preparation-rc1" in ci["on"]["push"]["branches"]
     assert ci["on"]["pull_request"]["branches"] == ["main"]
     assert ci["jobs"]["full-ci"]["with"]["linux_amd64_preview"] == "false"
     assert release["on"]["workflow_run"]["workflows"] == [ci["name"]]

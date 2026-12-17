@@ -6,6 +6,7 @@ on:
       - main
       - codex/onvif-independent-analysis
       - codex/onvif-independent-analysis-clean
+      - codex/release-preparation-rc1
   pull_request:
     branches: [main]
 
