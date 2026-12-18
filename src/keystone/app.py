@@ -9,6 +9,8 @@ import os
 from typing import Any
 
 from aiohttp import web
+from keystone_perception.onnx_adapters import YoloxOnnxDetector
+from keystone_perception.pipeline import PerceptionService, UnsupportedAdapterError
 
 from .acceleration import acceleration_diagnostics
 from .aiport import AiPortService, parse_protect_camera_names, poll_protect_camera_names
@@ -586,6 +588,12 @@ class KeystoneRuntime:
                 if self.aiport is None:
                     return {"ok": False}
                 return await self.aiport.update_analysis_defaults(request)
+            # The dashboard starts before AI Port. Resolve its detector on first use.
+            def live_detector():
+                detector = getattr(self.aiport, "detector", None)
+                if detector is None:
+                    raise UnsupportedAdapterError("YOLOX unavailable")
+                return YoloxOnnxDetector(detector)
 
             ui_app = create_status_app(
                 self.get_status,
@@ -607,6 +615,12 @@ class KeystoneRuntime:
                 ),
                 management_password=self.config.web.management_password,
                 management_trusted_proxies=self.config.web.management_trusted_proxies,
+                external_origin=self.config.web.external_origin,
+                vision_slot=self.worker.dashboard_vision_slot if self.worker else None,
+                perception=PerceptionService(
+                    self.vision, detectors={"yolox": live_detector}, max_concurrent_analyses=2,
+                ),
+                ffmpeg=self.config.ffmpeg_path,
                 animal_shadow=self.worker.animal_reid if self.worker else None,
                 frame_cache=self.frame_cache,
                 event_clips=self.event_clips,
