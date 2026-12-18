@@ -292,3 +292,13 @@ def test_r2_preview_keeps_existing_floating_tag_and_protects_both_immutable_tags
     assert 'target_tag="preview-$SOURCE_SHA"' in workflow
     assert 'docker buildx imagetools create --tag "$IMAGE:$target_tag" "$IMAGE@$INDEX_DIGEST"' in workflow
     assert '"previewTag": "$IMAGE:$PREVIEW_IMAGE_TAG"' in workflow
+
+
+def test_real_media_ci_installs_ffprobe_without_replacing_pinned_ffmpeg():
+    for name in ("ci.yml", "phase1-baseline-qualification.yml"):
+        workflow = (ROOT / ".github/workflows" / name).read_text()
+        assert "sudo apt-get install -y --no-install-recommends ffmpeg" in workflow
+        assert "imageio-ffmpeg==0.8.1" in workflow
+        assert '"$RUNNER_TEMP/bin/ffmpeg"' in workflow
+        assert "ffprobe -hide_banner -version" in workflow
+    assert "brew install ffmpeg" in (ROOT / ".github/workflows/ci.yml").read_text()

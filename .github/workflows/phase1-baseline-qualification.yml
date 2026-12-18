@@ -75,6 +75,8 @@ jobs:
       - name: Install pinned FFmpeg
         run: |
           set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
           python -m pip install imageio-ffmpeg==0.8.1
           mkdir -p "$RUNNER_TEMP/bin"
           ln -s "$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" "$RUNNER_TEMP/bin/ffmpeg"
@@ -82,6 +84,8 @@ jobs:
           export PATH="$RUNNER_TEMP/bin:$PATH"
           test "$(command -v ffmpeg)" = "$RUNNER_TEMP/bin/ffmpeg"
           ffmpeg -hide_banner -version 2>&1 | sed -n '1p' >> "$RUNNER_TEMP/qualification/environment.txt"
+          ffprobe -hide_banner -version 2>&1 | sed -n '1p' >> "$RUNNER_TEMP/qualification/environment.txt"
+          python candidate/scripts/record_ci_media_tools.py > "$RUNNER_TEMP/qualification/media-tools.json"
           python -c 'import importlib.metadata; print("python_ci_ffmpeg_package=" + importlib.metadata.version("imageio-ffmpeg"))' \
             >> "$RUNNER_TEMP/qualification/environment.txt"
           sha256sum "$(command -v ffmpeg)" >> "$RUNNER_TEMP/qualification/environment.txt"
