@@ -12,7 +12,7 @@ def test_preview_publisher_fails_closed_when_immutable_tag_check_is_unavailable(
     assert 'parsed_url.path != "/users/404404/packages/container/keystone/versions"' in check
     assert 'exc.code == 404' in check
     assert 'raise\n' in check  # Non-404 API failures stop publication.
-    assert 'tag in container.get("tags", [])' in check
+    assert 'tags.intersection(container.get("tags", []))' in check
     assert "Unexpected GHCR package-version pagination URL" in check
     assert "imagetools inspect" not in check
 
@@ -23,7 +23,8 @@ def test_preview_floating_tag_is_updated_only_after_digest_verification():
     move_preview = workflow.index("- name: Point the floating Preview tag to the verified immutable digest")
 
     assert verify < move_preview
-    assert 'docker buildx imagetools create --tag "$IMAGE:preview" "$IMAGE@$INDEX_DIGEST"' in workflow
+    assert 'target_tag=preview' in workflow
+    assert 'docker buildx imagetools create --tag "$IMAGE:$target_tag" "$IMAGE@$INDEX_DIGEST"' in workflow
     assert 'needs.linux-amd64-preview-qualification.result == \'success\'' in workflow
     assert "codex/independent-analysis-camera-management" in workflow
     assert "codex/b2-r-reader-diagnostics" in workflow
@@ -62,6 +63,7 @@ def test_publisher_uses_only_exact_v2_push_workflow_identities_and_baseline_evid
         "codex/c1-r3-analyzer-activation",
         "codex/c1-r4-unified-analysis",
         "codex/dashboard-i18n-global-auth",
+        "codex/r2-upstream-integration",
     ):
         assert branch in workflow
     assert 'for branch_name in "${branch_names[@]}"' in workflow
@@ -252,6 +254,7 @@ def test_v2_push_entries_match_only_qualified_development_branches():
         "codex/c1-r3-analyzer-activation",
         "codex/c1-r4-unified-analysis",
         "codex/dashboard-i18n-global-auth",
+        "codex/r2-upstream-integration",
     )
     entries = (
         ".github/workflows/preview-linux-amd64-push-v2.yml",
@@ -278,3 +281,14 @@ def test_v2_push_entries_match_only_qualified_development_branches():
         ".github/workflows/ci-push.yml",
     ):
         assert all(branch not in (ROOT / path).read_text() for branch in branches)
+
+
+def test_r2_preview_keeps_existing_floating_tag_and_protects_both_immutable_tags():
+    workflow = (ROOT / ".github/workflows/preview-publisher.yml").read_text()
+    assert "R2_PREVIEW_TAG:" in workflow
+    assert 'tags.add(os.environ["R2_PREVIEW_TAG"])' in workflow
+    assert 'tags.intersection(container.get("tags", []))' in workflow
+    assert 'if [[ "$QUALIFIED_BRANCH" == codex/r2-upstream-integration ]]' in workflow
+    assert 'target_tag="preview-$SOURCE_SHA"' in workflow
+    assert 'docker buildx imagetools create --tag "$IMAGE:$target_tag" "$IMAGE@$INDEX_DIGEST"' in workflow
+    assert '"previewTag": "$IMAGE:$PREVIEW_IMAGE_TAG"' in workflow

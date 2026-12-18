@@ -11,6 +11,7 @@ on:
       - codex/c1-r3-analyzer-activation
       - codex/c1-r4-unified-analysis
       - codex/dashboard-i18n-global-auth
+      - codex/r2-upstream-integration
 
 permissions:
   contents: read

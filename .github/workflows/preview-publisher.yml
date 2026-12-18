@@ -45,6 +45,7 @@ jobs:
             codex/c1-r3-analyzer-activation
             codex/c1-r4-unified-analysis
             codex/dashboard-i18n-global-auth
+            codex/r2-upstream-integration
           EXPECTED_REPOSITORY: 404404/keystone
         run: |
           set -euo pipefail
@@ -231,6 +232,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           IMMUTABLE_TAG: sha-${{ needs.validate-release-ref.outputs.source_sha }}
+          R2_PREVIEW_TAG: ${{ needs.validate-release-ref.outputs.qualified_branch == 'codex/r2-upstream-integration' && format('preview-{0}', needs.validate-release-ref.outputs.source_sha) || '' }}
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -240,7 +242,9 @@ jobs:
           import urllib.parse
           import urllib.request
 
-          tag = os.environ["IMMUTABLE_TAG"]
+          tags = {os.environ["IMMUTABLE_TAG"]}
+          if os.environ.get("R2_PREVIEW_TAG"):
+              tags.add(os.environ["R2_PREVIEW_TAG"])
           url = "https://api.github.com/users/404404/packages/container/keystone/versions?per_page=100"
           headers = {
               "Accept": "application/vnd.github+json",
@@ -272,7 +276,7 @@ jobs:
               for version in versions:
                   metadata = version.get("metadata") or {}
                   container = metadata.get("container") or {}
-                  if tag in container.get("tags", []):
+                  if tags.intersection(container.get("tags", [])):
                       tag_exists = True
                       break
               if tag_exists:
@@ -410,10 +414,16 @@ jobs:
         env:
           INDEX_DIGEST: ${{ steps.manifest.outputs.index_digest }}
           PLATFORM_DIGEST: ${{ steps.manifest.outputs.platform_digest }}
+          QUALIFIED_BRANCH: ${{ needs.validate-release-ref.outputs.qualified_branch }}
         run: |
           set -euo pipefail
-          docker buildx imagetools create --tag "$IMAGE:preview" "$IMAGE@$INDEX_DIGEST"
-          docker buildx imagetools inspect --raw "$IMAGE:preview" > "$RUNNER_TEMP/preview-manifest.json"
+          target_tag=preview
+          if [[ "$QUALIFIED_BRANCH" == codex/r2-upstream-integration ]]; then
+            target_tag="preview-$SOURCE_SHA"
+          fi
+          docker buildx imagetools create --tag "$IMAGE:$target_tag" "$IMAGE@$INDEX_DIGEST"
+          docker buildx imagetools inspect --raw "$IMAGE:$target_tag" > "$RUNNER_TEMP/preview-manifest.json"
+          echo "image_tag=$target_tag" >> "$GITHUB_OUTPUT"
           python - "$RUNNER_TEMP/preview-manifest.json" "$PLATFORM_DIGEST" "$GITHUB_OUTPUT" <<'PY'
           import hashlib
           import json
@@ -448,6 +458,7 @@ jobs:
           INDEX_DIGEST: ${{ steps.manifest.outputs.index_digest }}
           PLATFORM_DIGEST: ${{ steps.manifest.outputs.platform_digest }}
           PREVIEW_INDEX_DIGEST: ${{ steps.preview_tag.outputs.preview_index_digest }}
+          PREVIEW_IMAGE_TAG: ${{ steps.preview_tag.outputs.image_tag }}
           IMAGE_ID: ${{ steps.verify-image.outputs.image_id }}
           BRANCH_PREVIEW_RUN_ID: ${{ needs.validate-release-ref.outputs.branch_preview_run_id }}
           BRANCH_QUALIFICATION_RUN_ID: ${{ needs.validate-release-ref.outputs.branch_qualification_run_id }}
@@ -463,7 +474,7 @@ jobs:
             "sourceSha": "$SOURCE_SHA",
             "platform": "linux/amd64",
             "immutableTag": "$IMAGE:$IMMUTABLE_TAG",
-            "previewTag": "$IMAGE:preview",
+            "previewTag": "$IMAGE:$PREVIEW_IMAGE_TAG",
             "ociIndexDigest": "$INDEX_DIGEST",
             "platformManifestDigest": "$PLATFORM_DIGEST",
             "previewIndexDigest": "$PREVIEW_INDEX_DIGEST",

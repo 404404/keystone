@@ -42,7 +42,7 @@ jobs:
       - name: Typecheck, build and check links
         run: npm run check
       - name: Deploy
-        if: env.DEPLOY == 'true'
+        if: github.repository == 'seeARMS/keystone' && env.DEPLOY == 'true'
         run: npx wrangler deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

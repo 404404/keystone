@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
-REPO = "https://github.com/seeARMS/keystone"
+REPO = "https://github.com/404404/keystone"
 HOMEPAGE = "https://keystone.armstr.ng"
 PYPI = "https://pypi.org/simple"
 MACOS = "15_0"
