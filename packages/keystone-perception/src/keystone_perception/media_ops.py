@@ -448,10 +448,27 @@ async def vlm_json(service, body, *, vision_slot):
         raise web.HTTPBadGateway() from exc
 
 
+def origin_allowed(request, *configured):
+    """Return whether a browser Origin header is allowed for state-changing requests.
+
+    A missing header passes (non-browser clients). Otherwise the header must exactly equal one of the
+    ``configured`` origins; if none are configured it must equal the request's own scheme and host.
+    Forwarded headers are never consulted.
+    """
+    origin = request.headers.get("Origin")
+    allowed = {entry for entry in configured if entry}
+    return origin is None or origin in (allowed or {f"{request.scheme}://{request.host}"})
+
+
 def register_routes(
-    app, service, *, authorize=None, external_origin=None, ffmpeg="ffmpeg", vision_slot=None
+    app, service, *, authorize=None, external_origin=None, external_origins=(), ffmpeg="ffmpeg",
+    vision_slot=None,
 ):
-    """Share handlers without raising the body limit for unrelated dashboard routes."""
+    """Share handlers without raising the body limit for unrelated dashboard routes.
+
+    ``external_origin=None`` skips the Origin check entirely (the standalone perception server) and
+    ignores ``external_origins``; any string, including ``""``, turns the check on.
+    """
 
     def endpoint(handler, limit):
         async def handle(request):
@@ -459,9 +476,7 @@ def register_routes(
             if request.content_type != "application/json":
                 raise web.HTTPUnsupportedMediaType()
             if external_origin is not None and not authenticated:
-                expected = external_origin or f"{request.scheme}://{request.host}"
-                origin = request.headers.get("Origin")
-                if origin is not None and origin != expected:
+                if not origin_allowed(request, external_origin, *external_origins):
                     raise web.HTTPForbidden()
             if service is None:
                 return web.json_response({"error": "Perception unavailable"}, status=503)

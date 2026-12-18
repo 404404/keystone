@@ -107,7 +107,11 @@ Useful `/api/status` fields include `search.semanticIndex.ready` (false with zer
 
 ## Perception API
 
-The dashboard and standalone perception server accept these JSON POST requests. Each result includes `duration_ms`. Send `Content-Type: application/json`. Without a bearer token configured, the dashboard rejects cross-origin browser requests. The dashboard applies `web.allowed_clients` and the same optional `KEYSTONE_EVENT_CLIP_TOKEN` bearer check as clip playback. Configure both before allowing network access. Otherwise anyone who can reach the dashboard can submit media and use the configured model, including paid providers. Keep the standalone server on a trusted network.
+The dashboard and standalone perception server accept these JSON POST requests. Each result includes `duration_ms`. Send `Content-Type: application/json`.
+
+The dashboard applies `web.allowed_clients` and the same optional `KEYSTONE_EVENT_CLIP_TOKEN` bearer check as clip playback. Without a configured token, the dashboard checks the browser's `Origin` against [`web.external_origin` and `web.external_origins`](/docs/reference/configuration/core/#web). If both are empty, it uses the request scheme and host. With a configured token, the dashboard requires that token and skips the origin check.
+
+Configure both the client allowlist and the token before allowing network access. Otherwise anyone who can reach the dashboard can submit media and use the configured model, including paid providers. Keep the standalone server on a trusted network.
 
 On the dashboard, `/v1/detect-diff` and subject grounding in `/v1/extract-frame` require `aiport.enabled: true` (default `false`). For standalone YOLOX, install `keystone-perception[onnx]` and set `PERCEPTION_MODEL_DIR` to a writable model directory. Frame extraction without grounding works without YOLOX.
 
