@@ -53,6 +53,19 @@ async def test_frame_stats_preserve_sequence_with_ffmpeg_decoder_log_prefix():
     assert not clock.failed
 
 
+async def test_frame_stats_preserve_sequence_with_nested_ffmpeg_log_prefixes():
+    clock = CameraClock()
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(
+        b"[vist#0:0/h264 @ 0x564d3b691a00] [dec:h264 @ 0x564d3b71d580] keystone_frame 0 1/20\n"
+        b"keystone_frame 20 1/20\n"
+    )
+    stderr.feed_eof()
+    await clock.read_stderr(stderr, sequence_frames=True)
+    assert [await clock._frame_pts(i, 0.01) for i in (1, 2)] == [0, 1000]
+    assert not clock.failed
+
+
 async def test_malformed_frame_stats_fail_closed():
     clock = CameraClock()
     stderr = asyncio.StreamReader()

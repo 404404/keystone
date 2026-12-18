@@ -20,7 +20,10 @@ MIN_CALIBRATION_SAMPLES = 3
 VIDEO_TIMESCALE = 90_000
 MAX_PENDING_FRAMES = 64
 CLOCK_STEP_TOLERANCE_MS = 1000
-_FRAME_STATS_LINE = re.compile(rb"^(?:\[[\w.-]+ @ 0x[0-9a-fA-F]+\] )?(keystone_frame -?\d+ \d+/\d+)\s*$")
+_FRAME_STATS_LINE = re.compile(
+    rb"^(?:\[[\w.#:/+-]+ @ 0x[0-9a-fA-F]+\] ){0,4}"
+    rb"(keystone_frame -?\d+ \d+/\d+)\s*$"
+)
 
 
 

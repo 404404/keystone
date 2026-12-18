@@ -812,6 +812,7 @@ async def _assert_profile_activation(
     paired_url = f"{fixture.url}/main"
     config = Config(state_dir=state_dir)
     config.aiport.enabled = True
+    config.aiport.substream_discovery = False
     config.ffmpeg_path = ffmpeg
     config.aiport.detect_fps = 1.0
     config.aiport.analyze_max_width = 640
@@ -1582,7 +1583,7 @@ async def check_profile_restart(state_dir: Path) -> None:
         reply = await service._handle_onvif_stream_control(
             {"deviceID": device_id, "streamUrl": f"{fixture.url}/main",
              "width": 2560, "height": 1440, "fps": 25, "audio": False},
-            discover_substream=False,
+            onvif=True,
         )
         if reply.get("status") != "started":
             raise AssertionError("isolated pairing startup failed")
