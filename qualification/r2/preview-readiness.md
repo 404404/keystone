@@ -3,7 +3,7 @@
 ## Scope and source
 
 The R2 integration includes R1 runtime `07e626722728f88e26b17e727926390c8242e048`
-as an ancestor and upstream `fdbed5ea91f162c85bdd6f47610430c26a770a9a`.
+as an ancestor and upstream `069b8d4c5c7ded883f78bd17e1c81a9ceb275ccf`.
 R1 release preparation `c50a13ce562ad2039965aefdf589093c496ee771` is a
 separate line. The Fork's release workflows, strict macOS and read-only
 Homebrew qualification, fork image namespace, and release verification remain

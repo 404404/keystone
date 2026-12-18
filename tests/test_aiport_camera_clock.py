@@ -42,6 +42,27 @@ async def test_camera_clock_matches_frame_pts_by_source_sequence_after_queue_dro
     assert not clock.frame_times.qsize()
 
 
+async def test_frame_stats_preserve_sequence_with_ffmpeg_decoder_log_prefix():
+    clock = CameraClock()
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(b"[h264 @ 0x55756a06f2c0] keystone_frame 0 1/20\n")
+    stderr.feed_data(b"keystone_frame 20 1/20\nkeystone_frame 40 1/20\n")
+    stderr.feed_eof()
+    await clock.read_stderr(stderr, sequence_frames=True)
+    assert [await clock._frame_pts(i, 0.01) for i in (1, 2, 3)] == [0, 1000, 2000]
+    assert not clock.failed
+
+
+async def test_malformed_frame_stats_fail_closed():
+    clock = CameraClock()
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(b"unexpected prefix keystone_frame 0 1/20\nkeystone_frame 20 1/20\n")
+    stderr.feed_eof()
+    await clock.read_stderr(stderr, sequence_frames=True)
+    assert clock.failed
+    assert await clock._frame_pts(1, 0.01) is None
+
+
 async def test_camera_clock_recalibrates_after_reference_goes_backward():
     clock = CameraClock()
     for t in range(12):

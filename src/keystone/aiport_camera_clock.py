@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import struct
 import time
 from collections import OrderedDict, deque
@@ -19,6 +20,7 @@ MIN_CALIBRATION_SAMPLES = 3
 VIDEO_TIMESCALE = 90_000
 MAX_PENDING_FRAMES = 64
 CLOCK_STEP_TOLERANCE_MS = 1000
+_FRAME_STATS_LINE = re.compile(rb"^(?:\[[\w.-]+ @ 0x[0-9a-fA-F]+\] )?(keystone_frame -?\d+ \d+/\d+)\s*$")
 
 
 
@@ -84,6 +86,8 @@ class CameraClock:
     @staticmethod
     def frame_stats_args(args: list[str]) -> list[str]:
         args = args.copy()
+        if "-nostats" not in args:
+            args.insert(1, "-nostats")
         args[-1:-1] = ["-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "keystone_frame {pts} {tb}"]
         return args
 
@@ -221,10 +225,15 @@ class CameraClock:
             async for line in lines():
                 if on_stderr_line is not None:
                     on_stderr_line(line)
-                if line.startswith(b"keystone_frame "):
+                # FFmpeg can interleave a decoder's log prefix and a frame-stat
+                # line on stderr. Losing one timestamp shifts every later frame.
+                stats = _FRAME_STATS_LINE.fullmatch(line)
+                if stats is not None or b"keystone_frame " in line:
                     if not self.failed:
                         try:
-                            _, ticks, time_base = line.split()
+                            if stats is None:
+                                raise ValueError("invalid frame stats")
+                            _, ticks, time_base = stats.group(1).split()
                             pts_ms = round(int(ticks) * Fraction(time_base.decode()) * 1000)
                             if sequence_frames:
                                 self.frame_stats_sequence += 1
