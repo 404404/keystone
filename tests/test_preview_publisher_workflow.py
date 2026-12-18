@@ -1,6 +1,26 @@
+import ast
+import inspect
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_real_media_fixtures_use_supported_stream_control_arguments():
+    from keystone.aiport import AiPortService
+
+    signature = inspect.signature(AiPortService._handle_onvif_stream_control)
+    for filename in ("rtsp_safety_smoke.py", "profile_browser_fixture.py"):
+        tree = ast.parse((ROOT / "scripts" / filename).read_text())
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "_handle_onvif_stream_control"
+        ]
+        assert calls, filename
+        for call in calls:
+            assert all(keyword.arg is not None for keyword in call.keywords)
+            signature.bind(None, {}, **{keyword.arg: True for keyword in call.keywords})
 
 
 def test_preview_publisher_fails_closed_when_immutable_tag_check_is_unavailable():

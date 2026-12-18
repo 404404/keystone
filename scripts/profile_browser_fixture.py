@@ -39,6 +39,7 @@ async def main(state: Path) -> None:
     aiport_module.discover_onvif_profiles = local_discovery
     config = Config(state_dir=state)
     config.aiport.enabled = True
+    config.aiport.substream_discovery = False
     config.ffmpeg_path = "/usr/bin/ffmpeg"
     config.resolve_defaults()
     detector = type("SyntheticDetector", (), {
@@ -51,7 +52,7 @@ async def main(state: Path) -> None:
     try:
         await service._handle_onvif_stream_control(
             {"deviceID": device, "streamUrl": f"{fixture.url}/main", "width": 2560,
-             "height": 1440, "fps": 25, "audio": False}, discover_substream=False,
+             "height": 1440, "fps": 25, "audio": False}, onvif=True,
         )
         if not await service.refresh_onvif_profiles(device, if_missing=True):
             raise RuntimeError("isolated profile discovery failed")
