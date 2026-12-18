@@ -88,6 +88,35 @@ class AnalysisFrame:
     frame_timeline_ms: int
     relay_timing: tuple[int, int] | None = None
     enqueued_mono: float = 0.0
+    clock_epoch: object | None = None
+    frame_mono_ms: int | None = None
+    relay_wall_ms: int | None = None
+
+
+def analysis_frame_lag_ms(frame: AnalysisFrame, now_mono: float) -> int | None:
+    """Add this frame's actual consumer wait to its captured decoder lag."""
+    if frame.relay_timing is None:
+        return None
+    return frame.relay_timing[1] + max(0, round((now_mono - frame.received_mono) * 1000))
+
+
+def analysis_frame_source_clock(
+    frame: AnalysisFrame, wall_ms: int, stream_ms: int, last_wall_ms: int | None,
+) -> tuple[int, int]:
+    """Map a queued frame to its captured relay clock without moving behind the tracker."""
+    if frame.relay_timing is None:
+        return wall_ms, stream_ms
+    source_ms = frame.relay_timing[0]
+    if frame.relay_wall_ms is not None:
+        anchored_wall_ms = min(wall_ms, frame.relay_wall_ms)
+        corrected_wall_ms = anchored_wall_ms
+        if last_wall_ms is not None:
+            corrected_wall_ms = max(corrected_wall_ms, min(wall_ms, last_wall_ms))
+        return corrected_wall_ms, source_ms + corrected_wall_ms - anchored_wall_ms
+    behind_ms = max(0, stream_ms - source_ms)
+    if last_wall_ms is not None:
+        behind_ms = min(behind_ms, max(0, wall_ms - last_wall_ms))
+    return wall_ms - behind_ms, stream_ms - behind_ms
 
 
 def analysis_frame_is_fresh(

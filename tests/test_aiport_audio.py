@@ -104,6 +104,7 @@ from keystone.aiport_flv import (
     _amf0_string,
     build_flv_tag,
     encode_amf0_object,
+    terminate_process,
 )
 from keystone.brand import env_var
 from keystone.config import Config, load_config
@@ -468,7 +469,9 @@ class _FakeDetector:
     async def prepare(self) -> None:
         return None
 
-    async def detect(self, image_bytes: bytes) -> list[Detection]:
+    async def detect(
+        self, image_bytes: bytes, *, confidence_threshold: float | None = None
+    ) -> list[Detection]:
         return []
 
 
@@ -1701,6 +1704,25 @@ async def test_lazy_loading_silero_only_vs_yamnet_only_vs_both_shared_ffmpeg(
 # --------------------------------------------------------------------------------------------
 
 
+@pytest.fixture
+def wait_for_fake_ffmpeg_startup(monkeypatch):
+    """Start the short header deadline once the fake has produced or withheld its header."""
+    spawn = asyncio.create_subprocess_exec
+
+    async def spawn_ready(*args, **kwargs):
+        proc = await spawn(*args, **kwargs)
+        try:
+            assert proc.stderr is not None
+            async with asyncio.timeout(10):
+                assert await proc.stderr.readline() == b"ready\n"
+        except BaseException:
+            await terminate_process(proc)
+            raise
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn_ready)
+
+
 @pytest.mark.parametrize(
     ("startup_error", "fallback_reason"),
     [
@@ -1723,6 +1745,7 @@ async def test_lazy_loading_silero_only_vs_yamnet_only_vs_both_shared_ffmpeg(
         ),
     ],
 )
+@pytest.mark.usefixtures("wait_for_fake_ffmpeg_startup")
 async def test_flv_relay_recovers_from_header_failure(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -1773,6 +1796,7 @@ async def test_flv_relay_recovers_from_header_failure(
                 "out = sys.stdout.buffer",
                 f"startup_error = {startup_error!r}",
                 "if attempt == 1 and has_audio:",
+                "    print('ready', file=sys.stderr, flush=True)",
                 "    if startup_error is None:",
                 "        time.sleep(30)",
                 "    else:",
@@ -1783,10 +1807,10 @@ async def test_flv_relay_recovers_from_header_failure(
                 "out.write(meta + avc + (aac if has_audio else b''))",
                 "out.flush()",
                 "state_path.with_name(f'ready-{attempt}').touch()",
-                "frames = 4 if attempt == 2 else 60",
+                "print('ready', file=sys.stderr, flush=True)",
                 "ts = 0",
-                "for i in range(frames):",
-                "    out.write(tag(0x09, kf if i % 2 == 0 else pf, ts))",
+                "while has_audio or ts < 160:",
+                "    out.write(tag(0x09, kf if ts % 80 == 0 else pf, ts))",
                 "    if has_audio:",
                 "        out.write(tag(0x08, au, ts + 10))",
                 "    out.flush()",
@@ -1875,6 +1899,7 @@ async def test_flv_relay_recovers_from_header_failure(
         await server.wait_closed()
 
 
+@pytest.mark.usefixtures("wait_for_fake_ffmpeg_startup")
 async def test_flv_relay_skips_audio_retry_within_cooldown(tmp_path: Path):
     """While within audio_retry_cooldown, quick reconnects stay video-only instead of re-stalling."""
     avc_seq = bytes.fromhex("170000000001640028ffe100046764002801000468ee06e0")
@@ -1907,11 +1932,13 @@ async def test_flv_relay_skips_audio_retry_within_cooldown(tmp_path: Path):
                 "    return hdr + payload + (11 + sz).to_bytes(4, 'big')",
                 "out = sys.stdout.buffer",
                 "if has_audio:",
+                "    print('ready', file=sys.stderr, flush=True)",
                 "    time.sleep(30)",
                 "    sys.exit(0)",
                 "out.write(b'FLV\\x01\\x01\\x00\\x00\\x00\\x09\\x00\\x00\\x00\\x00')",
                 "out.write(meta + avc + tag(0x09, kf, 0))",
                 "out.flush()",
+                "print('ready', file=sys.stderr, flush=True)",
                 "if attempt >= 3:",
                 "    time.sleep(10)",
             ]

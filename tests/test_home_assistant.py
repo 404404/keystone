@@ -15,6 +15,7 @@ import pytest
 import yaml
 
 from keystone.config import load_config
+from keystone.ort_runtime import forces_cpu
 
 APP_DIR = Path(__file__).resolve().parents[1] / "home-assistant" / "keystone"
 launcher = runpy.run_path(str(APP_DIR / "run.py"))
@@ -41,9 +42,11 @@ LITE_MEMORY_OVERRIDES = {
     "KEYSTONE_EMBEDDINGS_LAZY_TEXT_MODEL": "true",
     "KEYSTONE_EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS": "300",
     "KEYSTONE_AIPORT_ANALYZE_MAX_WIDTH": "640",
+    "KEYSTONE_AIPORT_SNAPSHOT_MAX_WIDTH": "0",
     "KEYSTONE_AIPORT_DETECTOR_VARIANT": "yolox_tiny",
 }
-BALANCED_TUNING = ("int8", 2, 0, 960, "yolox_m")
+BALANCED_TUNING = ("int8", 2, 0, 960, 1920, "yolox_m")
+LITE_TUNING = ("int8", 2, 300, 640, 0, "yolox_tiny")
 INGRESS_ENV = {
     "KEYSTONE_WEB_BIND_HOST": "172.30.32.1",
     "KEYSTONE_WEB_ALLOWED_CLIENTS": "172.30.32.2",
@@ -90,13 +93,13 @@ def test_console_address_must_be_one_ipv4_address(address):
         pytest.param(
             {"memory_profile": "full"},
             {"KEYSTONE_EMBEDDINGS_QUANTIZATION": "fp32"},
-            ("fp32", 2, 0, 960, "yolox_m"),
+            ("fp32", *BALANCED_TUNING[1:]),
             id="full",
         ),
         pytest.param(
             {"memory_profile": "lite"},
             LITE_MEMORY_OVERRIDES,
-            ("int8", 2, 300, 640, "yolox_tiny"),
+            LITE_TUNING,
             id="lite",
         ),
         pytest.param(
@@ -105,7 +108,7 @@ def test_console_address_must_be_one_ipv4_address(address):
                 "KEYSTONE_EMBEDDINGS_MODEL": "laion-vit-l-14",
                 "KEYSTONE_EMBEDDINGS_QUANTIZATION": "fp32",
             },
-            ("fp32", 2, 300, 640, "yolox_tiny"),
+            ("fp32", *LITE_TUNING[1:]),
             id="laion-lite",
         ),
     ],
@@ -134,6 +137,7 @@ def test_memory_profile_environment_and_effective_config(profile_options, overri
         config.embeddings.threads,
         config.embeddings.text_model_idle_unload_seconds,
         config.aiport.analyze_max_width,
+        config.aiport.snapshot_max_width,
         config.aiport.detector_variant,
     ) == tuning
 
@@ -145,10 +149,92 @@ def test_unknown_memory_profile_reports_the_option():
 
 def test_manifest_defaults_memory_profile_to_balanced():
     manifest = yaml.safe_load((APP_DIR / "config.yaml").read_text(encoding="utf-8"))
+    translations = yaml.safe_load((APP_DIR / "translations" / "en.yaml").read_text(encoding="utf-8"))
     assert manifest["options"]["memory_profile"] == "balanced"
     assert manifest["schema"]["memory_profile"] == "list(full|balanced|lite)"
     assert manifest["options"]["embeddings_model"] == "openai-vit-l-14"
     assert manifest["schema"]["embeddings_model"] == "list(openai-vit-l-14|laion-vit-l-14)"
+    assert "acceleration" not in manifest["options"]
+    assert manifest["schema"]["acceleration"] == "list(auto|cpu|disabled)?"
+    assert set(manifest["schema"]) <= set(translations["configuration"])
+
+
+@pytest.mark.parametrize(
+    ("accel_options", "expected_env", "expected_enabled", "expected_provider", "expected_cpu"),
+    [
+        pytest.param(
+            {},
+            {},
+            False,
+            "cpu",
+            True,
+            id="missing-preserves-yaml",
+        ),
+        pytest.param(
+            {"acceleration": " "},
+            {},
+            False,
+            "cpu",
+            True,
+            id="blank-preserves-yaml",
+        ),
+        pytest.param(
+            {"acceleration": "auto"},
+            {"KEYSTONE_ACCEL_ENABLED": "true", "KEYSTONE_ACCEL_PROVIDER": "auto"},
+            True,
+            "auto",
+            False,
+            id="auto",
+        ),
+        pytest.param(
+            {"acceleration": "cpu"},
+            {"KEYSTONE_ACCEL_ENABLED": "true", "KEYSTONE_ACCEL_PROVIDER": "cpu"},
+            True,
+            "cpu",
+            True,
+            id="cpu",
+        ),
+        pytest.param(
+            {"acceleration": "disabled"},
+            {"KEYSTONE_ACCEL_ENABLED": "false"},
+            False,
+            "openvino",
+            True,
+            id="disabled",
+        ),
+    ],
+)
+def test_acceleration_option_environment_and_effective_config(
+    accel_options, expected_env, expected_enabled, expected_provider, expected_cpu, tmp_path, monkeypatch
+):
+    env = app_environment({"controller_ip": CONSOLE_IP, **accel_options})
+    accel_keys = {k: v for k, v in env.items() if k.startswith("KEYSTONE_ACCEL_")}
+    assert accel_keys == expected_env
+
+    # Unset/blank preserves saved /data/config.yaml settings on upgrade; explicit choices override them.
+    saved_enabled = expected_enabled if not expected_env else not expected_enabled
+    saved_provider = "cpu" if not expected_env or expected_provider == "auto" else "openvino"
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        "acceleration:\n"
+        f"  enabled: {'true' if saved_enabled else 'false'}\n"
+        f"  provider: {saved_provider}\n",
+        encoding="utf-8",
+    )
+    for key in ("KEYSTONE_ACCEL_ENABLED", "KEYSTONE_ACCEL_PROVIDER"):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    config = load_config(cfg_path)
+    assert config.acceleration.enabled is expected_enabled
+    assert config.acceleration.provider == expected_provider
+    assert forces_cpu(config.acceleration, "clip:vision") is expected_cpu
+
+
+@pytest.mark.parametrize("value", ["gpu", "openvino", "cuda", "off"])
+def test_unknown_acceleration_reports_the_option(value):
+    with pytest.raises(ValueError, match="acceleration"):
+        app_environment({"controller_ip": CONSOLE_IP, "acceleration": value})
 
 
 def test_app_requests_gpu_access():

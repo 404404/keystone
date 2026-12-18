@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 
+import { animalSummary } from "@/lib/animals"
 import demo from "@/test/fixtures/demo.json"
 import {
   cameraTotals,
@@ -710,11 +711,74 @@ describe("services", () => {
     })
   })
 
+  it("keeps the AI Port online below five recently skipped frames", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Porch", framesDropped: 100, analyzerDroppedRecent: 4 },
+    ] } }
+    const aiport = service("aiport", input, [])
+    expect(aiport).toMatchObject({ tone: "ok", state: "Online" })
+    expect(aiport.notice).toBeUndefined()
+  })
+
+  it("warns when an AI Port camera recently skipped five frames", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Porch", analyzerDroppedRecent: 5 },
+    ] } }
+    expect(service("aiport", input, [])).toMatchObject({
+      tone: "warn",
+      state: "Analysis behind",
+      notice: "In the last five minutes, analysis skipped frames to stay live on Porch (5 skipped). "
+        + "Turn on hardware acceleration or use a smaller detector.",
+    })
+  })
+
+  it("combines AI Port analysis notices and lists each camera only once", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Back gate", analyzerStalled: true, analyzerDroppedRecent: 10 },
+      { name: "Garage", analyzerLagMs: 5_000, analyzerDroppedRecent: 8 },
+      { name: "Porch", analyzerLagMs: 4_999, analyzerDroppedRecent: 6 },
+    ] } }
+    expect(service("aiport", input, [])).toMatchObject({
+      tone: "warn",
+      state: "No analyzed frames",
+      notice: "No frames analyzed for at least three minutes on Back gate. In the last five minutes, analysis fell "
+        + "behind live video on Garage (5 s), so detections reached Protect late. Turn on hardware acceleration "
+        + "or use a smaller detector. In the last five minutes, analysis skipped frames to stay live on Porch (6 skipped). "
+        + "Turn on hardware acceleration or use a smaller detector.",
+    })
+  })
+
   it("renders an empty status without throwing", () => {
     const services = deriveServices({}, [], [])
-    expect(services).toHaveLength(8)
+    expect(services).toHaveLength(9)
     expect(services.find((s) => s.id === "aiport")).toMatchObject({ state: "Off" })
     expect(overallHealth(services).tone).not.toBe("ok")
+  })
+
+  it("warns when paired cameras need H.264 for live view and recording", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Back gate", avcIncompatible: true },
+      { name: "Garage", avcIncompatible: true },
+      { name: "Porch", analyzerLagMs: 9_000 },
+    ] } }
+    expect(service("aiport", input, [])).toMatchObject({
+      tone: "warn",
+      state: "H.264 required",
+      notice: expect.stringContaining(
+        "High live view and recording are unavailable on Back gate, Garage because the main stream is not H.264. "
+        + "Set the camera's main stream encoding to H.264.",
+      ),
+    })
+  })
+
+  it("keeps the H.264 notice when an analyzer stall or connection error takes priority", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Garage", avcIncompatible: true, analyzerStalled: true },
+    ] } }
+    const notice = expect.stringContaining("High live view and recording are unavailable on Garage because the main stream is not H.264.")
+    expect(service("aiport", input, [])).toMatchObject({ tone: "warn", state: "No analyzed frames", notice })
+    const disconnected = { ...input, aiport: { ...input.aiport, connected: false, lastError: "Connection failed" } }
+    expect(service("aiport", disconnected, [])).toMatchObject({ tone: "error", state: "Error", notice })
   })
 
   it("treats AI-Port-only mode (control disabled) as operational when AI Port is online", () => {
@@ -761,6 +825,25 @@ describe("cameras", () => {
       { id: "021122334401", name: "Front Porch", showId: true },
       { id: "021122334402", name: "021122334402", showId: false },
     ])
+  })
+
+  it("includes the H.264 relay warning with diagnostic details when available", () => {
+    const cameras = deriveCameras({
+      aiport: {
+        enabled: true,
+        pairedCameras: [
+          { deviceId: "a", avcIncompatible: true, relayError: "VA-API could not open the encoder" },
+          { deviceId: "b", avcIncompatible: true },
+          { deviceId: "c", relayRunning: true },
+        ],
+      },
+    })
+    expect(cameras).toMatchObject([
+      { state: "idle", relayWarning: "VA-API could not open the encoder" },
+      { state: "idle", relayWarning: expect.stringContaining("H.264") },
+      { state: "live", relayWarning: null },
+    ])
+    expect(cameraTotals(cameras).streaming).toBe(1)
   })
 
   it("labels VideoToolbox and VA-API with support for older status payloads", () => {
@@ -878,5 +961,46 @@ describe("GPU watchdog", () => {
     const view = accel({ restartOnLoss: false, lossDetectedAt: 1, lossModel: "face:scrfd_2.5g" })
     expect(view.warning).toContain("first seen in face:scrfd_2.5g")
     expect(view.warning).toContain("acceleration.restart_on_gpu_loss")
+  })
+})
+
+describe("Animal recognition service", () => {
+  const active = { ...status, enhance: { enabled: false }, animalReview: true, animalReid: { enabled: true } }
+
+  it("counts an enabled lazy session without inventing timing or provider data", () => {
+    const cards = deriveServices(active, [], [])
+    expect(cards).toHaveLength(9)
+    expect(cards.filter((card) => card.tone !== "off")).toHaveLength(8)
+    expect(service("animals", active)).toMatchObject({
+      state: "Ready", manageAnimals: true, rows: [], chips: [{ label: "Pet Recognition Base" }],
+    })
+    expect(service("animals", {})).toMatchObject({ state: "Off", manageAnimals: false })
+    expect(service("animals", { ...active, animalReid: { enabled: false } })).toMatchObject({
+      state: "Off", manageAnimals: true,
+    })
+  })
+
+  it("shows activity and both load and session errors", () => {
+    expect(service("animals", { animalReid: { enabled: true, running: true } }).state).toBe("Running")
+    expect(service("animals", { animalReid: { enabled: true, loadError: "load" } }).state).toBe("Error")
+    expect(service("animals", { ...active, inference: { "pet-reid": { consecutiveFailures: 1 } } }).state).toBe("Error")
+  })
+
+  it("separates automatic and confirmed matches and counts actual photos", () => {
+    const counts = animalSummary([{ refs: [{ id: "x", photo: true }, { id: "y", photo: false }] }], [
+      { identity: "one", review: "one", inferenceMs: 120 },
+      { identity: "one", review: null },
+      { identity: "one", review: "foreign", inferenceMs: 100 },
+      { identity: "unknown", review: "foreign" },
+    ])
+    const input = { ...active, inference: { "pet-reid": { provider: "OpenVINO(GPU)", lastSuccessAt: 1234567890000 } } }
+    const card = (shadow: boolean) => deriveServices(input, [], [], {
+      ...counts, integration: { enabled: true, shadow, publish: true }, protectReady: true,
+    }).find((s) => s.id === "animals")!
+    expect(card(true).stats?.map((s) => s.value)).toEqual(["3 / 4", "1", "1"])
+    expect(counts.photos).toBe(1)
+    expect(card(true).chips[1].label).toBe("OpenVINO · GPU")
+    expect(card(true).rows.map((r) => r.value)).toEqual(["110 ms", expect.any(String), "On", "Off"])
+    expect(card(false).rows.at(-1)?.value).toBe("On")
   })
 })

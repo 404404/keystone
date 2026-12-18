@@ -151,3 +151,43 @@ async def test_camera_clock_propagates_material_wall_clock_correction():
     wall_ms, forward_epoch = await clock.frame_timestamp(1_052_000, 1_022_000)
     assert wall_ms == 1_042_000
     assert forward_epoch is not corrected_epoch
+
+
+async def test_camera_clock_discards_large_dropped_burst_without_overflow():
+    clock = CameraClock()
+    for pts in range(3):
+        clock.observe(_probe_packet(100 + pts, pts), 1_005_000 + pts * 1000)
+
+    stderr = asyncio.StreamReader()
+    reader = asyncio.create_task(clock.read_stderr(stderr, sequence_frames=True))
+    try:
+        # Frame 1 analyzed normally.
+        stderr.feed_data(b"keystone_frame 10 1/1\n")
+        wall_ms, epoch = await clock.frame_timestamp_for_sequence(1, 1_020_000, 1_020_000)
+        assert wall_ms == 1_015_000 and epoch is not None
+
+        # Simulate 80 (> MAX_PENDING_FRAMES = 64) frames dropped while inference is busy.
+        for frame_index in range(2, 83):
+            if frame_index > 2:
+                clock.discard_frame_timestamps_before(frame_index)
+            stderr.feed_data(f"keystone_frame {9 + frame_index} 1/1\n".encode())
+            await asyncio.sleep(0)
+
+        assert not clock.failed
+        assert len(clock.frame_times_by_sequence) <= 2
+        wall_ms, next_epoch = await clock.frame_timestamp_for_sequence(82, 1_110_000, 1_110_000)
+        assert wall_ms == 1_096_000 and next_epoch is epoch
+        assert not clock.frame_times_by_sequence and not clock.failed
+
+        # Also cover stdout running ahead of stderr for >64 dropped frames.
+        clock.discard_frame_timestamps_before(160)
+        stderr.feed_data(b"".join(f"keystone_frame {9 + idx} 1/1\n".encode() for idx in range(83, 161)))
+        stderr.feed_eof()
+        await reader
+        assert not clock.failed
+        wall_ms, final_epoch = await clock.frame_timestamp_for_sequence(160, 1_190_000, 1_190_000)
+        assert wall_ms == 1_174_000 and final_epoch is epoch
+        assert not clock.frame_times_by_sequence and not clock.failed
+    finally:
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)

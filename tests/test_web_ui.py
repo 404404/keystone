@@ -867,6 +867,16 @@ async def test_camera_analysis_settings_write_requires_management_and_rejects_ur
         {"deviceId": "CAM1", "profileToken": "minor", "name": "activation-failure"},
     ]
 
+def test_dashboard_external_origin(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text("web:\n  external_origin: https://dashboard.example:8443\n")
+    assert load_config(path, use_env=False).web.external_origin == "https://dashboard.example:8443"
+    for origin in ("null", "https://*.example", "http://dashboard.example", "https://dashboard.example/path"):
+        monkeypatch.setenv("KEYSTONE_WEB_EXTERNAL_ORIGIN", origin)
+        with pytest.raises(ValueError, match=r"web\.external_origin"):
+            load_config(path)
+
+
 
 def test_dashboard_allowed_clients_env(tmp_path, monkeypatch) -> None:
     path = tmp_path / "config.yaml"

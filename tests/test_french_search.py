@@ -96,6 +96,7 @@ NOW = ms("2026-12-03 17:00")
             "truck AB-123-CD in front of Rue de la Montagne",
         ),
         ('auto rouge "Chat Noir"', 'red car "Chat Noir"'),
+        ("auto rouge «Chat Noir»", "red car «Chat Noir»"),
         ("camion rouge with my son", "red truck with my son"),
         ("auto parts", "auto parts"),
         ("a red car", "a red car"),
@@ -1790,3 +1791,16 @@ def test_review3_determiner_name_joiner_and_partitive_command():
     assert parse_time_window("affiche de l'eau", NOW, TZ.key, language=FRENCH) == {
         "visualQuery": "eau"
     }
+
+
+def test_guillemets_preserve_quoted_phrase():
+    result = parse_time_window("«voiture rouge» hier", NOW, TZ.key, language=FRENCH)
+    assert result["visualQuery"] == "«voiture rouge»"
+    assert (result["startTime"], result["endTime"]) == (
+        ms("2026-12-02 00:00"),
+        ms("2026-12-03 00:00"),
+    )
+    assert translate_dictionary("«voiture rouge»", FRENCH, ()) == "«voiture rouge»"
+    assert select_language("«voiture rouge» hier", "auto", "en", ()) is None
+    assert select_language('"voiture rouge" hier', "auto", "en", ()) is None
+    assert select_language("«voiture rouge» hier soir", "auto", "en", ()) is FRENCH

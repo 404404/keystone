@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import math
 import time
 import urllib.request
 from collections.abc import Callable, Sequence
@@ -15,6 +14,10 @@ from typing import Any, Protocol
 
 import aiohttp
 import numpy as np
+from keystone_perception.adapters import l2_normalize as _l2_normalize
+from keystone_perception.model_assets import CLIP_HF_REPO as DEFAULT_CLIP_HF_REPO
+from keystone_perception.model_assets import CLIP_HF_REVISION, CLIP_INT8_SHA256
+from keystone_perception.onnx_models import _clip_text_feed, _clip_text_inputs
 from PIL import Image
 
 from .brand import USER_AGENT
@@ -41,17 +44,15 @@ LOG = logging.getLogger(__name__)
 CLIP_MODEL_NAME = "clip-ViT-L-14"
 OPENAI_CLIP_MODEL = "openai-vit-l-14"
 LAION_CLIP_MODEL = "laion-vit-l-14"
-DEFAULT_CLIP_HF_REPO = "Xenova/clip-vit-large-patch14"
 LAION_CLIP_HF_REPO = "immich-app/ViT-L-14__laion2b-s32b-b82k"
-CLIP_HF_REVISION = "c307790166907339eed5a9a53a249af534102536"
 CLIP_FILE_SHA256: dict[str, str] = {
-    "tokenizer.json": "72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85",
+    "tokenizer.json": CLIP_INT8_SHA256["tokenizer.json"],
     "onnx/text_model.onnx": "a86051a90491b97e2ea1d0351ef664926735bca7536034384f901915ee91fd69",
     "onnx/vision_model.onnx": "ff49f8aa57c7abfd26e382eb083e4dbf988505223a9bd3767dbfd4e729206709",
     "onnx/text_model_fp16.onnx": "643d385d6adbc4b9067f3f94384cc63a8409accb1bfd414496d17df84b161032",
     "onnx/vision_model_fp16.onnx": "6e6b9e280b73bdc432b6c3b1c05f33596bbe5570f6825f1174eaa207fc1d22dc",
-    "onnx/text_model_int8.onnx": "10b25d20d2649b01f9cf244c741849c7d72fb15b9fe1ff594c11bbb78b1e18dc",
-    "onnx/vision_model_int8.onnx": "d6eac98fc74a89ef2e50ba635c6b4c7f005dd324dcc6aeb6be89872f58d7b3fd",
+    "onnx/text_model_int8.onnx": CLIP_INT8_SHA256["onnx/text_model_int8.onnx"],
+    "onnx/vision_model_int8.onnx": CLIP_INT8_SHA256["onnx/vision_model_int8.onnx"],
     "onnx/text_model_uint8.onnx": "077a7465c2ba220652730ecbe6dba495d83f636020dff15dc2ebbc11bf07c5ba",
     "onnx/vision_model_uint8.onnx": "1bffe274bab282da1c079be283a63a065abaaa94dcf44516029c46dbd98ecf8a",
     "onnx/text_model_q4.onnx": "d8e9252842c59ee28957f6ae30c3c69a5f7376710dc8e71fd9530e4a8deadb0e",
@@ -76,7 +77,7 @@ _CLIP_MEAN = np.array((0.48145466, 0.4578275, 0.40821073), dtype=np.float32)
 _CLIP_STD = np.array((0.26862954, 0.26130258, 0.27577711), dtype=np.float32)
 
 # embeddings.quantization -> ONNX filename suffix in the Xenova/clip-vit-large-patch14 repo.
-# Benchmarked on onnxruntime CPUExecutionProvider (see README "Resource tuning"):
+# Benchmarked on onnxruntime CPUExecutionProvider (see https://keystone.armstr.ng/docs/hardware/sizing/#low-memory-tuning):
 #   fp32  - reference weights (vision 1160 MB + text 472 MB on disk)
 #   fp16  - numerically ~identical, but the CPU EP upcasts it: MORE RAM and slower than fp32;
 #           only worth it on a GPU execution provider
@@ -175,15 +176,7 @@ class BatchTextEmbedder(Protocol):
 
 
 def l2_normalize(values: Any, expected_dim: int = CLIP_DIM) -> list[float]:
-    arr = [float(v) for v in values]
-    if len(arr) != expected_dim:
-        raise ValueError(f"Expected {expected_dim}-dim vector, got {len(arr)}")
-    if any(not math.isfinite(v) for v in arr):
-        raise ValueError("Embedding contains non-finite values")
-    norm = math.sqrt(math.fsum(v * v for v in arr))
-    if not math.isfinite(norm) or norm <= 0.0:
-        raise ValueError("Embedding has zero norm")
-    return [v / norm for v in arr]
+    return _l2_normalize(values, expected_dim)
 
 
 def preprocess_clip_image(img: Image.Image, *, model: str = OPENAI_CLIP_MODEL) -> np.ndarray:
@@ -208,42 +201,6 @@ def preprocess_clip_image(img: Image.Image, *, model: str = OPENAI_CLIP_MODEL) -
 def _clip_output_name(sess: Any, preferred: str) -> str:
     names = [out.name for out in sess.get_outputs()]
     return preferred if preferred in names else names[0]
-
-
-def _clip_text_inputs(sess: Any) -> tuple[Any, Any]:
-    inputs = {inp.name: inp for inp in sess.get_inputs()}
-    mask = inputs.pop("attention_mask", None)
-    return next(iter(inputs.values())), mask
-
-
-def _clip_text_feed(
-    inputs: tuple[Any, Any],
-    sequences: Sequence[Sequence[int]],
-    *,
-    pad_id: int,
-    min_length: int = 1,
-) -> dict[str, np.ndarray]:
-    tokens, attention_mask = inputs
-    length = tokens.shape[1]
-    if not isinstance(length, int):
-        length = max(min_length, max(map(len, sequences)))
-    ids_dtype = np.int32 if tokens.type == "tensor(int32)" else np.int64
-    ids = np.full((len(sequences), length), pad_id, dtype=ids_dtype)
-    mask = None
-    if attention_mask is not None:
-        mask_dtype = np.int32 if attention_mask.type == "tensor(int32)" else np.int64
-        mask = np.zeros(ids.shape, dtype=mask_dtype)
-    for row, seq in enumerate(sequences):
-        width = min(len(seq), length)
-        ids[row, :width] = seq[:width]
-        if len(seq) > length:
-            ids[row, length - 1] = seq[-1]  # Preserve EOS if a custom graph has a shorter context.
-        if mask is not None:
-            mask[row, :width] = 1
-    feed = {tokens.name: ids}
-    if mask is not None:
-        feed[attention_mask.name] = mask
-    return feed
 
 
 def _download_file(
@@ -293,15 +250,20 @@ class ClipOnnxEmbedder:
         self,
         config: EmbeddingsConfig,
         *,
+        cache_dir: Path | None = None,
         acceleration: AccelerationConfig | None = None,
+        allow_spinning: bool = True,
     ) -> None:
         self.config = config
+        self.cache_dir = cache_dir
         self.acceleration = acceleration
+        self.allow_spinning = allow_spinning
         self.model_dir = Path(config.model_dir)
         self.clip_model = normalize_clip_model(config.model)
         default_repo = CLIP_MODEL_SOURCES[self.clip_model][0]
         self.hf_repo = str(config.hf_repo or "").strip() or default_repo
         self.quantization = normalize_quantization(config.quantization, model=self.clip_model)
+        self.cache_id = f"clip:{self.hf_repo}:{self.clip_model}:{self.quantization}"
         self.lazy_text_model = bool(getattr(config, "lazy_text_model", False))
         self.text_idle_unload_seconds = max(
             0.0, float(getattr(config, "text_model_idle_unload_seconds", 0) or 0)
@@ -400,7 +362,9 @@ class ClipOnnxEmbedder:
         sess, provider = create_onnx_session(
             path,
             threads=self.config.threads,
+            allow_spinning=self.allow_spinning,
             acceleration=self.acceleration,
+            graph_cache_dir=self.cache_dir,
             allow_cuda=True,
             # OpenAI text inputs vary in length, which triggers repeated MIGraphX compilation.
             allow_migraphx=encoder == "vision",
@@ -426,16 +390,23 @@ class ClipOnnxEmbedder:
             reason = "CLIP sanity check produced non-finite output."
             LOG.warning("CLIP %s on %s produced non-finite output", encoder, provider)
         except Exception as exc:
-            reason = f"CLIP sanity check failed: {exc}"
-            LOG.warning("CLIP %s sanity check failed on %s: %s", encoder, provider, exc)
+            error = str(exc)
+            reason = f"CLIP sanity check failed: {error}"
+            LOG.warning("CLIP %s sanity check failed on %s: %s", encoder, provider, error)
+        requested_provider = sess.requested_provider or provider
+        # Release the failed accelerated session before allocating the CPU replacement so
+        # both copies of the model aren't resident at once on memory-constrained hosts.
+        del sess
         cpu, active = create_onnx_session(
             path,
             threads=self.config.threads,
+            allow_spinning=self.allow_spinning,
             acceleration=self.acceleration,
+            graph_cache_dir=self.cache_dir,
             allow_openvino=False,
             label=f"clip:{encoder}",
         )
-        cpu.record_cpu_fallback(sess.requested_provider or provider, reason)
+        cpu.record_cpu_fallback(requested_provider, reason)
         return cpu, active
 
     def _load_vision_session(self) -> GuardedSession:
@@ -457,7 +428,8 @@ class ClipOnnxEmbedder:
 
         def load_cpu() -> GuardedSession:
             return create_onnx_session(
-                self._vision_path, threads=self.config.threads, allow_openvino=False, label="clip:vision"
+                self._vision_path, threads=self.config.threads, allow_spinning=self.allow_spinning,
+                allow_openvino=False, label="clip:vision",
             )[0]
 
         try:
@@ -726,11 +698,11 @@ class OllamaTextEmbedder:
 
 
 def create_embedder(
-    config: EmbeddingsConfig, *, acceleration: AccelerationConfig | None = None
+    config: EmbeddingsConfig, *, acceleration: AccelerationConfig | None = None, cache_dir: Path | None = None
 ) -> Embedder:
     backend = str(config.backend or "clip").strip().lower()
     if backend == "clip":
-        return ClipOnnxEmbedder(config, acceleration=acceleration)
+        return ClipOnnxEmbedder(config, acceleration=acceleration, cache_dir=cache_dir)
     if backend == "ollama":
         normalize_clip_model(config.model, backend=backend)
         return OllamaTextEmbedder(config)

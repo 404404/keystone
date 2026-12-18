@@ -19,7 +19,14 @@ import yaml
 from . import doctor, macos_cli
 from .app import KeystoneRuntime
 from .brand import APP_NAME, APP_SLUG, APP_VERSION, env_var
-from .config import PROTECT_API_PORT, AiPortConfig, Config, DeviceConfig, load_config
+from .config import (
+    PROTECT_API_PORT,
+    AiPortConfig,
+    Config,
+    DeviceConfig,
+    is_ubiquiti_mac,
+    load_config,
+)
 from .discovery import DiscoveryTarget, send_discovery_announce
 from .macos_power import prevent_idle_sleep
 from .ort_runtime import GPU_WATCHDOG, exit_for_restart
@@ -338,6 +345,11 @@ def reset_adoption_state(
         raise ValueError(f"Refusing to modify symlinked state_dir: {state_dir}")
 
     resolved = expanded.resolve()
+    if not resolved.exists():
+        raise ValueError(
+            f"state directory {resolved} does not exist; pass --state-dir with the directory "
+            "Keystone runs with (/var/lib/keystone for the Linux installer)"
+        )
     if clear_tls_pins is None:
         clear_tls_pins = target == "all"
 
@@ -402,16 +414,21 @@ def _cmd_reset_adoption(args: argparse.Namespace) -> int:
     def _warn_static_macs() -> None:
         if cfg is None:
             return
-        if args.target in ("all", "aikey") and cfg.device.mac:
-            print(
-                f"Warning: device.mac is pinned to {cfg.device.mac} in config; "
-                "clear or change it if you need a fresh AI Key MAC.",
-                file=sys.stderr,
+        for scope, key, mac in (
+            ("aikey", "device.mac", cfg.device.mac),
+            ("aiport", "aiport.mac", cfg.aiport.mac),
+        ):
+            if args.target not in ("all", scope) or not mac:
+                continue
+            label = "AI Key" if scope == "aikey" else "AI Port"
+            extra = (
+                " (Protect 7.4.118+ refuses non-Ubiquiti MAC prefixes)"
+                if not is_ubiquiti_mac(mac)
+                else ""
             )
-        if args.target in ("all", "aiport") and cfg.aiport.mac:
             print(
-                f"Warning: aiport.mac is pinned to {cfg.aiport.mac} in config; "
-                "clear or change it if you need a fresh AI Port MAC.",
+                f"Warning: {key} is pinned to {mac} in config{extra}; "
+                f"clear or change it if you need a fresh {label} MAC.",
                 file=sys.stderr,
             )
 
@@ -599,7 +616,7 @@ def _cmd_announce(args: argparse.Namespace) -> int:
     failed = False
     for model, target in targets:
         try:
-            dest_ip, dest_port = send_discovery_announce(target, host, int(port))
+            dest_ip, dest_port = send_discovery_announce(target, host, int(port), source_port=cfg.device.discovery_port)
         except (OSError, ValueError) as exc:
             print(
                 f"announce: failed to send discovery packet for {target.hostname} ({target.mac}): {exc}",

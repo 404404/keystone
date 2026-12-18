@@ -649,6 +649,9 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
                         </button>
                         {cam.showId && <p className="truncate font-mono text-[11px] text-muted-foreground">{cam.id}</p>}
                         {aiportEnabled && <p className="truncate text-[10px] text-muted-foreground">{cam.analysisStream?.mode === "profile" ? t("Independent analysis profile") : t("Follow Protect")} · {t(cam.analysisStream?.status ?? "unknown")}</p>}
+                        {cam.relayWarning && (
+                          <SoftBadge tone="warn" className="mt-0.5" title={cam.relayWarning}>{t("H.264 required")}</SoftBadge>
+                        )}
                       </div>
                     </div>
                   </TableCell>

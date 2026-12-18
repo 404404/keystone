@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import cache
 
-from . import de, fr, nl
+from . import de, fr, nl, ru
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,8 @@ class SearchLanguage:
     translate_visual: Callable[[str], str]
     # Extra lowercase words, or elisions ending in an apostrophe, that join a proper name.
     name_joiners: tuple[str, ...] = ()
+    # Step past a rejected leading word so a following multiword name stays protected.
+    split_leading_name: bool = False
 
 
 LANGUAGES = {
@@ -60,20 +62,42 @@ LANGUAGES = {
         fr.translate_visual,
         name_joiners=fr.NAME_JOINERS,
     ),
+    "ru": SearchLanguage(
+        ru.NAME,
+        ru.detect_visual,
+        ru.detect_temporal,
+        ru.is_visual_term,
+        ru.has_negation,
+        ru.is_proper_name,
+        ru.temporal_aliases,
+        ru.strip_command,
+        ru.translate_visual,
+        split_leading_name=True,
+    ),
 }
 LANGUAGE_CODES = frozenset({"en", *LANGUAGES})
 
-# Common separated Dutch and French (SIV) registration forms contain both letters and digits.
-_PLATE = (
-    r"(?<![\w-])(?=[a-z0-9-]*[a-z])(?=[a-z0-9-]*[0-9])"
-    r"[a-z0-9]{1,3}-[a-z0-9]{1,3}-[a-z0-9]{1,3}(?![\w-])"
+# Common separated Dutch/French (SIV) and Russian registration forms.
+_RU_PLATE_CYR = "АВЕКМНОРСТУХ"
+_RU_PLATE_LAT = "ABEKMHOPCTYX"
+_RU_PLATE_CHAR = f"[{_RU_PLATE_CYR}{_RU_PLATE_LAT}]"
+_PLATE = "|".join(
+    (
+        r"(?<![\w-])(?=[a-z0-9-]*[a-z])(?=[a-z0-9-]*[0-9])"
+        r"[a-z0-9]{1,3}-[a-z0-9]{1,3}-[a-z0-9]{1,3}(?![\w-])",
+        rf"(?<![\w-]){_RU_PLATE_CHAR}[0-9]{{3}}{_RU_PLATE_CHAR}{{2}} ?[0-9]{{2,3}}(?![\w-]|[:.][0-9])",
+        rf"(?<![\w-])(?=[{_RU_PLATE_LAT}0-9 ]{{0,7}}[{_RU_PLATE_CYR}])"
+        rf"{_RU_PLATE_CHAR} ?[0-9]{{3}} ?{_RU_PLATE_CHAR}{{2}} ?[0-9]{{2,3}}(?![\w-]|[:.][0-9])",
+        rf"(?<![\w-])(?-i:[{_RU_PLATE_LAT}] [0-9]{{3}} [{_RU_PLATE_LAT}]{{2}} [0-9]{{2,3}})(?![\w-]|[:.][0-9])",
+    )
 )
-_QUOTED = r""""[^"\n]+"|“[^”\n]+”|(?<!\w)'[^'\n]+'(?!\w)|‘[^’\n]+’"""
+_QUOTED = r""""[^"\n]+"|“[^”\n]+”|«[^»\n]+»|„[^“\n]+“|(?<!\w)'[^'\n]+'(?!\w)|‘[^’\n]+’"""
 
-_TITLE_WORD = r"[A-ZÀ-ÖØ-Þ][\w’'-]*"
+_TITLE_WORD = r"[A-ZÀ-ÖØ-ÞА-ЯЁ][\w’'-]*"
 _NAME_JOINERS = ("van", "de", "der", "den", "het", "ten", "of", "the", "and")
 # Inside a title name, only a joiner starts without a capital.
-_JOINER = re.compile(r"\s(?![A-ZÀ-ÖØ-Þ])\w+?(?:\s+|['’])")
+_JOINER = re.compile(r"\s(?![A-ZÀ-ÖØ-ÞА-ЯЁ])\w+?(?:\s+|['’])")
+_LEAD_SPACE = re.compile(r"\s+")
 
 
 @cache
@@ -117,25 +141,45 @@ def protected_spans(
             elif language.name_joiners and (joiner := _JOINER.search(title[0])):
                 # A description can lead to a name after a joiner: "Voiture de Jean Tremblay".
                 resume = title.start() + joiner.end()
+            elif language.split_leading_name and (space := _LEAD_SPACE.search(title[0])):
+                # A capitalised leading word can precede a name: "Почтальон Иван Петров".
+                resume = title.start() + space.end()
         title = pattern.search(query, resume)
     yield from sorted([*literals, *titles], key=lambda match: match.start())
 
 
+CLAUSE_BREAK_TRAIL = (",", ";", ".", "!", "?", ":", ")", "]", "}")
+
+
+def resolve_punct_alias(alias: str, raw_token: str) -> str | None:
+    """Resolve a ``@punct`` alias against its trailing raw token, or pass other aliases through."""
+    if not alias.startswith("@punct "):
+        return alias
+    if not raw_token.endswith(CLAUSE_BREAK_TRAIL):
+        return None
+    alias = alias.removeprefix("@punct ")
+    if alias.startswith("@error "):
+        raise ValueError(alias.removeprefix("@error "))
+    return alias
+
+
 def _evidence(profile: SearchLanguage, probe: str, *, visual_only: bool = False) -> int:
     """Characters of the query a profile reads as its own words or time phrases."""
-    normalized = " ".join(token.strip(",.!?;:()[]{}").lower() for token in probe.split())
-    score = sum(len(word) for word in normalized.split() if profile.is_visual_term(word))
+    raw_tokens = probe.split()
+    norm_tokens = [token.strip(",.!?;:()[]{}").lower() for token in raw_tokens]
+    normalized = " ".join(norm_tokens)
+    score = sum(len(word) for word in norm_tokens if profile.is_visual_term(word))
     if visual_only:
         return score
+    temporal_score = 0
     try:
-        aliases = list(profile.temporal_aliases(normalized))
+        for start, end, alias in profile.temporal_aliases(normalized):
+            resolved = resolve_punct_alias(alias, raw_tokens[normalized[:end].count(" ")])
+            if resolved is not None and resolved not in {normalized[start:end], "invalid_local_date"}:
+                temporal_score += end - start
     except ValueError:
         return score
-    return score + sum(
-        end - start
-        for start, end, alias in aliases
-        if alias not in {normalized[start:end], "invalid_local_date"}
-    )
+    return score + temporal_score
 
 
 def select_language(
@@ -150,8 +194,9 @@ def select_language(
     if configured != "auto":
         return LANGUAGES.get(configured)
     # Several profiles can claim shared words or dates ("5 oktober", "2-3-2026"); the one that
-    # reads more of the query wins, and the first registered one wins a tie.
-    best, best_score = None, -1
+    # reads more of the query wins. On equal evidence, a profile that recognises both the time
+    # and the description beats one that only reads one; otherwise the first registered one wins.
+    best, best_score = None, (-1, False)
     for profile in LANGUAGES.values():
         parts = []
         end = 0
@@ -162,10 +207,10 @@ def select_language(
         parts.append(query[end:])
         probe = "".join(parts)
         command_hint = profile.strip_command(command_source) != command_source
-        if profile.detect_visual(probe, command_hint) or (
-            not visual_only and profile.detect_temporal(probe)
-        ):
-            score = _evidence(profile, probe, visual_only=visual_only)
+        visual = profile.detect_visual(probe, command_hint)
+        temporal = not visual_only and profile.detect_temporal(probe)
+        if visual or temporal:
+            score = (_evidence(profile, probe, visual_only=visual_only), temporal and visual)
             if score > best_score:
                 best, best_score = profile, score
     return best or LANGUAGES.get(default)

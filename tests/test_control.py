@@ -19,7 +19,12 @@ from cryptography.hazmat.primitives import serialization
 
 from keystone.app import KeystoneRuntime
 from keystone.auth import hash_password_sync
-from keystone.config import Config
+from keystone.config import (
+    UBIQUITI_MAC_PREFIXES,
+    Config,
+    generate_unicast_mac,
+    is_ubiquiti_mac,
+)
 from keystone.control import CommandError, ControlService, DeviceStateStore
 from keystone.discovery import DISCOVERY_MCAST_GROUP, DiscoveryService, DiscoveryTarget
 from keystone.postgres import terminate_psql
@@ -1881,8 +1886,10 @@ async def test_sync_postgres_password_raises_and_redacts_when_both_paths_fail(
     assert "<redacted>" in caplog.text
 
 
-async def test_review_runtime_stop_retries_search_after_cancelled_management_cleanup():
+@pytest.mark.parametrize("with_aiport", [False, True])
+async def test_runtime_stop_closes_flv_before_management_cleanup_and_can_retry(with_aiport):
     search = SimpleNamespace(stop=AsyncMock())
+    aiport = SimpleNamespace(close_flv_sinks=AsyncMock(), stop=AsyncMock(return_value=True)) if with_aiport else None
     cleanup_entered = asyncio.Event()
 
     async def hold_cleanup():
@@ -1892,7 +1899,7 @@ async def test_review_runtime_stop_retries_search_after_cancelled_management_cle
     runtime = SimpleNamespace(
         discovery=None,
         search_db=SimpleNamespace(stop=AsyncMock()),
-        aiport=None,
+        aiport=aiport,
         control=None,
         search=search,
         worker=None,
@@ -1907,6 +1914,9 @@ async def test_review_runtime_stop_retries_search_after_cancelled_management_cle
     )
     stopped = asyncio.create_task(KeystoneRuntime.stop(runtime))  # type: ignore[arg-type]
     await asyncio.wait_for(cleanup_entered.wait(), 1)
+    if aiport is not None:
+        aiport.close_flv_sinks.assert_awaited_once()
+        aiport.stop.assert_not_awaited()
     stopped.cancel()
     with pytest.raises(asyncio.CancelledError):
         await stopped
@@ -1919,3 +1929,121 @@ async def test_review_runtime_stop_retries_search_after_cancelled_management_cle
     assert retained
     search.stop.assert_awaited_once()
     assert runtime.search is None
+    if aiport is not None:
+        assert aiport.close_flv_sinks.await_count == 2
+        aiport.stop.assert_awaited_once()
+        assert runtime.aiport is None
+
+
+def test_generate_unicast_mac_uses_ubiquiti_oui():
+    for _ in range(32):
+        mac = generate_unicast_mac()
+        assert len(mac) == 12
+        assert mac[:6] in UBIQUITI_MAC_PREFIXES
+        assert int(mac[:2], 16) & 1 == 0
+        assert is_ubiquiti_mac(mac) is True
+
+    # Protect clears the locally administered bit (0x02) before checking the OUI prefix.
+    assert is_ubiquiti_mac("96:2A:6F:11:22:33") is True
+    assert is_ubiquiti_mac("02:11:22:33:44:55") is False
+    assert is_ubiquiti_mac("not-a-mac") is False
+
+
+def test_device_state_store_migrates_unadopted_mac_and_clears_adoption_on_mac_change(tmp_path: Path):
+    # 1. Existing adopted non-Ubiquiti MAC is preserved (never silently breaks Protect < 7.4.118).
+    adopted_dir = tmp_path / "adopted"
+    adopted_dir.mkdir()
+    (adopted_dir / "device-state.json").write_text(
+        '{"mac": "021122334455", "adopted": true, "management": {"token": "tok"}}',
+        encoding="utf-8",
+    )
+    adopted_store = DeviceStateStore(adopted_dir)
+    assert adopted_store.mac == "021122334455"
+    assert adopted_store.adopted is True
+
+    # 2. Setting a different configured_mac automatically clears stale adoption state.
+    migrated = DeviceStateStore(adopted_dir, configured_mac="94:2A:6F:AA:BB:CC")
+    assert migrated.mac == "942A6FAABBCC"
+    assert migrated.adopted is False
+    assert "management" not in migrated.state
+    assert "credential" not in migrated.state
+
+    # 3. Unadopted non-Ubiquiti persisted MAC auto-upgrades to a Ubiquiti OUI on startup.
+    unadopted_dir = tmp_path / "unadopted"
+    unadopted_dir.mkdir()
+    (unadopted_dir / "device-state.json").write_text(
+        '{"mac": "FE0349112233", "adopted": false}',
+        encoding="utf-8",
+    )
+    upgraded = DeviceStateStore(unadopted_dir)
+    assert upgraded.mac != "FE0349112233"
+    assert is_ubiquiti_mac(upgraded.mac) is True
+    assert upgraded.adopted is False
+
+
+@pytest.mark.parametrize(
+    ("mac", "pinned", "expect_hint"),
+    [
+        ("FE0349112233", False, True),
+        ("FE0349112233", True, True),
+        ("942A6F112233", False, False),
+    ],
+)
+async def test_control_abnormal_1006_reports_protect_74118_hint_for_non_ubiquiti_mac(
+    tmp_path: Path,
+    mac: str,
+    pinned: bool,
+    expect_hint: bool,
+):
+    async def drop_socket(request: web.Request) -> web.StreamResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await asyncio.sleep(0.02)
+        if request.transport is not None:
+            request.transport.close()
+        return ws
+
+    async with _control_fixture(tmp_path / "with spaces", drop_socket) as (ctrl, cfg):
+        ctrl.store.state["mac"] = mac
+        ctrl.store.state["adopted"] = True
+        ctrl.store.save()
+        if pinned:
+            cfg.device.mac = mac
+        await ctrl.start()
+        await _wait_until(lambda: ctrl.last_error is not None)
+        assert "close_code=1006" in ctrl.last_error
+        if expect_hint:
+            assert "Protect 7.4.118+" in ctrl.last_error
+            assert f"keystone reset-adoption --state-dir '{cfg.state_dir}' --target aikey --yes" in ctrl.last_error
+            assert "(see https://keystone.armstr.ng/docs/troubleshooting/#protect-7-4-118-mac)" in ctrl.last_error
+            if pinned:
+                assert f"(device.mac={mac})" in ctrl.last_error
+                assert "update device.mac to a Ubiquiti OUI MAC" in ctrl.last_error
+            else:
+                assert f"(MAC={mac}); stop Keystone" in ctrl.last_error
+        else:
+            assert "Protect 7.4.118+" not in ctrl.last_error
+
+
+async def test_animal_summary_needs_live_camera_permission(tmp_path):
+    cfg = Config(state_dir=tmp_path)
+    cfg.vision.provider = "disabled"
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["adopted"] = True
+    ctrl = ControlService(
+        cfg, store, client_ssl_context=None, expected_fingerprint="0" * 64,
+        job_handler=AsyncMock(), queue_status=dict,
+    )
+    ctrl.connected = True
+    assert not ctrl.allows_animal_summary(None)
+    await ctrl._dispatch_command("recognizeKeyFrames", {"camera": "cam1", "postVLM": True})
+    assert not ctrl.allows_animal_summary("cam1")
+    await ctrl._dispatch_command("changeAiInferAgentSettings", {"enableRAM": True})
+    assert ctrl.allows_animal_summary(None) and ctrl.allows_animal_summary("cam1")
+    assert not ctrl.get_info()["featureFlags"]["supportAiSummary"]["enabled"]
+    assert not ctrl.allows_animal_summary("cam2")
+    cfg.vision.allowed_cameras = ["cam2"]
+    assert not ctrl.allows_animal_summary(None)
+    cfg.vision.allowed_cameras.clear()
+    await ctrl._dispatch_command("recognizeKeyFrames", {"camera": "cam1", "postVLM": False})
+    assert not ctrl.allows_animal_summary("cam1")

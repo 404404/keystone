@@ -220,6 +220,8 @@ COPY pyproject.toml LICENSE NOTICE README.md config.example.yaml ./
 COPY src/ ./src/
 COPY scripts/onvif_profile_verify.py scripts/rtsp_safety_smoke.py scripts/profile_browser_fixture.py ./scripts/
 COPY --from=dashboard-build /build/src/keystone/ui/ ./src/keystone/ui/
+COPY packages/keystone-perception/NOTICE ./packages/keystone-perception/
+COPY packages/keystone-perception/src/ ./packages/keystone-perception/src/
 COPY docker/init-protect-db.sql docker/aio-entrypoint.sh ./docker/
 
 RUN pip install --no-cache-dir ".[mqtt]"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import logging
+import os
 from typing import Any
 
 from aiohttp import web
@@ -17,7 +18,9 @@ from .control import ControlService, DeviceStateStore, join_cancelled_task
 from .discovery import DiscoveryService, DiscoveryTarget
 from .embedder import Embedder, create_embedder
 from .enhancer import FaceEnhancer
+from .event_clips import EventClips
 from .face import FaceRecognizer
+from .frame_cache import EventFrameCache
 from .history import HistoryStore
 from .lpr import LicensePlateRecognizer
 from .notifier import EventNotifier
@@ -66,6 +69,9 @@ class KeystoneRuntime:
             DeviceStateStore(self.config.state_dir, self.config.device.mac) if ai_key else None
         )
         self.history = HistoryStore(self.config.state_dir / "activity.sqlite3")
+        token = os.environ.get("KEYSTONE_EVENT_CLIP_TOKEN", "").strip()
+        self.event_clips = EventClips(token, self.config.ffmpeg_path) if self.config.web.enabled else None
+        self.frame_cache = EventFrameCache() if self.config.web.enabled else None
         self.vocab = RamTagVocabulary()
         self.vision: VisionClient | None = (
             vision
@@ -97,7 +103,9 @@ class KeystoneRuntime:
             else None
         )
         self.stt: Transcriber | None = (
-            (stt or create_transcriber(self.config.stt, acceleration=accel))
+            (stt or create_transcriber(
+                self.config.stt, acceleration=accel, vad_model_dir=self.config.aiport.audio_vad_model_dir,
+            ))
             if ai_key and self.config.stt.enabled
             else None
         )
@@ -158,6 +166,7 @@ class KeystoneRuntime:
         emb_enabled = ai_key and self.config.embeddings.enabled and self.embedder is not None
         protect_ai = self.control.protect_ai_settings if self.control else {}
         inference = inference_health()
+        animals = self.worker.animal_reid if self.worker else None
         return {
             "app": APP_NAME,
             "version": APP_VERSION,
@@ -194,6 +203,8 @@ class KeystoneRuntime:
             },
             "searchDb": self.search_db.status(),
             "aiport": self.aiport.status() if self.aiport else {"enabled": False},
+            "animalReview": animals is not None,
+            "animalReid": animals.status() if animals else {"enabled": False},
             "worker": self.worker.status() if self.worker else {},
             "vision": {
                 "provider": self.config.vision.provider if ai_key else "disabled",
@@ -314,6 +325,7 @@ class KeystoneRuntime:
         worker = self.worker.status() if self.worker else {}
         return {
             **self.lpr.status(),
+            **worker.get("lprReader", {"reader": "local"}),
             "aiKeyEvents": worker.get("lprEvents", 0),
             "aiKeyPlates": worker.get("lprPlates", 0),
             "aiKeyUploads": worker.get("lprUploads", 0),
@@ -467,6 +479,8 @@ class KeystoneRuntime:
                 stt=self.stt,
                 lpr=self.lpr,
                 history=self.history,
+                frame_cache=self.frame_cache,
+                event_clips=self.event_clips,
                 on_indexed_delivery=(
                     self.search_db.record_indexed_delivery if self.search_db.monitored else None
                 ),
@@ -504,6 +518,13 @@ class KeystoneRuntime:
                 on_reset=_on_reset,
                 on_reset_notify=_on_reset_notify,
             )
+
+            if self.worker.animal_reid is not None:
+                self.worker.animal_reid.protect_allowed = self.control.allows_animal_summary
+                try:
+                    await asyncio.to_thread(self.worker.animal_reid.store.initialize)
+                except Exception:
+                    LOG.warning("Animal integration settings unavailable, keeping publication off")
 
             # 1. Start HTTPS management API (/api/info, /api/adopt)
             mgmt_app = self.control.create_mgmt_app()
@@ -586,6 +607,9 @@ class KeystoneRuntime:
                 ),
                 management_password=self.config.web.management_password,
                 management_trusted_proxies=self.config.web.management_trusted_proxies,
+                animal_shadow=self.worker.animal_reid if self.worker else None,
+                frame_cache=self.frame_cache,
+                event_clips=self.event_clips,
             )
             self._web_runner = web.AppRunner(ui_app, access_log=None)
             await self._web_runner.setup()
@@ -711,6 +735,9 @@ class KeystoneRuntime:
         self._stopping = True
         if self.control is not None:
             self.control.on_adopted = None
+        close_flv_sinks = getattr(self.aiport, "close_flv_sinks", None)
+        if close_flv_sinks is not None:
+            await close_flv_sinks()
         if self._mgmt_runner is not None:
             await self._mgmt_runner.cleanup()
             self._mgmt_runner = None

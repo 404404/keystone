@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react"
 
+import { Animals } from "@/components/animals"
 import { Activity } from "@/components/activity"
 import { Cameras } from "@/components/cameras"
 import type { ProfileUpdate } from "@/components/cameras"
@@ -14,6 +15,7 @@ import { useActivityHistory } from "@/hooks/use-activity-history"
 import { useKeystoneData } from "@/hooks/use-keystone-data"
 import { useProfileOperations } from "@/hooks/use-profile-operations"
 import { useNow, useTheme } from "@/hooks/use-theme"
+import { animalCameras, type AnimalSummary } from "@/lib/animals"
 import type { FeedItem, ServiceId } from "@/lib/derive"
 import { deriveCameras, deriveServices, detectAcceleration, mergeFeed, overallHealth } from "@/lib/derive"
 import { useI18n } from "@/lib/i18n"
@@ -32,7 +34,12 @@ export default function App() {
   const localHistory = Boolean(data.demo) || data.connection === "snapshot"
   const historyTime = data.connection === "snapshot" ? now : data.lastUpdated ?? now
   const history = useActivityHistory(localHistory, feed, status.cameras, historyTime, data.live, data.refresh)
-  const services = useMemo(() => deriveServices(status, events, feed), [status, events, feed])
+  const showAnimals = status.animalReview && !localHistory
+  const [animals, setAnimals] = useState<AnimalSummary | null>()
+  const services = useMemo(
+    () => deriveServices(status, events, feed, showAnimals ? animals : undefined),
+    [status, events, feed, showAnimals, animals],
+  )
   const cameras = useMemo(() => deriveCameras(status), [status])
   const health = useMemo(() => overallHealth(services), [services])
   const accel = useMemo(() => detectAcceleration(status), [status])
@@ -226,6 +233,7 @@ export default function App() {
           sections={[
             { id: "services", label: t("Services"), tone: health.tone === "ok" ? undefined : health.tone },
             { id: "cameras", label: t("Cameras") },
+            ...(showAnimals ? [{ id: "animals", label: t("Animals") }] : []),
             { id: "settings", label: t("Settings") },
             { id: "activity", label: t("Activity"), count: history.counts?.all },
           ]}
@@ -260,6 +268,7 @@ export default function App() {
             updateDefaults={data.connection === "live" && managementAuthenticated ? updateAnalysisDefaults : undefined}
             authenticated={managementAuthenticated}
           />
+          {showAnimals && <Animals onSummary={setAnimals} cameras={animalCameras(status.cameras, cameras, feed)} refreshAt={data.lastUpdated} />}
           <Activity
             history={history}
             now={now}

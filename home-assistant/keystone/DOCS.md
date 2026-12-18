@@ -28,7 +28,7 @@ Cross-VLAN adoption, `keystone` CLI commands and advanced `/data/config.yaml` ed
 
 To check Keystone's status, select **Open Web UI** on the app's **Info** tab, or turn on **Show in sidebar** there. The dashboard opens inside Home Assistant through Ingress, so it uses your Home Assistant login and also works remotely. It is not published on a LAN port, so `http://<host-ip>:8088` does not open it.
 
-If you use Home Assistant Container, run Keystone separately using [Docker Compose](https://github.com/seeARMS/keystone#docker-compose).
+If you use Home Assistant Container, run Keystone separately using [Docker Compose](https://keystone.armstr.ng/docs/install/docker/).
 
 ## Configuration
 
@@ -37,7 +37,8 @@ If you use Home Assistant Container, run Keystone separately using [Docker Compo
 | `controller_ip` | Required. Enter Protect's IPv4 address, for example `192.0.2.10`. |
 | `trusted_peers` | Optional. Comma-separated extra IP addresses or CIDRs allowed to adopt Keystone and query its PostgreSQL search database (for example a UniFi gateway's IP on Home Assistant's VLAN, `198.51.100.1`). Leave blank if Protect connects directly from `controller_ip`. |
 | `memory_profile` | `balanced` (default) uses `int8` search models. `full` uses full-precision search models, which need about 1.5 GB more RAM; consider it on x86 hosts with spare memory. `lite` uses a smaller AI Port detector and lower analysis resolution to reduce memory and CPU use, with a possible drop in detection accuracy. It also unloads the search text model after five idle minutes. |
-| `embeddings_model` | `openai-vit-l-14` (default) keeps existing Keystone search vectors compatible. Choose `laion-vit-l-14` for a Built-in AI Controller. It uses `fp32` with every memory profile. Switching models changes which vectors match new queries. See [Find Anything with a Built-in AI Controller](https://github.com/seeARMS/keystone#find-anything-with-a-built-in-ai-controller). |
+| `embeddings_model` | `openai-vit-l-14` (default) keeps existing Keystone search vectors compatible. Choose `laion-vit-l-14` for a Built-in AI Controller. It uses `fp32` with every memory profile. Switching models changes which vectors match new queries. See [Find Anything with a Built-in AI Controller](https://keystone.armstr.ng/docs/features/find-anything/#built-in-ai-controller). |
+| `acceleration` | Optional. Leave unset to use `/data/config.yaml` (`auto` by default). `auto` uses an available Intel GPU for models (OpenVINO) and an Intel or AMD GPU for AI Port video (VA-API), falling back to CPU when unavailable. `cpu` forces all AI models onto the CPU while still allowing VA-API video decode. `disabled` turns off GPU acceleration for both models and video. |
 | `vision_provider` | Defaults to `ollama`. Other choices are `openai-compatible`, `openai`, `anthropic`, `openvino`, and `disabled`. `openvino` runs a built-in caption model inside Keystone (amd64 only; Intel GPU when present, otherwise CPU) and needs no endpoint or key. |
 | `vision_base_url` | Required for Ollama or a compatible server when using descriptions. For Ollama, use its server URL, for example `http://192.0.2.20:11434`. For an OpenAI-compatible server, use its API base, for example `http://192.0.2.20:1234/v1`. Hosted OpenAI and Anthropic use their public endpoints when this is blank. |
 | `vision_model` | A vision-capable model served by the endpoint. Ollama defaults to `qwen3.5:9b`. Enter the exact model ID for other providers when enabling descriptions. With `openvino`, choose `qwen3-vl-2b` (1.8 GB), `qwen3-vl-4b` (3.1 GB, default) or `qwen3-vl-8b` (5.5 GB); the model downloads once on first use and is kept in the app's data folder. |
@@ -45,9 +46,9 @@ If you use Home Assistant Container, run Keystone separately using [Docker Compo
 
 Except with `openvino`, run or host the vision model separately and ensure its endpoint is reachable from Home Assistant OS. After saving a vision configuration and restarting Keystone, enable **AI Summary** in **Protect → Settings → Intelligence** (on Protect 7.4+, toggle **Basic Understanding** **Off → On** and click **Apply Changes**, or turn on the **AI Summary** icon under **Selected Only**). Open an event and click the **NeXT AI Summary** icon in the player toolbar to view saved descriptions. Search remains local regardless of which vision provider you choose. Event descriptions send selected frames to the configured vision endpoint.
 
-Protect gives an on-demand AI Summary 15 seconds, while automatic event descriptions get 120 seconds. If AI Summary times out but descriptions work, use a faster vision model; see the on-demand AI Summary time limit under [Event descriptions](https://github.com/seeARMS/keystone#event-descriptions-ollama-lm-studio-omlx-openai-anthropic).
+Protect gives an on-demand AI Summary 15 seconds, while automatic event descriptions get 120 seconds. If AI Summary times out but descriptions work, use a faster vision model; see the [AI Summary time limit](https://keystone.armstr.ng/docs/features/event-descriptions/#ai-summary-time-limit).
 
-Settings not shown on the **Configuration** tab — such as `vision.caption_object_types` (limit automatic descriptions by detected object type) or `vision.allowed_cameras` (limit which cameras generate descriptions and on-demand AI Summaries) — can be set in `/data/config.yaml`. See [Advanced settings](#advanced-settings) and [Event descriptions](https://github.com/seeARMS/keystone#event-descriptions-ollama-lm-studio-omlx-openai-anthropic).
+Settings not shown on the **Configuration** tab — such as `vision.caption_object_types` (limit automatic descriptions by detected object type) or `vision.allowed_cameras` (limit which cameras generate descriptions and on-demand AI Summaries) — can be set in `/data/config.yaml`. See [Advanced settings](#advanced-settings) and [Event descriptions](https://keystone.armstr.ng/docs/features/event-descriptions/#object-types-and-cameras).
 
 ### Feature switches
 
@@ -69,9 +70,9 @@ Find Anything only finds events that Keystone has indexed. To also index events 
 
 The app can use the Home Assistant OS host's GPU without any configuration. On `amd64`, it builds from Keystone's Intel image. With an Intel GPU such as an N100, Keystone runs supported models with OpenVINO and decodes AI Port video with VA-API. With an AMD GPU, Keystone decodes AI Port video with VA-API and runs the models on the CPU. On `aarch64`, and on hosts without a GPU, everything runs on the CPU.
 
-If Home Assistant OS runs in a virtual machine, pass the host's GPU through to the VM so Keystone can use it. Without a GPU, AI Port analysis can fall behind live video. The dashboard's **Virtual AI Port** card then names the cameras whose detections reach Protect late. Set **Memory profile** to `lite` to use the lighter AI Port detector.
+If Home Assistant OS runs in a virtual machine, pass the host's GPU through to the VM so Keystone can use it. When AI Port inference falls behind, Keystone skips superseded frames to stay close to live video. It backdates detections to account for decoder lag on both relay-fed and direct RTSP streams, including H.265, and restarts decoders that still fall too far behind. The dashboard's **Virtual AI Port** card warns about lag and skipped frames. Set **Memory profile** to `lite` to use `yolox_tiny` at 640 pixels wide and disable the separate 1920-pixel snapshot output (`aiport.snapshot_max_width: 0`).
 
-To check what Keystone uses, open the dashboard and select the badge at the top right, for example **CPU** or **OpenVINO · GPU**. It lists the detected hardware, the provider for each model and the video decode backend. After an update that turns on the GPU, the first start can take longer while OpenVINO compiles the models. Keystone keeps the compiled models in the app's data for later starts.
+To check what Keystone uses, open the dashboard and select the badge at the top right, for example **CPU** or **OpenVINO · GPU**. It lists the detected hardware, the provider for each model and the video decode backend. After an update that turns on the GPU, the first start can take longer while OpenVINO compiles the models. Keystone keeps the compiled models in the app's data for later starts. To force models onto the CPU without editing `/data/config.yaml`, enable **Show unused optional configuration options** on the **Configuration** tab, set **Hardware acceleration** (`acceleration`) to `cpu` (keeps VA-API video decode) or `disabled` (turns off both GPU inference and VA-API video decode/transcode), select **Save**, and restart the app.
 
 **Face Recognition model terms.** Keystone downloads pretrained InsightFace weights at runtime. The weights are licensed for non-commercial research only. If your use falls outside those terms, turn off **Face Recognition** before starting the app or obtain the appropriate rights. [InsightFace model license](https://github.com/deepinsight/insightface#license)
 
@@ -98,7 +99,7 @@ To edit `/data/config.yaml` on Home Assistant OS:
 
 ## Host ports and troubleshooting
 
-The app shares the Home Assistant OS host's network so Protect can discover it by LAN broadcast and connect back at the same IP. Home Assistant Core and other apps share these host ports. Free any conflicting port or run Keystone on a dedicated LAN IP using a [separate deployment](https://github.com/seeARMS/keystone#kubernetes--dedicated-ip-deployments).
+The app shares the Home Assistant OS host's network so Protect can discover it by LAN broadcast and connect back at the same IP. Home Assistant Core and other apps share these host ports. Free any conflicting port or run Keystone on a dedicated LAN IP using a [separate deployment](https://keystone.armstr.ng/docs/networking/kubernetes-and-dedicated-ips/).
 
 | Direction | Port | Purpose |
 | --- | --- | --- |

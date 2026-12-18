@@ -27,7 +27,8 @@ _TR2_NS = "http://www.onvif.org/ver20/media/wsdl"
 _TT_NS = "http://www.onvif.org/ver10/schema"
 
 _SUBSTREAM_PREFERRED_MAX_WIDTH = 1280
-_DEFAULT_ONVIF_HTTP_PORTS = (80, 8000, 8080)
+# 2020 is where TP-Link Tapo cameras serve ONVIF.
+_DEFAULT_ONVIF_HTTP_PORTS = (80, 8000, 8080, 2020)
 _DEFAULT_ONVIF_HTTPS_PORTS = (443, 8443)
 _MAX_SOAP_RESPONSE_BYTES = 512 * 1024
 _MAX_ONVIF_PROFILES = 24

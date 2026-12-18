@@ -17,6 +17,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  homebrew-qualification:
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      source_sha: ${{ github.sha }}
+    permissions:
+      contents: read
+
   full-ci:
     uses: ./.github/workflows/ci.yml
     with:

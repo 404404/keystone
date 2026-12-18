@@ -27,7 +27,7 @@ BALANCED_MEMORY_ENV = {
     "KEYSTONE_EMBEDDINGS_QUANTIZATION": "int8",
     "KEYSTONE_EMBEDDINGS_THREADS": "2",
 }
-# The README's "Tuning for 2-4 GB hosts" profiles.
+# The "Tuning for 2–4 GB hosts" profiles: https://keystone.armstr.ng/docs/hardware/sizing/#low-memory-tuning
 MEMORY_PROFILE_ENV = {
     "full": BALANCED_MEMORY_ENV | {"KEYSTONE_EMBEDDINGS_QUANTIZATION": "fp32"},
     "balanced": BALANCED_MEMORY_ENV,
@@ -36,7 +36,21 @@ MEMORY_PROFILE_ENV = {
         "KEYSTONE_EMBEDDINGS_LAZY_TEXT_MODEL": "true",
         "KEYSTONE_EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS": "300",
         "KEYSTONE_AIPORT_ANALYZE_MAX_WIDTH": "640",
+        "KEYSTONE_AIPORT_SNAPSHOT_MAX_WIDTH": "0",
         "KEYSTONE_AIPORT_DETECTOR_VARIANT": "yolox_tiny",
+    },
+}
+ACCELERATION_ENV = {
+    "auto": {
+        "KEYSTONE_ACCEL_ENABLED": "true",
+        "KEYSTONE_ACCEL_PROVIDER": "auto",
+    },
+    "cpu": {
+        "KEYSTONE_ACCEL_ENABLED": "true",
+        "KEYSTONE_ACCEL_PROVIDER": "cpu",
+    },
+    "disabled": {
+        "KEYSTONE_ACCEL_ENABLED": "false",
     },
 }
 FEATURE_ENV = {
@@ -107,10 +121,17 @@ def app_environment(options: dict[str, str | bool | None]) -> dict[str, str]:
     if profile_env is None:
         raise ValueError("Set memory_profile to full, balanced, or lite.")
 
+    accel_env: dict[str, str] = {}
+    if acceleration := option("acceleration"):
+        mapped = ACCELERATION_ENV.get(acceleration)
+        if mapped is None:
+            raise ValueError("Set acceleration to auto, cpu, or disabled.")
+        accel_env = mapped
+
     env = {variable: str(options.get(name, True)).lower() for name, variable in FEATURE_ENV.items()}
     # Off by default, as in standalone installs: the first backfill can take hours.
     env["KEYSTONE_EMBEDDINGS_RETROACTIVE"] = str(options.get("backfill_older_events", False)).lower()
-    env |= INGRESS_ENV | profile_env
+    env |= INGRESS_ENV | profile_env | accel_env
     embeddings_model = option("embeddings_model") or "openai-vit-l-14"
     env["KEYSTONE_EMBEDDINGS_MODEL"] = embeddings_model
     if embeddings_model == "laion-vit-l-14":

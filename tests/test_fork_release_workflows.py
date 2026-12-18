@@ -14,6 +14,22 @@ def workflow(name):
     return yaml.load((WORKFLOWS / name).read_text(), Loader=yaml.BaseLoader)
 
 
+def test_full_release_requires_macos_and_homebrew_but_preview_stays_fast():
+    ci = workflow("ci.yml")
+    full = workflow("ci-push.yml")
+    preview = workflow("ci-push-v2.yml")
+    brew = workflow("homebrew.yml")
+    assert full["jobs"]["full-ci"]["with"]["linux_amd64_preview"] == "false"
+    assert preview["jobs"]["full-ci"]["with"]["linux_amd64_preview"] == "true"
+    assert "macos-test" in ci["jobs"]["aio-image-qualification"]["needs"]
+    assert "needs.macos-test.result == 'success'" in ci["jobs"]["aio-image-qualification"]["if"]
+    assert full["jobs"]["homebrew-qualification"]["uses"] == "./.github/workflows/homebrew.yml"
+    assert "workflow_call" in brew["on"]
+    assert set(brew["jobs"]) == {"generate", "smoke-test"}
+    assert brew["jobs"]["smoke-test"]["needs"] == "generate"
+    assert "HOMEBREW_TAP_TOKEN" not in (WORKFLOWS / "homebrew.yml").read_text()
+
+
 def test_release_listens_to_full_main_ci_and_fork_only():
     ci = workflow("ci-push.yml")
     release = workflow("release.yml")

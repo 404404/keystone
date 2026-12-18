@@ -856,3 +856,46 @@ def test_review_unmarked_profile_aliases_keep_existing_clock_and_date_behavior()
     assert (clock["startTime"], clock["endTime"]) == (
         ms("2026-12-03 19:55"), ms("2026-12-03 20:05")
     )
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("красная машина вчера", LANGUAGES["ru"]),
+        ("человек в синей куртке сегодня утром", LANGUAGES["ru"]),
+        ("red car вчера вечером", LANGUAGES["ru"]),
+        ("кошка 03.12.2026", LANGUAGES["ru"]),
+        ("red car yesterday", None),
+        ("white van A123BC77", None),
+        ("white van А123ВС77", None),
+        ("white van А123BC77", None),
+        ("white van A123ВС77", None),
+        ("white van А 123 BC 77", None),
+        ("autos avond", DUTCH),
+        ("Hunde avond", DUTCH),
+    ],
+)
+def test_auto_selection_russian(query, expected):
+    assert select_language(query, "auto", "en", ()) is expected
+
+
+@pytest.mark.parametrize(
+    ("query", "visual", "start", "end"),
+    [
+        ("красная машина вчера", "red car", "12-02 00:00", "12-03 00:00"),
+        ("red car вчера вечером", "red car", "12-02 18:00", "12-03 00:00"),
+        ("кошка 03.12.2026", "cat", "12-03 00:00", "12-04 00:00"),
+        ("autos avond", "cars", "12-03 18:00", "12-04 00:00"),
+        ("Hunde avond", "dogs", "12-03 18:00", "12-04 00:00"),
+    ],
+)
+async def test_auto_search_russian_pipeline(monkeypatch, query, visual, start, end):
+    monkeypatch.setattr("keystone.search.time.time", lambda: NOW / 1000)
+    config = Config()
+    config.search.language = "auto"
+    config.search.translation.enabled = True
+    svc, embed = service(config)
+
+    result = await svc._handle_nl_parse({"querySentence": query})
+    assert (result["startTime"], result["endTime"]) == (ms(f"2026-{start}"), ms(f"2026-{end}"))
+    embed.embed_text.assert_awaited_once_with(visual)
