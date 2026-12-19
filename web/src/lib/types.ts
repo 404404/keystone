@@ -447,6 +447,19 @@ export interface AnalysisStreamStatus {
   configuredAnalysisFps?: number | null
   configuredInferenceMode?: "adaptive" | "fixed" | null
   effectiveInferenceMode?: "adaptive" | "fixed"
+  inferenceScheduler?: {
+    decisions: Record<string, number>
+    work: Record<string, number>
+    trackerFilters: Record<string, number> | null
+    capacity: number
+    active: number
+    waiting: number
+    peakActive: number
+    waitP50Ms: number | null
+    waitP95Ms: number | null
+    executionP50Ms: number | null
+    executionP95Ms: number | null
+  }
   configuredAnalysisMaxWidth?: number | null
   configuredSnapshotMaxWidth?: number | null
   effectiveSnapshotMaxWidth?: number | null

@@ -578,6 +578,10 @@ class PairedCameraState:
     )
     analysis_inference_runs: int = 0
     analysis_inference_failures: int = 0
+    inference_schedule_counts: Counter[str] = field(default_factory=Counter)
+    inference_work_counts: Counter[str] = field(default_factory=Counter)
+    inference_gate_waits: deque[tuple[float, float]] = field(default_factory=lambda: deque(maxlen=512))
+    inference_execution_times: deque[tuple[float, float]] = field(default_factory=lambda: deque(maxlen=512))
     analysis_inference_last_ms: float | None = None
     package_inference_times: deque[tuple[float, float]] = field(
         default_factory=lambda: deque(maxlen=512), repr=False
@@ -1419,7 +1423,8 @@ class AiPortService:
             confidence_threshold=config.aiport.confidence_threshold,
             acceleration=config.acceleration,
         )
-        self._basic_inference_gate = FairInferenceGate(min(4, config.aiport.detector_threads))
+        slots = config.aiport.inference_concurrency or min(4, config.aiport.detector_threads)
+        self._basic_inference_gate = FairInferenceGate(slots)
         self.snapshots = SnapshotRingBuffer(max_items=256)
         # Lazy: each audio model is only fetched/loaded when a camera actually enables it.
         self.audio_vad = audio_vad or SileroVadDetector(
@@ -6387,6 +6392,19 @@ class AiPortService:
             "inferenceFpsObserved": inference_fps,
             "inferenceCount": cam.analysis_inference_runs,
             "inferenceFailures": cam.analysis_inference_failures,
+            "inferenceScheduler": {
+                "decisions": dict(cam.inference_schedule_counts),
+                "work": dict(cam.inference_work_counts),
+                "capacity": self._basic_inference_gate.capacity,
+                "active": self._basic_inference_gate.active,
+                "waiting": self._basic_inference_gate.waiting,
+                "peakActive": self._basic_inference_gate.peak_active,
+                "trackerFilters": dict(cam.tracker.filter_counts) if cam.tracker else None,
+                "waitP50Ms": self._duration_percentile(cam.inference_gate_waits, now, 0.50),
+                "waitP95Ms": self._duration_percentile(cam.inference_gate_waits, now, 0.95),
+                "executionP50Ms": self._duration_percentile(cam.inference_execution_times, now, 0.50),
+                "executionP95Ms": self._duration_percentile(cam.inference_execution_times, now, 0.95),
+            },
             "inferenceLastMs": cam.analysis_inference_last_ms,
             "inferenceP50Ms": inference_percentile(0.50),
             "inferenceP95Ms": inference_percentile(0.95),
@@ -8069,11 +8087,27 @@ class AiPortService:
     ) -> list[Detection]:
         started = time.monotonic()
         threshold = self._camera_confidence_threshold(cam.device_id)
+        cam.inference_work_counts["requested"] += 1
+
+        async def infer() -> list[Detection]:
+            began = time.monotonic()
+            cam.inference_work_counts["executed"] += 1
+            cam.inference_gate_waits.append((began, (began - started) * 1000))
+            try:
+                result = await self.detector.detect(frame, confidence_threshold=threshold)
+            except Exception:
+                cam.inference_work_counts["failed"] += 1
+                raise
+            else:
+                cam.inference_work_counts["completed"] += 1
+                return result
+            finally:
+                ended = time.monotonic()
+                cam.inference_execution_times.append((ended, (ended - began) * 1000))
+
         try:
             async with self._reader_operation(cam, "yolox"):
-                detections = await self._basic_inference_gate.run(
-                    cam.device_id, lambda: self.detector.detect(frame, confidence_threshold=threshold),
-                )
+                detections = await self._basic_inference_gate.run(cam.device_id, infer)
         except Exception:
             cam.analysis_inference_failures += 1
             raise
@@ -8687,6 +8721,7 @@ class AiPortService:
                                 cam.package_state and cam.package_state.person_present
                             ),
                         ):
+                            cam.inference_schedule_counts["skip_camera_idle"] += 1
                             # An admitted safety scan must update the tracker
                             # with its detections exactly once. An empty update
                             # here can expire the track before that scan runs.
@@ -8713,6 +8748,7 @@ class AiPortService:
                     has_motion = motion_gate.has_motion(frame_bytes) or cam.tracker.camera_motion is True
                     last_idle_ref = None
                     if inference_needed and not baseline_seeded and cam.tracker.camera_motion is not True and not motion_clock_changed:
+                        cam.inference_schedule_counts["baseline"] += 1
                         last_forced_infer = now_mono
                         with self._live_detection():
                             dets = await self._detect_objects(cam, frame_bytes, now_mono, animal_decisions)
@@ -8770,6 +8806,14 @@ class AiPortService:
                         forced=now_mono - last_forced_infer >= FORCED_INFERENCE_INTERVAL_S,
                     ) if inference_needed else ""
                     should_infer = bool(trigger)
+                    if trigger:
+                        cam.inference_schedule_counts[trigger] += 1
+                    else:
+                        reason = (
+                            "skip_disabled" if not inference_needed else
+                            "skip_scene_transition" if motion_gate.scene_transition else "skip_no_trigger"
+                        )
+                        cam.inference_schedule_counts[reason] += 1
                     quiet_ref_due = (
                         "animal" in crop_types and self.animal_spotter.enabled
                         and not motion_gate.scene_transition

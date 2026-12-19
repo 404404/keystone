@@ -558,6 +558,7 @@ class AiPortConfig:
     detector_threads: int = 2
     detect_fps: float = 1.0
     inference_mode: str = "adaptive"  # "adaptive" | "fixed"
+    inference_concurrency: int | None = None  # None preserves the existing thread-derived limit
     camera_clock: str = ""  # Experimental: ALL or one Protect camera device ID
     camera_motion_events: str = "off"
     onvif_motion_sources: dict[str, OnvifMotionSource] = field(default_factory=dict)
@@ -722,6 +723,9 @@ class Config:
         self.validate_controller()
         if self.aiport.inference_mode not in {"adaptive", "fixed"}:
             raise ValueError("aiport.inference_mode must be adaptive or fixed")
+        slots = self.aiport.inference_concurrency
+        if slots is not None and (isinstance(slots, bool) or not isinstance(slots, int) or not 1 <= slots <= 4):
+            raise ValueError("aiport.inference_concurrency must be between 1 and 4")
         self.validate_web()
         self.validate_acceleration()
         self.validate_vision()
@@ -1571,6 +1575,7 @@ def load_config(
         ("AIPORT_THUMBNAIL_PRIORITY", cfg.aiport, "thumbnail_priority", _as_str_list),
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
         ("AIPORT_INFERENCE_MODE", cfg.aiport, "inference_mode", str),
+        ("AIPORT_INFERENCE_CONCURRENCY", cfg.aiport, "inference_concurrency", int),
         ("AIPORT_CAMERA_CLOCK", cfg.aiport, "camera_clock", str),
         ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),
         ("AIPORT_SNAPSHOT_MAX_WIDTH", cfg.aiport, "snapshot_max_width", int),

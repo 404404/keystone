@@ -24,6 +24,16 @@ def _frame(color):
     return buf.getvalue()
 
 
+def test_tracker_reports_filter_reasons_without_changing_events():
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), zones=[])
+    det = Detection("person", 0.95, (0, 0, 500, 500), (0, 0, 0.5, 0.5))
+    assert tracker.update([det], b"", wall_ms=1000, stream_ms=1000) == []
+    assert tracker.filter_counts == {"outside_zone": 1}
+    tracker.zones = None
+    assert tracker.update([det], b"", wall_ms=2000, stream_ms=2000, box_motion_fn=lambda _: False) == []
+    assert tracker.filter_counts["no_local_motion"] == 1
+
+
 @pytest.mark.parametrize("kind", ["person", "vehicle", "animal"])
 def test_event_color_tracks_best_snapshot(kind):
     tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer())

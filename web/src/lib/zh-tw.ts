@@ -1,5 +1,7 @@
 /** Traditional Chinese translations for the Dashboard's user-facing copy. */
 export const zhTW: Record<string, string> = {
+  "Inference scheduler": "推論排程",
+  "Model execution P50/P95": "模型執行 P50/P95",
   "Inference policy": "推論策略",
   "Adaptive inference": "自適應推論",
   "Fixed-rate inference": "固定頻率推論",

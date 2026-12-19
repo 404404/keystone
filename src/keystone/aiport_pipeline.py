@@ -21,7 +21,11 @@ class FairInferenceGate:
     """
 
     def __init__(self, slots: int) -> None:
-        self._slots = asyncio.Semaphore(max(1, slots))
+        self.capacity = max(1, slots)
+        self._slots = asyncio.Semaphore(self.capacity)
+        self.active = 0
+        self.waiting = 0
+        self.peak_active = 0
         self._camera_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._tasks: set[asyncio.Task] = set()
 
@@ -31,18 +35,27 @@ class FairInferenceGate:
             lock = asyncio.Lock()
             self._camera_locks[camera_id] = lock
         started = False
+        self.waiting += 1
 
         async def execute() -> T:
             nonlocal started
             async with lock, self._slots:
                 started = True
-                return await operation()
+                self.waiting -= 1
+                self.active += 1
+                self.peak_active = max(self.peak_active, self.active)
+                try:
+                    return await operation()
+                finally:
+                    self.active -= 1
 
         task = asyncio.create_task(execute())
         self._tasks.add(task)
 
         def finish(done: asyncio.Task) -> None:
             self._tasks.discard(done)
+            if not started:
+                self.waiting -= 1
             if not done.cancelled():
                 done.exception()  # Retrieve errors even if the caller was cancelled.
 

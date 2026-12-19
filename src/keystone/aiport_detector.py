@@ -8,7 +8,7 @@ import logging
 import math
 import time
 import urllib.request
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -1405,6 +1405,7 @@ class SmartDetectTracker:
     frame_aspect: float = field(default=16 / 9, kw_only=True)  # frame width / height
     thumbnail_priority: Sequence[str] = field(default=DEFAULT_THUMBNAIL_PRIORITY, kw_only=True)
     camera_motion: bool | None = field(default=None, init=False)
+    filter_counts: Counter[str] = field(default_factory=Counter, init=False, repr=False)
     _camera_interval: _CameraMotionInterval | None = field(default=None, init=False)
     _last_camera_edge_ms: int | None = field(default=None, init=False)
     _camera_epoch_floor: tuple[int, int] | None = field(default=None, init=False)
@@ -2245,6 +2246,12 @@ class SmartDetectTracker:
             zids = self._matching_zones(d)
             if zids or self._line_or_loiter_eligible(d):
                 filtered.append((d, zids))
+            else:
+                reason = (
+                    "category_disabled" if d.object_type not in self.allowed_types
+                    else "excluded" if self._excluded(d) else "outside_zone"
+                )
+                self.filter_counts[reason] += 1
         matched_tids: set[int] = set()
         best_updated: set[int] = set()
         matches = self._associate(filtered, motion_ms)
@@ -2352,10 +2359,12 @@ class SmartDetectTracker:
                     if not has_motion and not (
                         was_from_crop and det.from_crop and not det.clip_verified and has_fg
                     ):
+                        self.filter_counts["no_local_motion"] += 1
                         del self._tracks[best_tid]
                         continue
                     clear_move = not resize_only and (iou_anchor < 0.65 or shift_anchor >= self.wake_shift)
                     if not has_fg and not clear_move:
+                        self.filter_counts["no_foreground"] += 1
                         # Interior still matches the static background and the box has not
                         # translated (e.g. spiderweb, foliage, or codec glitch over a fixed patch).
                         tr.hits = 0
@@ -2374,6 +2383,8 @@ class SmartDetectTracker:
                             or det.confidence >= self.instant_confirm_conf
                         ):
                             tr.confirmed = True
+                        else:
+                            self.filter_counts["awaiting_confirmation"] += 1
 
                 if moved and not anchor_locked:
                     tr.anchor_box_norm = det.box_norm
@@ -2408,6 +2419,7 @@ class SmartDetectTracker:
                     and not box_motion_fn(det.box_norm)
                 ):
                     # Ignore static background false positives that show no local pixel motion
+                    self.filter_counts["no_local_motion"] += 1
                     continue
                 has_fg = exempt or box_foreground_fn is None or box_foreground_fn(det.box_norm)
                 tid = self._next_id
@@ -2416,6 +2428,8 @@ class SmartDetectTracker:
                     has_fg
                     and (det.confidence >= self.instant_confirm_conf or self.confirm_hits <= 1)
                 )
+                if not confirmed:
+                    self.filter_counts["awaiting_confirmation" if has_fg else "no_foreground"] += 1
                 tr = _Track(
                     tracker_id=tid,
                     object_type=det.object_type,

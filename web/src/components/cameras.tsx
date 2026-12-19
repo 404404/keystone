@@ -514,6 +514,14 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
               )}
             </div>
           )}
+          {analysis?.inferenceScheduler && (
+            <div className="space-y-1 text-muted-foreground">
+              <p>{t("Inference scheduler")} · {analysis.inferenceScheduler.active}/{analysis.inferenceScheduler.capacity}
+                {" · "}{t("Waiting")}: {analysis.inferenceScheduler.waiting}</p>
+              <p>{t("Queue wait P50/P95:")} {fmtLatency(analysis.inferenceScheduler.waitP50Ms, locale)}/{fmtLatency(analysis.inferenceScheduler.waitP95Ms, locale)}
+                {" · "}{t("Model execution P50/P95")}: {fmtLatency(analysis.inferenceScheduler.executionP50Ms, locale)}/{fmtLatency(analysis.inferenceScheduler.executionP95Ms, locale)}</p>
+            </div>
+          )}
           {analysis?.failure && <p className="text-destructive">{t("Status reason:")} {dashboardErrorText(t, safeDashboardErrorCode(analysis.failure))}</p>}
           {analysis?.switchFailure && <p className="text-destructive">{t("Last switch result:")} {dashboardErrorText(t, safeDashboardErrorCode(analysis.switchFailure))}</p>}
           <div className="grid gap-3 sm:grid-cols-2">

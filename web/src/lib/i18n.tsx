@@ -6,6 +6,8 @@ export type Locale = "en-US" | "zh-CN" | "zh-TW"
 const STORAGE_KEY = "keystone.dashboard.locale"
 
 const zhCN: Record<string, string> = {
+  "Inference scheduler": "推理调度",
+  "Model execution P50/P95": "模型执行 P50/P95",
   "Inference policy": "推理策略",
   "Adaptive inference": "自适应推理",
   "Fixed-rate inference": "固定频率推理",
