@@ -487,6 +487,28 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
               <p>{t("Protect receipt and recording verification")}: {t("unknown")}</p>
             </div>
           )}
+          {analysis?.smartDetectionDiagnostics && (
+            <div className="space-y-1 text-muted-foreground">
+              <p>{t("Smart detection coverage")}</p>
+              {(["person", "vehicle", "animal"] as const).map((kind) => {
+                const category = analysis.smartDetectionDiagnostics!.categories[kind]
+                const coverage = {
+                  all: "Full frame", partial: "Partial area", empty: "No effective area", unknown: "Unknown",
+                }[category.coverage]
+                return <p key={kind}>
+                  {t(({ person: "Person", vehicle: "Vehicle", animal: "Animal" })[kind])}
+                  {" · "}{t(coverage)}
+                  {" · "}{t("Last recognized")}: {category.lastRecognizedAt ? new Date(category.lastRecognizedAt).toLocaleString(locale) : "—"}
+                  {" · "}{t("Last sent enter")}: {category.lastSentEnterAt ? new Date(category.lastSentEnterAt).toLocaleString(locale) : "—"}
+                </p>
+              })}
+              <p>{t("Last detection configuration change")}: {analysis.smartDetectionDiagnostics.lastConfigurationChangeAt
+                ? new Date(analysis.smartDetectionDiagnostics.lastConfigurationChangeAt).toLocaleString(locale) : "—"}</p>
+              {Object.values(analysis.smartDetectionDiagnostics.categories).some((category) => category.coverage === "empty") && (
+                <p className="text-amber-600">{t("Some categories have no effective detection area.")}</p>
+              )}
+            </div>
+          )}
           {analysis?.failure && <p className="text-destructive">{t("Status reason:")} {dashboardErrorText(t, safeDashboardErrorCode(analysis.failure))}</p>}
           {analysis?.switchFailure && <p className="text-destructive">{t("Last switch result:")} {dashboardErrorText(t, safeDashboardErrorCode(analysis.switchFailure))}</p>}
           <div className="grid gap-3 sm:grid-cols-2">

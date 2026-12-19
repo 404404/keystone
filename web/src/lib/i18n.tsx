@@ -6,6 +6,14 @@ export type Locale = "en-US" | "zh-CN" | "zh-TW"
 const STORAGE_KEY = "keystone.dashboard.locale"
 
 const zhCN: Record<string, string> = {
+  "Smart detection coverage": "智能检测区域状态",
+  "Full frame": "全画面",
+  "Partial area": "部分区域",
+  "No effective area": "无有效区域",
+  "Last recognized": "最近识别",
+  "Last sent enter": "最近发送进入事件",
+  "Last detection configuration change": "检测配置最近变更",
+  "Some categories have no effective detection area.": "部分类别没有有效检测区域。",
   "Basic event evidence": "基础事件证据",
   "Supported": "支持",
   "Recognized": "识别次数",

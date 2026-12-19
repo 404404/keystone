@@ -1,5 +1,13 @@
 /** Traditional Chinese translations for the Dashboard's user-facing copy. */
 export const zhTW: Record<string, string> = {
+  "Smart detection coverage": "智慧偵測區域狀態",
+  "Full frame": "全畫面",
+  "Partial area": "部分區域",
+  "No effective area": "無有效區域",
+  "Last recognized": "最近辨識",
+  "Last sent enter": "最近傳送進入事件",
+  "Last detection configuration change": "偵測設定最近變更",
+  "Some categories have no effective detection area.": "部分類別沒有有效偵測區域。",
   "Basic event evidence": "基礎事件證據",
   "Supported": "支援",
   "Recognized": "辨識次數",

@@ -133,6 +133,7 @@ from .ffmpeg_security import (
 from .history import HistoryStore
 from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_video_decode
+from .inference_policy import BASIC_TYPES, detection_coverage
 from .launchd import AIPORT_SOCKET, activated_sockets
 from .lpr import (
     LPR_LOCK_CONFIDENCE,
@@ -424,6 +425,9 @@ class PairedCameraState:
     detections_processed: int = 0
     basic_detection_counts: Counter[str] = field(default_factory=Counter)
     basic_sent_enter_counts: Counter[str] = field(default_factory=Counter)
+    smart_settings_changed_at: str | None = None
+    basic_recognized_at: dict[str, str] = field(default_factory=dict)
+    basic_sent_at: dict[str, str] = field(default_factory=dict)
     analysis_output_resolution: tuple[int, int] | None = None
     analysis_output_measured_at: str | None = None
     counter_epoch: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
@@ -1901,6 +1905,31 @@ class AiPortService:
     def _refresh_tracker_types(self, cam: PairedCameraState) -> None:
         if cam.tracker is not None:
             cam.tracker.allowed_types = self._tracker_types(cam)
+
+    def _smart_detection_diagnostics(self, cam: PairedCameraState) -> dict[str, Any]:
+        enabled = self._tracker_types(cam)
+        return {
+            "zonesSource": "default" if cam.zones is None else "explicit",
+            "zoneCount": None if cam.zones is None else len(cam.zones),
+            "exclusionCount": len(cam.exclude_zones),
+            "categories": {
+                kind: {
+                    **detection_coverage(kind, enabled, cam.zones, cam.exclude_zones),
+                    "lastRecognizedAt": cam.basic_recognized_at.get(kind),
+                    "lastSentEnterAt": cam.basic_sent_at.get(kind),
+                }
+                for kind in BASIC_TYPES
+            },
+            "lastConfigurationChangeAt": cam.smart_settings_changed_at,
+        }
+
+    @staticmethod
+    def _record_basic_recognitions(cam: PairedCameraState, detections: list[Detection]) -> None:
+        counts = Counter(d.object_type for d in detections if d.object_type in BASIC_TYPES)
+        if counts:
+            cam.basic_detection_counts.update(counts)
+            now = datetime.now(UTC).isoformat()
+            cam.basic_recognized_at.update(dict.fromkeys(counts, now))
 
     @property
     def supported_audio_types(self) -> tuple[str, ...]:
@@ -6361,6 +6390,7 @@ class AiPortService:
                 "protectReceived": None,
                 "recordingVerified": None,
             },
+            "smartDetectionDiagnostics": self._smart_detection_diagnostics(cam),
             "streamMismatch": any(mismatch_fields.values()) if mismatch_fields else None,
             "streamMismatchFields": mismatch_fields or None,
             "streamStructuralMismatch": (
@@ -6606,6 +6636,7 @@ class AiPortService:
         dev_id = str(payload.get("deviceID") or "").strip().upper()
         cam = self._cameras.get(dev_id)
         if cam is not None:
+            previous = (set(cam.enabled_types), cam.zones, cam.exclude_zones)
             obj_types = payload.get("objectTypes")
             if obj_types is None:
                 obj_types = payload.get("enableSmartDetect")
@@ -6642,6 +6673,8 @@ class AiPortService:
                 cam.loiter_zones = parse_protect_loiter_zones(payload["loiterZones"])
                 if cam.tracker is not None:
                     cam.tracker.set_loiter_zones(list(cam.loiter_zones))
+            if previous != (cam.enabled_types, cam.zones, cam.exclude_zones):
+                cam.smart_settings_changed_at = datetime.now(UTC).isoformat()
         return payload
 
     def _resolve_uri_camera(self, uri: str) -> tuple[PairedCameraState | None, bool]:
@@ -7947,7 +7980,9 @@ class AiPortService:
         if edge in {"enter", "leave"} or (edge == "moving" and snapshots):
             types = sorted({d["objectType"] for d in payload.get("descriptors") or []})
             if edge == "enter":
-                cam.basic_sent_enter_counts.update(set(types) & {"person", "vehicle", "animal"})
+                basic_types = set(types) & set(BASIC_TYPES)
+                cam.basic_sent_enter_counts.update(basic_types)
+                cam.basic_sent_at.update(dict.fromkeys(basic_types, datetime.now(UTC).isoformat()))
             LOG.info(
                 "AI Port EventSmartDetect %s cam=%s objects=%s snaps=%d",
                 edge, cam.device_id, types, len(snapshots),
@@ -8659,9 +8694,7 @@ class AiPortService:
                             ) or frame_bytes
                             quiet_ref_at = now_mono
                         cam.tracker.seed_baseline(dets, wall_ms=wall_ms)
-                        cam.basic_detection_counts.update(
-                            d.object_type for d in dets if d.object_type in {"person", "vehicle", "animal"}
-                        )
+                        self._record_basic_recognitions(cam, dets)
                         state["committed"] = True
                         state["commit_mono"] = time.monotonic()
                         return FRAME_PROCESS_COMPLETED
@@ -8818,9 +8851,7 @@ class AiPortService:
                             package_arrivals = self._commit_package_arrivals(
                                 cam, package_detections, now_mono,
                             )
-                            cam.basic_detection_counts.update(
-                                d.object_type for d in dets if d.object_type in {"person", "vehicle", "animal"}
-                            )
+                            self._record_basic_recognitions(cam, dets)
                             all_dets = dets + package_arrivals + plate_detections
                             cam.detections_processed += len(all_dets)
                         events = cam.tracker.update(

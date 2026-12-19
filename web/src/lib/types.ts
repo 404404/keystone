@@ -512,6 +512,18 @@ export interface AnalysisStreamStatus {
   frameCount?: number
   detectionCount?: number
   eventCount?: number
+  smartDetectionDiagnostics?: {
+    zonesSource: "default" | "explicit"
+    zoneCount: number | null
+    exclusionCount: number
+    lastConfigurationChangeAt: string | null
+    categories: Record<"person" | "vehicle" | "animal", {
+      coverage: "all" | "partial" | "empty" | "unknown"
+      reason: string
+      lastRecognizedAt: string | null
+      lastSentEnterAt: string | null
+    }>
+  }
   basicEventEvidence?: {
     supported: string[]
     enabled: string[]
