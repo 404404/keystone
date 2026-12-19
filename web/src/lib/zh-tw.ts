@@ -1,5 +1,8 @@
 /** Traditional Chinese translations for the Dashboard's user-facing copy. */
 export const zhTW: Record<string, string> = {
+  "Inference policy": "推論策略",
+  "Adaptive inference": "自適應推論",
+  "Fixed-rate inference": "固定頻率推論",
   "Smart detection coverage": "智慧偵測區域狀態",
   "Full frame": "全畫面",
   "Partial area": "部分區域",

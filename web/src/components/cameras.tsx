@@ -165,6 +165,7 @@ export type ProfileUpdate = {
   deviceId: string
   profileToken?: string | null
   detectFps?: number | null
+  inferenceMode?: "adaptive" | "fixed" | null
   maxWidth?: number | null
   snapshotMaxWidth?: number | null
   packageEnabled?: boolean | null
@@ -210,6 +211,7 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
   const initial = {
     selection: currentSelection,
     detectFps: analysis?.configuredAnalysisFps == null ? "" : String(analysis.configuredAnalysisFps),
+    inferenceMode: (analysis?.configuredInferenceMode ?? "default") as "adaptive" | "fixed" | "default",
     maxWidth: analysis?.configuredAnalysisMaxWidth == null ? "" : String(analysis.configuredAnalysisMaxWidth),
     snapshotMaxWidth: analysis?.configuredSnapshotMaxWidth == null ? "" : String(analysis.configuredSnapshotMaxWidth),
     packageEnabled: analysis?.configuredPackageDetection == null
@@ -223,6 +225,7 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
   const [success, setSuccess] = useState("")
   const [selection, setSelection] = useState(initial.selection)
   const [detectFps, setDetectFps] = useState(initial.detectFps)
+  const [inferenceMode, setInferenceMode] = useState(initial.inferenceMode)
   const [maxWidth, setMaxWidth] = useState(initial.maxWidth)
   const [snapshotMaxWidth, setSnapshotMaxWidth] = useState(initial.snapshotMaxWidth)
   const [packageEnabled, setPackageEnabled] = useState(initial.packageEnabled)
@@ -231,7 +234,7 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
   const [savedDraft, setSavedDraft] = useState(() => JSON.stringify(initial))
   const lastServerDraft = useRef(JSON.stringify(initial))
   const serverDraft = JSON.stringify(initial)
-  const draftKey = JSON.stringify({ selection, detectFps, maxWidth, snapshotMaxWidth, packageEnabled, lprProvider, friendlyName })
+  const draftKey = JSON.stringify({ selection, detectFps, inferenceMode, maxWidth, snapshotMaxWidth, packageEnabled, lprProvider, friendlyName })
   const dirty = draftKey !== savedDraft
   const operationPending = operation?.status === "waiting" || operation?.status === "unconfirmed"
   const pairedHighResolution = analysis?.activeAnalysisStream === "protect_paired"
@@ -245,6 +248,7 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
       const next = JSON.parse(serverDraft) as typeof initial
       setSelection(next.selection)
       setDetectFps(next.detectFps)
+      setInferenceMode(next.inferenceMode)
       setMaxWidth(next.maxWidth)
       setSnapshotMaxWidth(next.snapshotMaxWidth)
       setPackageEnabled(next.packageEnabled)
@@ -274,6 +278,7 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
     const request: ProfileUpdate = { deviceId: camera.id }
     if (selection !== saved.selection) request.profileToken = selection || null
     if (detectFps !== saved.detectFps) request.detectFps = detectFps ? Number(detectFps) : null
+    if (inferenceMode !== saved.inferenceMode) request.inferenceMode = inferenceMode === "default" ? null : inferenceMode
     if (maxWidth !== saved.maxWidth) request.maxWidth = maxWidth ? Number(maxWidth) : null
     if (snapshotMaxWidth !== saved.snapshotMaxWidth) request.snapshotMaxWidth = snapshotMaxWidth ? Number(snapshotMaxWidth) : null
     if (packageEnabled !== saved.packageEnabled) request.packageEnabled = packageEnabled === "default" ? null : packageEnabled === "enabled"
@@ -540,6 +545,16 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
               ))}
             </label>
             <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1">
+                <span className="text-muted-foreground">{t("Inference policy")}</span>
+                <select className="h-8 w-full rounded-lg border border-input bg-background px-2"
+                  value={inferenceMode} onChange={(event) => setInferenceMode(event.target.value as typeof inferenceMode)}
+                  disabled={!authenticated || busy}>
+                  <option value="default">{t("Follow global default")}</option>
+                  <option value="adaptive">{t("Adaptive inference")}</option>
+                  <option value="fixed">{t("Fixed-rate inference")}</option>
+                </select>
+              </label>
               <label className="space-y-1">
                 <span className="text-muted-foreground">{t("Target FPS · default")} {globalDefaults?.detectFps ?? "—"}</span>
                 <Input type="number" min="0.1" max="30" step="0.1" value={detectFps} onChange={(event) => setDetectFps(event.target.value)} disabled={!authenticated || busy} />

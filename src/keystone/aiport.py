@@ -133,7 +133,7 @@ from .ffmpeg_security import (
 from .history import HistoryStore
 from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_video_decode
-from .inference_policy import BASIC_TYPES, detection_coverage
+from .inference_policy import BASIC_TYPES, detection_coverage, inference_trigger
 from .launchd import AIPORT_SOCKET, activated_sockets
 from .lpr import (
     LPR_LOCK_CONFIDENCE,
@@ -491,6 +491,7 @@ class PairedCameraState:
     analysis_switch_failure: str | None = None
     analysis_blocked: bool = False
     analysis_detect_fps: float | None = None
+    inference_mode_override: str | None = None
     analysis_max_width: int | None = None
     analysis_snapshot_max_width: int | None = None
     package_detection_override: bool | None = None
@@ -1533,6 +1534,14 @@ class AiPortService:
             return cam.analysis_detect_fps
         return float(self._analysis_defaults.get("detectFps") or self.config.aiport.detect_fps)
 
+    def _effective_inference_mode(self, cam: PairedCameraState) -> str:
+        return cam.inference_mode_override or self.config.aiport.inference_mode
+
+    def _basic_inference_needed(self, cam: PairedCameraState) -> bool:
+        return bool(self._tracker_types(cam) & {
+            "person", "vehicle", "animal", "package", "packageMaincam", "licensePlate", "face",
+        })
+
     def _effective_analysis_width(self, cam: PairedCameraState) -> int:
         if cam.analysis_max_width is not None:
             return cam.analysis_max_width
@@ -2240,8 +2249,7 @@ class AiPortService:
         if decode_warning:
             LOG.warning("%s", decode_warning)
 
-        # Warm YOLOX detector upfront so pairing a camera emits smart events immediately
-        await self.detector.prepare()
+        # The first enabled camera loads the detector on demand in detect().
 
         # Scrub any legacy persisted paired_cameras (Protect re-sends fresh RTSP URLs via runAllStreams)
         if "paired_cameras" in self.store.state:
@@ -4334,6 +4342,8 @@ class AiPortService:
     def _prepare_saved_analysis_profile(self, cam: PairedCameraState) -> None:
         saved = self._analysis_profiles.get(cam.device_id, {})
         cam.analysis_detect_fps = saved.get("detectFps")
+        mode = saved.get("inferenceMode")
+        cam.inference_mode_override = mode if isinstance(mode, str) and mode in {"adaptive", "fixed"} else None
         cam.analysis_max_width = saved.get("maxWidth")
         cam.analysis_snapshot_max_width = saved.get("snapshotMaxWidth")
         cam.package_detection_override = saved.get("packageEnabled")
@@ -4622,6 +4632,11 @@ class AiPortService:
         friendly_name = (
             request.get("name") if "name" in request else cam.friendly_name_override
         )
+        inference_mode = request.get("inferenceMode", cam.inference_mode_override)
+        if inference_mode is not None and (
+            not isinstance(inference_mode, str) or inference_mode not in {"adaptive", "fixed"}
+        ):
+            raise ValueError("inferenceMode must be adaptive, fixed, or null")
         if snapshot_max_width is not None and (
             isinstance(snapshot_max_width, bool)
             or not isinstance(snapshot_max_width, int)
@@ -4649,6 +4664,7 @@ class AiPortService:
         if friendly_name is not None:
             friendly_name = friendly_name.strip()
         camera_settings = {
+            "inferenceMode": inference_mode,
             "snapshotMaxWidth": snapshot_max_width,
             "packageEnabled": package_enabled,
             "lprProvider": lpr_provider,
@@ -4690,7 +4706,8 @@ class AiPortService:
             )
         )
         same_camera_settings = (
-            snapshot_max_width == cam.analysis_snapshot_max_width
+            inference_mode == cam.inference_mode_override
+            and snapshot_max_width == cam.analysis_snapshot_max_width
             and package_enabled == cam.package_detection_override
             and lpr_provider == cam.lpr_provider_override
             and friendly_name == cam.friendly_name_override
@@ -4761,12 +4778,16 @@ class AiPortService:
                     cam.analysis_source_token = target_source_token
                     cam.analysis_source_config_token = target_source_config_token
                 cam.analysis_detect_fps = float(detect_fps) if detect_fps is not None else None
+                mode_changed = cam.inference_mode_override != inference_mode
+                cam.inference_mode_override = inference_mode
                 cam.analysis_max_width = max_width
                 cam.analysis_snapshot_max_width = snapshot_max_width
                 cam.package_detection_override = package_enabled
                 cam.lpr_provider_override = lpr_provider
                 cam.friendly_name_override = friendly_name
                 self._refresh_tracker_types(cam)
+                if mode_changed and cam.motion_video is not None:
+                    cam.motion_video.motion_changed.set()
             return {
                 "ok": True,
                 "mode": cam.analysis_mode,
@@ -4792,6 +4813,7 @@ class AiPortService:
             "source_token": cam.analysis_source_token,
             "source_config_token": cam.analysis_source_config_token,
             "detect_fps": cam.analysis_detect_fps,
+            "inference_mode": cam.inference_mode_override,
             "max_width": cam.analysis_max_width,
             "snapshot_max_width": cam.analysis_snapshot_max_width,
             "package_enabled": cam.package_detection_override,
@@ -4940,6 +4962,7 @@ class AiPortService:
                 cam.analysis_source_config_token = option.profile.source_config_token if option else None
                 cam.analysis_relay = candidate
                 cam.analysis_detect_fps = float(detect_fps) if detect_fps is not None else None
+                cam.inference_mode_override = inference_mode
                 cam.analysis_max_width = max_width
                 cam.analysis_snapshot_max_width = snapshot_max_width
                 cam.package_detection_override = package_enabled
@@ -5230,6 +5253,7 @@ class AiPortService:
                 max_width=previous["max_width"],
                 camera_settings={
                     "snapshotMaxWidth": previous["snapshot_max_width"],
+                    "inferenceMode": previous["inference_mode"],
                     "packageEnabled": previous["package_enabled"],
                     "lprProvider": previous["lpr_provider"],
                     "name": previous["friendly_name"],
@@ -5242,6 +5266,7 @@ class AiPortService:
             cam.analysis_source_token = previous["source_token"]
             cam.analysis_source_config_token = previous["source_config_token"]
             cam.analysis_detect_fps = previous["detect_fps"]
+            cam.inference_mode_override = previous["inference_mode"]
             cam.analysis_max_width = previous["max_width"]
             cam.analysis_snapshot_max_width = previous["snapshot_max_width"]
             cam.package_detection_override = previous["package_enabled"]
@@ -6325,6 +6350,8 @@ class AiPortService:
             "sourceFpsNominal": nominal_fps,
             "analysisSourceRateLimited": source_limited,
             "configuredAnalysisFps": cam.analysis_detect_fps,
+            "configuredInferenceMode": cam.inference_mode_override,
+            "effectiveInferenceMode": self._effective_inference_mode(cam),
             "configuredAnalysisMaxWidth": cam.analysis_max_width,
             "configuredSnapshotMaxWidth": cam.analysis_snapshot_max_width,
             "effectiveSnapshotMaxWidth": self._effective_snapshot_width(cam),
@@ -6675,6 +6702,8 @@ class AiPortService:
                     cam.tracker.set_loiter_zones(list(cam.loiter_zones))
             if previous != (cam.enabled_types, cam.zones, cam.exclude_zones):
                 cam.smart_settings_changed_at = datetime.now(UTC).isoformat()
+                if cam.motion_video is not None:
+                    cam.motion_video.motion_changed.set()
         return payload
 
     def _resolve_uri_camera(self, uri: str) -> tuple[PairedCameraState | None, bool]:
@@ -8218,7 +8247,11 @@ class AiPortService:
                 cam.analysis_status = "failed" if cam.analysis_failure else "revalidating"
                 await asyncio.sleep(0.5)
                 continue
-            video = cam.motion_video if cam.camera_motion_selected and cam.analysis_mode == "follow_protect" else None
+            video = cam.motion_video if (
+                cam.camera_motion_selected and cam.analysis_mode == "follow_protect"
+                and self._effective_inference_mode(cam) == "adaptive"
+                and self._basic_inference_needed(cam)
+            ) else None
             replay = None
             if video is not None:
                 video.motion_changed.clear()
@@ -8645,7 +8678,9 @@ class AiPortService:
                             read_mono_ms=int(now_mono * 1000),
                         )
                     camera_idle = cam.current_motion_level is not None and cam.tracker.camera_motion is False
-                    if camera_idle:
+                    inference_needed = self._basic_inference_needed(cam)
+                    fixed = self._effective_inference_mode(cam) == "fixed"
+                    if camera_idle and not fixed and inference_needed:
                         if not schedule.scan_while_idle(
                             now_mono, tracking=cam.tracker.needs_inference,
                             package_due=self._package_followup_due(cam, now_mono) or bool(
@@ -8677,7 +8712,7 @@ class AiPortService:
                             quiet_ref_at = now_mono
                     has_motion = motion_gate.has_motion(frame_bytes) or cam.tracker.camera_motion is True
                     last_idle_ref = None
-                    if not baseline_seeded and cam.tracker.camera_motion is not True and not motion_clock_changed:
+                    if inference_needed and not baseline_seeded and cam.tracker.camera_motion is not True and not motion_clock_changed:
                         last_forced_infer = now_mono
                         with self._live_detection():
                             dets = await self._detect_objects(cam, frame_bytes, now_mono, animal_decisions)
@@ -8727,15 +8762,14 @@ class AiPortService:
                         bool(crop_types) and not has_motion and not motion_gate.scene_transition
                         and bool(motion_gate.motion_blobs(1, mask=zone_mask))
                     )
-                    should_infer = not motion_gate.scene_transition and (
-                        tracking
-                        or has_motion
-                        or small_motion
-                        or package_followup_due
-                        or camera_idle  # The idle scheduler admitted this frame for a safety check.
-                        or motion_clock_changed
-                        or (now_mono - last_forced_infer >= 60.0)
-                    )
+                    trigger = inference_trigger(
+                        mode="fixed" if fixed else "adaptive",
+                        scene_transition=motion_gate.scene_transition, tracking=tracking,
+                        motion=has_motion, small_motion=small_motion, package=package_followup_due,
+                        idle=camera_idle, clock_changed=motion_clock_changed,
+                        forced=now_mono - last_forced_infer >= FORCED_INFERENCE_INTERVAL_S,
+                    ) if inference_needed else ""
+                    should_infer = bool(trigger)
                     quiet_ref_due = (
                         "animal" in crop_types and self.animal_spotter.enabled
                         and not motion_gate.scene_transition

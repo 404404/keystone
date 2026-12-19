@@ -557,6 +557,7 @@ class AiPortConfig:
     detector_auto_download: bool = True
     detector_threads: int = 2
     detect_fps: float = 1.0
+    inference_mode: str = "adaptive"  # "adaptive" | "fixed"
     camera_clock: str = ""  # Experimental: ALL or one Protect camera device ID
     camera_motion_events: str = "off"
     onvif_motion_sources: dict[str, OnvifMotionSource] = field(default_factory=dict)
@@ -719,6 +720,8 @@ class Config:
         if not self.acceleration.openvino_cache_dir:
             self.acceleration.openvino_cache_dir = str(self.state_dir / "ov_cache")
         self.validate_controller()
+        if self.aiport.inference_mode not in {"adaptive", "fixed"}:
+            raise ValueError("aiport.inference_mode must be adaptive or fixed")
         self.validate_web()
         self.validate_acceleration()
         self.validate_vision()
@@ -1567,6 +1570,7 @@ def load_config(
         ("AIPORT_REENTRY_SECONDS", cfg.aiport, "reentry_seconds", float),
         ("AIPORT_THUMBNAIL_PRIORITY", cfg.aiport, "thumbnail_priority", _as_str_list),
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
+        ("AIPORT_INFERENCE_MODE", cfg.aiport, "inference_mode", str),
         ("AIPORT_CAMERA_CLOCK", cfg.aiport, "camera_clock", str),
         ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),
         ("AIPORT_SNAPSHOT_MAX_WIDTH", cfg.aiport, "snapshot_max_width", int),

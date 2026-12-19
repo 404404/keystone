@@ -445,6 +445,8 @@ export interface AnalysisStreamStatus {
   analysisResolutionMeasuredAt?: string | null
   analysisMaxWidth?: number | null
   configuredAnalysisFps?: number | null
+  configuredInferenceMode?: "adaptive" | "fixed" | null
+  effectiveInferenceMode?: "adaptive" | "fixed"
   configuredAnalysisMaxWidth?: number | null
   configuredSnapshotMaxWidth?: number | null
   effectiveSnapshotMaxWidth?: number | null

@@ -665,7 +665,7 @@ def create_status_app(
             raise web.HTTPBadRequest(text="Invalid JSON") from exc
         allowed = {
             "deviceId", "profileToken", "detectFps", "maxWidth", "snapshotMaxWidth",
-            "packageEnabled", "lprProvider", "name",
+            "packageEnabled", "lprProvider", "name", "inferenceMode",
         }
         if not isinstance(body, dict) or set(body) - allowed or "deviceId" not in body:
             raise web.HTTPBadRequest(text="Invalid analysis profile request")
@@ -691,6 +691,11 @@ def create_status_app(
         ):
             raise web.HTTPBadRequest(text="snapshotMaxWidth must be zero or an even integer from 320 to 7680")
         package_enabled = body.get("packageEnabled")
+        inference_mode = body.get("inferenceMode")
+        if inference_mode is not None and (
+            not isinstance(inference_mode, str) or inference_mode not in {"adaptive", "fixed"}
+        ):
+            raise web.HTTPBadRequest(text="inferenceMode must be adaptive, fixed, or null")
         if package_enabled is not None and not isinstance(package_enabled, bool):
             raise web.HTTPBadRequest(text="packageEnabled must be a boolean or null")
         lpr_provider = body.get("lprProvider")
@@ -710,7 +715,7 @@ def create_status_app(
             update = {
                 "deviceId": body["deviceId"].strip(),
             }
-            for key in ("profileToken", "detectFps", "maxWidth"):
+            for key in ("profileToken", "detectFps", "maxWidth", "inferenceMode"):
                 if key in body:
                     update[key] = body[key]
             if "snapshotMaxWidth" in body:

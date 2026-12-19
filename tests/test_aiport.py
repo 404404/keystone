@@ -83,6 +83,34 @@ def test_local_disabled_features_override_protect_requested_types(tmp_path):
     assert not svc._lpr_ready_for(cam)
 
 
+async def test_inference_policy_is_per_camera_persisted_without_reader_restart(tmp_path):
+    svc, cam = _analyzer_camera(tmp_path)
+    result = await svc.update_analysis_profile({"deviceId": cam.device_id, "inferenceMode": "fixed"})
+    assert result["readerRestarted"] is False
+    assert svc._effective_inference_mode(cam) == "fixed"
+    assert svc._analysis_profiles[cam.device_id]["inferenceMode"] == "fixed"
+    svc._prepare_saved_analysis_profile(cam)
+    assert svc._effective_inference_mode(cam) == "fixed"
+    await svc.update_analysis_profile({"deviceId": cam.device_id, "name": "Camera"})
+    assert svc._effective_inference_mode(cam) == "fixed"
+    await svc.update_analysis_profile({"deviceId": cam.device_id, "inferenceMode": None})
+    assert svc._effective_inference_mode(cam) == "adaptive"
+    assert "inferenceMode" not in svc._analysis_profiles[cam.device_id]
+    with pytest.raises(ValueError, match="inferenceMode"):
+        await svc.update_analysis_profile({"deviceId": cam.device_id, "inferenceMode": []})
+
+
+def test_inference_sleep_requires_all_model_dependencies_disabled(tmp_path):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.enabled_types = set()
+    assert not svc._basic_inference_needed(cam)
+    cam.enabled_types = {"person"}
+    assert svc._basic_inference_needed(cam)
+    cam.enabled_types = {"package"}
+    svc.config.aiport.package_enabled = False
+    assert not svc._basic_inference_needed(cam)
+
+
 async def test_basic_event_evidence_distinguishes_send_from_receipt(tmp_path, monkeypatch):
     svc, cam = _analyzer_camera(tmp_path)
     cam.enabled_types = {"person", "vehicle"}
