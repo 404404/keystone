@@ -46,6 +46,7 @@ jobs:
             codex/c1-r4-unified-analysis
             codex/dashboard-i18n-global-auth
             codex/r2-upstream-integration
+            codex/r2-1-inference-policy
           EXPECTED_REPOSITORY: 404404/keystone
         run: |
           set -euo pipefail
@@ -232,7 +233,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           IMMUTABLE_TAG: sha-${{ needs.validate-release-ref.outputs.source_sha }}
-          R2_PREVIEW_TAG: ${{ needs.validate-release-ref.outputs.qualified_branch == 'codex/r2-upstream-integration' && format('preview-{0}', needs.validate-release-ref.outputs.source_sha) || '' }}
+          R2_PREVIEW_TAG: ${{ (needs.validate-release-ref.outputs.qualified_branch == 'codex/r2-upstream-integration' || needs.validate-release-ref.outputs.qualified_branch == 'codex/r2-1-inference-policy') && format('preview-{0}', needs.validate-release-ref.outputs.source_sha) || '' }}
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -409,6 +410,12 @@ jobs:
             > "$RUNNER_TEMP/published-image-qualification/image-identifiers.txt"
           echo "image_id=$(docker image inspect --format '{{.Id}}' "$image_ref")" >> "$GITHUB_OUTPUT"
 
+      - name: Verify R2.1 CPU inference and isolated AIO startup
+        if: ${{ needs.validate-release-ref.outputs.qualified_branch == 'codex/r2-1-inference-policy' }}
+        env:
+          PLATFORM_DIGEST: ${{ steps.manifest.outputs.platform_digest }}
+        run: bash scripts/qualify_r21_image.sh "$IMAGE@$PLATFORM_DIGEST" cpu
+
       - name: Point the floating Preview tag to the verified immutable digest
         id: preview_tag
         env:
@@ -419,6 +426,8 @@ jobs:
           set -euo pipefail
           target_tag=preview
           if [[ "$QUALIFIED_BRANCH" == codex/r2-upstream-integration ]]; then
+            target_tag="preview-$SOURCE_SHA"
+          elif [[ "$QUALIFIED_BRANCH" == codex/r2-1-inference-policy ]]; then
             target_tag="preview-$SOURCE_SHA"
           fi
           docker buildx imagetools create --tag "$IMAGE:$target_tag" "$IMAGE@$INDEX_DIGEST"
@@ -496,4 +505,94 @@ jobs:
           name: keystone-preview-release-${{ env.SOURCE_SHA }}
           path: ${{ runner.temp }}/preview-release/
           if-no-files-found: error
+          retention-days: 90
+
+  publish-r21-intel:
+    needs: [validate-release-ref, publish]
+    if: ${{ needs.validate-release-ref.outputs.qualified_branch == 'codex/r2-1-inference-policy' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    env:
+      SOURCE_SHA: ${{ needs.validate-release-ref.outputs.source_sha }}
+      IMAGE: ghcr.io/404404/keystone
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-release-ref.outputs.source_sha }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Refuse existing Intel tags
+        run: |
+          set -euo pipefail
+          tags=$(gh api --paginate "users/404404/packages/container/keystone/versions?per_page=100" --jq '.[].metadata.container.tags[]?')
+          if grep -Fxq "sha-$SOURCE_SHA-intel" <<<"$tags" || grep -Fxq "preview-$SOURCE_SHA-intel" <<<"$tags"; then
+            echo "Intel tag already exists; refusing overwrite." >&2
+            exit 1
+          fi
+
+      - name: Build immutable Intel image
+        id: build
+        run: |
+          set -euo pipefail
+          docker buildx build --pull --platform linux/amd64 --target intel --provenance=false \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --label "org.opencontainers.image.version=preview-$SOURCE_SHA-intel" \
+            --tag "$IMAGE:sha-$SOURCE_SHA-intel" --metadata-file "$RUNNER_TEMP/intel-build.json" \
+            --push --file docker/Dockerfile.aio .
+          digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/intel-build.json")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Verify Intel image and runtime
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          ref="$IMAGE@$DIGEST"
+          docker pull --platform linux/amd64 "$ref"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref")" = linux/amd64
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$ref")" = "$SOURCE_SHA"
+          name="keystone-r21-intel-bundle-$GITHUB_RUN_ID"
+          trap 'docker rm -f -v "$name" >/dev/null 2>&1 || true' EXIT
+          docker create --name "$name" "$ref" >/dev/null
+          docker cp "$name:/app/src/keystone/ui/index.html" "$RUNNER_TEMP/intel-index.html"
+          cmp src/keystone/ui/index.html "$RUNNER_TEMP/intel-index.html"
+          docker rm -v "$name" >/dev/null
+          bash scripts/qualify_r21_image.sh "$ref" intel
+          rtsp=$(docker run --rm --network none --entrypoint python "$ref" /app/scripts/rtsp_safety_smoke.py)
+          grep -Fxq 'RTSP_SAFETY_REGRESSION_OK' <<<"$rtsp"
+          for pair in H264_H264 H264_HEVC HEVC_H264 HEVC_HEVC; do
+            grep -Fxq "RTSP_${pair}_SWITCH_CYCLES_OK" <<<"$rtsp"
+          done
+          bash scripts/qualify_profile_restart.sh "$ref"
+          mkdir -p "$RUNNER_TEMP/intel-qualification"
+          printf 'revision=%s\nplatform=linux/amd64\ndigest=%s\nimage_id=%s\n' \
+            "$SOURCE_SHA" "$DIGEST" "$(docker image inspect --format '{{.Id}}' "$ref")" \
+            > "$RUNNER_TEMP/intel-qualification/image-identifiers.txt"
+          (cd "$RUNNER_TEMP/intel-qualification" && sha256sum image-identifiers.txt > SHA256SUMS)
+
+      - name: Create immutable Intel Preview tag
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --prefer-index=false --tag "$IMAGE:preview-$SOURCE_SHA-intel" "$IMAGE@$DIGEST"
+          docker pull --platform linux/amd64 "$IMAGE:preview-$SOURCE_SHA-intel"
+          test "$(docker image inspect --format '{{.Id}}' "$IMAGE:preview-$SOURCE_SHA-intel")" = \
+               "$(docker image inspect --format '{{.Id}}' "$IMAGE@$DIGEST")"
+          echo "Intel platform digest: $DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keystone-r21-intel-${{ env.SOURCE_SHA }}
+          path: ${{ runner.temp }}/intel-qualification/
           retention-days: 90

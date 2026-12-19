@@ -84,6 +84,7 @@ def test_publisher_uses_only_exact_v2_push_workflow_identities_and_baseline_evid
         "codex/c1-r4-unified-analysis",
         "codex/dashboard-i18n-global-auth",
         "codex/r2-upstream-integration",
+        "codex/r2-1-inference-policy",
     ):
         assert branch in workflow
     assert 'for branch_name in "${branch_names[@]}"' in workflow
@@ -275,6 +276,7 @@ def test_v2_push_entries_match_only_qualified_development_branches():
         "codex/c1-r4-unified-analysis",
         "codex/dashboard-i18n-global-auth",
         "codex/r2-upstream-integration",
+        "codex/r2-1-inference-policy",
     )
     entries = (
         ".github/workflows/preview-linux-amd64-push-v2.yml",
@@ -322,3 +324,21 @@ def test_real_media_ci_installs_ffprobe_without_replacing_pinned_ffmpeg():
         assert '"$RUNNER_TEMP/bin/ffmpeg"' in workflow
         assert "ffprobe -hide_banner -version" in workflow
     assert "brew install ffmpeg" in (ROOT / ".github/workflows/ci.yml").read_text()
+
+
+def test_r21_publishes_two_immutable_variants_after_qualification():
+    workflow = (ROOT / ".github/workflows/preview-publisher.yml").read_text()
+    intel = workflow.split("  publish-r21-intel:", 1)[1]
+    assert "needs: [validate-release-ref, publish]" in intel
+    assert "codex/r2-1-inference-policy" in intel
+    assert "--target intel" in intel
+    assert 'sha-$SOURCE_SHA-intel' in intel
+    assert 'preview-$SOURCE_SHA-intel' in intel
+    assert "Refuse existing Intel tags" in intel
+    assert 'bash scripts/qualify_r21_image.sh "$ref" intel' in intel
+    assert 'bash scripts/qualify_profile_restart.sh "$ref"' in intel
+    assert 'bash scripts/qualify_r21_image.sh "$IMAGE@$PLATFORM_DIGEST" cpu' in workflow
+    assert workflow.index("Verify R2.1 CPU inference") < workflow.index("Point the floating Preview tag")
+    assert 'target_tag="preview-$SOURCE_SHA"' in workflow
+    assert 'if [[ "$QUALIFIED_BRANCH" == codex/r2-upstream-integration ]]' in workflow
+    assert "--tag \"$IMAGE:preview\"" not in intel

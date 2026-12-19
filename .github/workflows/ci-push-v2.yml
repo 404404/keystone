@@ -12,6 +12,7 @@ on:
       - codex/c1-r4-unified-analysis
       - codex/dashboard-i18n-global-auth
       - codex/r2-upstream-integration
+      - codex/r2-1-inference-policy
 
 permissions:
   contents: read
