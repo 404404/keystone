@@ -104,6 +104,18 @@ def test_inference_sleep_requires_all_model_dependencies_disabled(tmp_path):
     svc, cam = _analyzer_camera(tmp_path)
     cam.enabled_types = set()
     assert not svc._basic_inference_needed(cam)
+
+
+async def test_decoder_acceleration_reports_fallback_without_changing_source(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.enabled = True
+    svc.config.acceleration.ffmpeg_hwaccel = "vaapi"
+    monkeypatch.setattr(aiport, "probe_video_decode", lambda *_: ("vaapi", "test-device"))
+    assert await svc._analyzer_hwaccel(cam) == ("vaapi", "test-device")
+    assert cam.hwaccel_reason == "available"
+    cam.hwaccel_disabled = True
+    assert await svc._analyzer_hwaccel(cam) == (None, None)
+    assert cam.hwaccel_reason == "runtime_failure"
     cam.enabled_types = {"person"}
     assert svc._basic_inference_needed(cam)
     cam.enabled_types = {"package"}

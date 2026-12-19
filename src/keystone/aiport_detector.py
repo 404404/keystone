@@ -257,6 +257,16 @@ class YoloxDetector:
         return self._load_state == "ready" and self._session is not None
 
     def status(self) -> dict[str, Any]:
+        reason = getattr(self._session, "fallback_reason", None)
+        fallback = None
+        if reason:
+            text = reason.lower()
+            fallback = (
+                "device_unavailable" if "unavailable" in text or "not found" in text
+                else "watchdog" if "watchdog" in text
+                else "inference_failure" if "inference" in text
+                else "initialization_failure"
+            )
         return {
             "enabled": True,
             "state": self._load_state,
@@ -266,6 +276,15 @@ class YoloxDetector:
             "inferenceFailures": self._inference_failures,
             "lastInferMs": self._last_infer_ms,
             "lastErrorType": self._last_error_type,
+            "acceleration": {
+                "requestedProvider": (
+                    getattr(self.acceleration, "provider", "auto")
+                    if getattr(self.acceleration, "enabled", True) else "cpu"
+                ),
+                "precision": getattr(self.acceleration, "openvino_precision", None),
+                "actualProvider": self.active_provider,
+                "fallbackReason": fallback,
+            },
         }
 
     async def prepare(self) -> None:

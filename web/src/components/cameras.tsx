@@ -462,6 +462,20 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
               ? ` (${Object.entries(analysis.analysisFramesDroppedByReason).map(([reason, count]) => `${t(reason.replaceAll("_", " "))}: ${count}`).join(", ")})`
               : ""}
           </p>
+          {analysis?.modelStatus?.acceleration && (
+            <p className="text-muted-foreground">
+              {t("Inference device")}: {analysis.modelStatus.acceleration.actualProvider}
+              {" · "}{t("Requested")}: {analysis.modelStatus.acceleration.requestedProvider}
+              {analysis.modelStatus.acceleration.precision && ` · ${analysis.modelStatus.acceleration.precision}`}
+              {analysis.modelStatus.acceleration.fallbackReason && ` · ${t("Fallback")}: ${t(analysis.modelStatus.acceleration.fallbackReason)}`}
+            </p>
+          )}
+          {analysis?.decoderAcceleration && (
+            <p className="text-muted-foreground">
+              {t("Decoder acceleration")}: {t(analysis.decoderAcceleration.status ?? "unknown")}
+              {" · "}{t("Requested")}: {analysis.decoderAcceleration.requested}
+            </p>
+          )}
           <p className="text-muted-foreground">
             {t("Consumer processing P50/P95:")} {analysis?.analysisConsumerProcessingP50Ms ?? "—"}/{analysis?.analysisConsumerProcessingP95Ms ?? "—"} ms
             {" · "}{t("Queue wait P50/P95:")} {analysis?.analysisConsumerQueueWaitP50Ms ?? "—"}/{analysis?.analysisConsumerQueueWaitP95Ms ?? "—"} ms
@@ -554,7 +568,7 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
             </label>
             <div className="grid grid-cols-2 gap-2">
               <label className="space-y-1">
-                <span className="text-muted-foreground">{t("Inference policy")}</span>
+                <span className="text-muted-foreground">{t("Inference policy")} · {t(analysis?.effectiveInferenceMode ?? "unknown")}</span>
                 <select className="h-8 w-full rounded-lg border border-input bg-background px-2"
                   value={inferenceMode} onChange={(event) => setInferenceMode(event.target.value as typeof inferenceMode)}
                   disabled={!authenticated || busy}>

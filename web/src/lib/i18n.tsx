@@ -6,9 +6,22 @@ export type Locale = "en-US" | "zh-CN" | "zh-TW"
 const STORAGE_KEY = "keystone.dashboard.locale"
 
 const zhCN: Record<string, string> = {
+  "Inference device": "推理设备",
+  "Requested": "请求",
+  "Fallback": "回退",
+  "Decoder acceleration": "解码加速",
+  "device_unavailable": "设备不可用",
+  "watchdog": "看门狗暂停",
+  "inference_failure": "推理失败",
+  "initialization_failure": "初始化失败",
+  "disabled_by_config": "配置已禁用",
+  "runtime_failure": "运行时故障",
+  "available": "可用",
   "Inference scheduler": "推理调度",
   "Model execution P50/P95": "模型执行 P50/P95",
   "Inference policy": "推理策略",
+  "adaptive": "自适应",
+  "fixed": "固定频率",
   "Adaptive inference": "自适应推理",
   "Fixed-rate inference": "固定频率推理",
   "Smart detection coverage": "智能检测区域状态",

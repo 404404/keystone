@@ -461,6 +461,7 @@ class PairedCameraState:
     plate_votes: dict[int, PlateVoteTracker] = field(default_factory=dict)
     hwaccel_disabled: bool = False
     hwaccel_backend: str | None = None
+    hwaccel_reason: str | None = None
     package_state: PackageCameraState | None = None
     packages_detected: int = 0
     # Protect's own restream (ip, port, uri) for a non-AI UniFi camera paired via UiStreamControl
@@ -6402,6 +6403,9 @@ class AiPortService:
                 "trackerFilters": dict(cam.tracker.filter_counts) if cam.tracker else None,
                 "waitP50Ms": self._duration_percentile(cam.inference_gate_waits, now, 0.50),
                 "waitP95Ms": self._duration_percentile(cam.inference_gate_waits, now, 0.95),
+                "waitMaxMs": self._duration_percentile(cam.inference_gate_waits, now, 1.0),
+                "sampleLimit": cam.inference_gate_waits.maxlen,
+                "sampleWindowSeconds": 300,
                 "executionP50Ms": self._duration_percentile(cam.inference_execution_times, now, 0.50),
                 "executionP95Ms": self._duration_percentile(cam.inference_execution_times, now, 0.95),
             },
@@ -6420,6 +6424,11 @@ class AiPortService:
             "lprInferenceP50Ms": self._duration_percentile(cam.lpr_inference_times, now, 0.50),
             "lprInferenceP95Ms": self._duration_percentile(cam.lpr_inference_times, now, 0.95),
             "decoderBackend": cam.hwaccel_backend,
+            "decoderAcceleration": {
+                "requested": self.config.acceleration.ffmpeg_hwaccel if self.config.acceleration.enabled else "none",
+                "status": cam.hwaccel_reason,
+                "actual": cam.hwaccel_backend,
+            },
             "inferenceProvider": getattr(self.detector, "active_provider", "unknown"),
             "modelReady": bool(getattr(self.detector, "ready", False)),
             "modelStatus": detector_status,
@@ -7888,11 +7897,17 @@ class AiPortService:
 
     async def _analyzer_hwaccel(self, cam: PairedCameraState) -> tuple[str | None, str | None]:
         accel = self.config.acceleration
-        if not accel.enabled or cam.hwaccel_disabled:
+        if not accel.enabled or accel.ffmpeg_hwaccel == "none":
+            cam.hwaccel_reason = "disabled_by_config"
             return None, None
-        return await asyncio.to_thread(
+        if cam.hwaccel_disabled:
+            cam.hwaccel_reason = "runtime_failure"
+            return None, None
+        backend, device = await asyncio.to_thread(
             probe_video_decode, self.config.ffmpeg_path, accel.ffmpeg_hwaccel, accel.ffmpeg_device
         )
+        cam.hwaccel_reason = "available" if backend else "device_unavailable"
+        return backend, device
 
     def _package_enabled_for(self, cam: PairedCameraState) -> bool:
         return bool(
@@ -8649,8 +8664,9 @@ class AiPortService:
                     if cam.analysis_pending_generation == frame.analysis_generation:
                         # Exercise the actual consumer before committing the route.
                         # Warm-up frames must not mutate tracking or emit events.
-                        with self._live_detection():
-                            await self._detect_objects(cam, frame.jpeg, frame.received_mono, animal_decisions)
+                        if self._basic_inference_needed(cam):
+                            with self._live_detection():
+                                await self._detect_objects(cam, frame.jpeg, frame.received_mono, animal_decisions)
                         if not frame_is_current(frame):
                             return FRAME_PROCESS_GENERATION_INVALIDATED
                         return analysis_result_expiry_reason(
@@ -9614,6 +9630,7 @@ class AiPortService:
                         continue
                 if disable_hwaccel:
                     cam.hwaccel_disabled = True
+                    cam.hwaccel_reason = "runtime_failure"
                     midstream_hw_failures.clear()
                     camera_clock_retry_at = 0.0
                     camera_clock_backoff = 1.0

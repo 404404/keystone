@@ -1,5 +1,6 @@
 from dataclasses import replace
 from io import BytesIO
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -32,6 +33,18 @@ def test_tracker_reports_filter_reasons_without_changing_events():
     tracker.zones = None
     assert tracker.update([det], b"", wall_ms=2000, stream_ms=2000, box_motion_fn=lambda _: False) == []
     assert tracker.filter_counts["no_local_motion"] == 1
+
+
+def test_detector_reports_sanitized_acceleration_fallback(tmp_path):
+    detector = YoloxDetector(model_dir=tmp_path, auto_download=False)
+    detector._session = SimpleNamespace(
+        fallback_reason="Session initialization failed: private model path",
+        get_providers=lambda: ["CPUExecutionProvider"],
+    )
+    acceleration = detector.status()["acceleration"]
+    assert acceleration["actualProvider"] == "CPUExecutionProvider"
+    assert acceleration["fallbackReason"] == "initialization_failure"
+    assert "private" not in str(acceleration)
 
 
 @pytest.mark.parametrize("kind", ["person", "vehicle", "animal"])

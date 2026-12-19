@@ -35,6 +35,10 @@ For the [built-in OpenVINO caption model](/docs/features/event-descriptions/#ope
 
 The Intel Compose override supplies `KEYSTONE_ACCEL_FFMPEG_HWACCEL=auto`. To use software decode with this override, set `KEYSTONE_ACCEL_FFMPEG_HWACCEL=none` in `.env`. An explicit environment value takes precedence over `config.yaml`.
 
+Inference and decoding can be selected independently. Set `acceleration.provider` to `openvino` and `acceleration.openvino_device` to `GPU` for an explicit GPU request. Set `acceleration.ffmpeg_hwaccel` to `vaapi` for video decoding. The camera status reports the actual provider and decoder, including fallback when available. GPU availability depends on the driver and container device permissions.
+
+For local AMD64 AIO builds from a source checkout, `scripts/build-r21-variants.sh cpu` and `scripts/build-r21-variants.sh intel` build separate local images. These commands do not publish images or start containers. Hardware qualification requires an actual Intel device and measured inference and decoding.
+
 ## Native installs [#native-installs]
 
 On x86-64 Linux, the Proxmox and Debian/Ubuntu installers offer OpenVINO inference and VA-API decoding when they detect an Intel GPU during interactive setup, and `KEYSTONE_ACCEL=intel` requests the Intel runtime explicitly. See [GPU acceleration](/docs/install/proxmox-linux/#gpu-acceleration) for the installer options.

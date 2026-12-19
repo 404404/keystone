@@ -512,6 +512,7 @@ export interface AnalysisStreamStatus {
   lprInferenceP50Ms?: number | null
   lprInferenceP95Ms?: number | null
   decoderBackend?: string | null
+  decoderAcceleration?: { requested: string; status: string | null; actual: string | null }
   inferenceProvider?: string | null
   modelReady?: boolean
   modelStatus?: {
@@ -522,6 +523,12 @@ export interface AnalysisStreamStatus {
     inferenceFailures?: number
     lastInferMs?: number | null
     lastErrorType?: string | null
+    acceleration?: {
+      requestedProvider: string
+      precision: string | null
+      actualProvider: string
+      fallbackReason: string | null
+    }
   }
   analysisLagMs?: number
   frameCount?: number

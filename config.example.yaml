@@ -39,6 +39,8 @@ aiport:
   detector_variant: yolox_m         # yolox_tiny (416px) | yolox_s / yolox_m / yolox_l (640px)
   detector_threads: 2
   detect_fps: 1.0
+  inference_mode: adaptive          # adaptive motion scheduling | fixed real-frame inference
+  # inference_concurrency: 1        # Shared inference slots, 1–4; omit to retain the existing thread-derived limit
   # camera_clock: ALL                # Experimental: ALL or one camera device ID
   camera_motion_events: "off"       # Set to auto to use a verified ONVIF camera after its first active alarm
   # onvif_motion_sources: {}        # Optional trusted Events URLs by paired camera MAC (see README)
