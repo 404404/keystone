@@ -342,3 +342,11 @@ def test_r21_publishes_two_immutable_variants_after_qualification():
     assert 'target_tag="preview-$SOURCE_SHA"' in workflow
     assert 'if [[ "$QUALIFIED_BRANCH" == codex/r2-upstream-integration ]]' in workflow
     assert "--tag \"$IMAGE:preview\"" not in intel
+
+
+def test_r21_requires_strict_macos_and_homebrew_qualification():
+    ci = (ROOT / ".github/workflows/ci-push-v2.yml").read_text()
+    publisher = (ROOT / ".github/workflows/preview-publisher.yml").read_text()
+    assert "github.ref_name != 'codex/r2-1-inference-policy'" in ci
+    assert "uses: ./.github/workflows/homebrew.yml" in ci
+    assert "'macos-test' 'generate' 'smoke-test (macos-latest)' 'smoke-test (macos-15-intel)'" in publisher

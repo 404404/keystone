@@ -125,6 +125,13 @@ jobs:
               --jobs "$evidence/ci-jobs.json" --required-job "$job" --run-id "$ci_run_id"
           done
 
+          if [[ "$selected_branch" == codex/r2-1-inference-policy ]]; then
+            for job in 'macos-test' 'generate' 'smoke-test (macos-latest)' 'smoke-test (macos-15-intel)'; do
+              python scripts/verify_preview_qualification.py require-job \
+                --jobs "$evidence/ci-jobs.json" --required-job "$job" --run-id "$ci_run_id"
+            done
+          fi
+
           artifact_name="baseline-qualification-$source_sha"
           artifact_download="$evidence/baseline-artifact"
           mkdir -p "$artifact_download"

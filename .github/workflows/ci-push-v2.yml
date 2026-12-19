@@ -26,6 +26,14 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       source_sha: ${{ github.sha }}
-      linux_amd64_preview: true
+      linux_amd64_preview: ${{ github.ref_name != 'codex/r2-1-inference-policy' }}
+    permissions:
+      contents: read
+
+  homebrew-qualification:
+    if: ${{ github.ref_name == 'codex/r2-1-inference-policy' }}
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      source_sha: ${{ github.sha }}
     permissions:
       contents: read
