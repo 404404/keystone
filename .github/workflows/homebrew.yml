@@ -77,10 +77,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: homebrew-formula
-      - name: Install Homebrew Python on Intel
+      - name: Ensure Homebrew Python on Intel
         if: runner.arch == 'X64'
-        # The Intel image ships python.org symlinks where Homebrew links its versioned commands.
-        run: brew install --overwrite python@3.13
+        # Reuse the runner's installed formula to avoid upgrading unrelated dependencies.
+        run: |
+          if ! brew list --versions python@3.13 >/dev/null 2>&1; then
+            HOMEBREW_NO_INSTALL_UPGRADE=1 brew install python@3.13
+          fi
+          test -x "$(brew --prefix python@3.13)/bin/python3.13"
       - name: Install and test formula
         shell: bash
         run: |
