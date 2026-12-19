@@ -20,7 +20,13 @@ def test_full_release_requires_macos_and_homebrew_but_preview_stays_fast():
     preview = workflow("ci-push-v2.yml")
     brew = workflow("homebrew.yml")
     assert full["jobs"]["full-ci"]["with"]["linux_amd64_preview"] == "false"
-    assert preview["jobs"]["full-ci"]["with"]["linux_amd64_preview"] == "true"
+    assert preview["jobs"]["full-ci"]["with"]["linux_amd64_preview"] == (
+        "${{ github.ref_name != 'codex/r2-1-inference-policy' }}"
+    )
+    assert preview["jobs"]["homebrew-qualification"]["uses"] == "./.github/workflows/homebrew.yml"
+    assert preview["jobs"]["homebrew-qualification"]["if"] == (
+        "${{ github.ref_name == 'codex/r2-1-inference-policy' }}"
+    )
     assert "macos-test" in ci["jobs"]["aio-image-qualification"]["needs"]
     assert "needs.macos-test.result == 'success'" in ci["jobs"]["aio-image-qualification"]["if"]
     assert full["jobs"]["homebrew-qualification"]["uses"] == "./.github/workflows/homebrew.yml"
