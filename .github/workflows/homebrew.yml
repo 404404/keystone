@@ -80,15 +80,24 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: homebrew-formula
-      - name: Configure verified GNU source mirror on Intel
+      - name: Pin official Homebrew core with Intel bottles
         if: runner.arch == 'X64'
         shell: bash
         run: |
-          echo "HOMEBREW_CURL_PATH=$GITHUB_WORKSPACE/scripts/ci-homebrew-curl.sh" >> "$GITHUB_ENV"
-          echo "HOMEBREW_CURL_RETRIES=5" >> "$GITHUB_ENV"
+          set -euo pipefail
+          core="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
+          mkdir -p "$core"
+          if [[ ! -d "$core/.git" ]]; then
+            git -C "$core" init
+            git -C "$core" remote add origin https://github.com/Homebrew/homebrew-core.git
+          fi
+          test "$(git -C "$core" remote get-url origin)" = https://github.com/Homebrew/homebrew-core.git
+          git -C "$core" fetch --depth=1 origin 39711b4251548e58ae254d29bafc8f059c2164cd
+          git -C "$core" checkout --detach FETCH_HEAD
+          test "$(git -C "$core" rev-parse HEAD)" = 39711b4251548e58ae254d29bafc8f059c2164cd
+          echo "HOMEBREW_NO_INSTALL_FROM_API=1" >> "$GITHUB_ENV"
           echo "HOMEBREW_MAKE_JOBS=2" >> "$GITHUB_ENV"
           echo "HOMEBREW_DOWNLOAD_CONCURRENCY=2" >> "$GITHUB_ENV"
-          echo "CMAKE_BUILD_PARALLEL_LEVEL=2" >> "$GITHUB_ENV"
       - name: Isolate conflicting runner Python links on Intel
         if: runner.arch == 'X64'
         shell: bash
