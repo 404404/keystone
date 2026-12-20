@@ -98,6 +98,7 @@ def test_homebrew_intel_reuses_python_without_forcing_dependency_links():
     assert "brew unlink " in brew
     assert "HOMEBREW_NO_INSTALL_FROM_API=1" in brew
     assert "39711b4251548e58ae254d29bafc8f059c2164cd" in brew
+    assert "b7eb7cc73ecf110095eed2e21ee6d4095c24b7e7" in brew
     assert "HOMEBREW_MAKE_JOBS=2" in brew
     assert "HOMEBREW_DOWNLOAD_CONCURRENCY=2" in brew
     assert "test -z \"$(brew missing 404404/keystone/keystone)\"" in brew

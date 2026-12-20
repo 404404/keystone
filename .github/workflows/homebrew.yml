@@ -80,6 +80,17 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: homebrew-formula
+      - name: Pin matching Homebrew manager on Intel
+        if: runner.arch == 'X64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          manager="$(brew --repository)"
+          test -z "$(git -C "$manager" status --porcelain)"
+          git -C "$manager" fetch --depth=1 https://github.com/Homebrew/brew.git b7eb7cc73ecf110095eed2e21ee6d4095c24b7e7
+          git -C "$manager" checkout --detach FETCH_HEAD
+          test "$(git -C "$manager" rev-parse HEAD)" = b7eb7cc73ecf110095eed2e21ee6d4095c24b7e7
+          brew --version
       - name: Pin official Homebrew core with Intel bottles
         if: runner.arch == 'X64'
         shell: bash
