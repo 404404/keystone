@@ -350,3 +350,14 @@ def test_r21_requires_strict_macos_and_homebrew_qualification():
     assert "github.ref_name != 'codex/r2-1-inference-policy'" in ci
     assert "uses: ./.github/workflows/homebrew.yml" in ci
     assert "'macos-test' 'generate' 'smoke-test (macos-latest)' 'smoke-test (macos-15-intel)'" in publisher
+
+
+def test_r21_health_check_isolated_from_real_controller():
+    script = (ROOT / "scripts/qualify_r21_image.sh").read_text()
+    assert "--network none" in script
+    assert "KEYSTONE_CONTROLLER_HOST=127.0.0.1" in script
+    assert "KEYSTONE_CONTROLLER_FINGERPRINT=" in script
+    assert "KEYSTONE_AIPORT_ENABLED=true" in script
+    assert "KEYSTONE_EMBEDDINGS_ENABLED=false" in script
+    assert "/healthz" in script
+    assert "docker rm -f -v" in script
