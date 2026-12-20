@@ -94,5 +94,6 @@ def test_homebrew_intel_reuses_python_without_forcing_dependency_links():
     assert "brew list --versions python@3.13" in brew
     assert "HOMEBREW_NO_INSTALL_UPGRADE=1 brew install python@3.13" in brew
     assert "brew install --overwrite" not in brew
-    assert "brew install --build-from-source" in brew
+    assert "HOMEBREW_NO_INSTALL_UPGRADE=1 brew install 404404/keystone/keystone" in brew
+    assert "brew install --build-from-source" not in brew
     assert "brew test 404404/keystone/keystone" in brew

@@ -99,7 +99,7 @@ jobs:
           if brew trust --help >/dev/null 2>&1; then
             brew trust --formula 404404/keystone/keystone
           fi
-          brew install --build-from-source 404404/keystone/keystone
+          HOMEBREW_NO_INSTALL_UPGRADE=1 brew install 404404/keystone/keystone
           brew test 404404/keystone/keystone
       # The formula file is identical on both runners, so audit it once.
       - name: Audit formula
