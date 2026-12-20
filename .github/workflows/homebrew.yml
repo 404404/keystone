@@ -74,9 +74,18 @@ jobs:
         runner: ${{ fromJSON(needs.generate.outputs.runners) }}
     runs-on: ${{ matrix.runner }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
       - uses: actions/download-artifact@v4
         with:
           name: homebrew-formula
+      - name: Configure verified GNU source mirror on Intel
+        if: runner.arch == 'X64'
+        shell: bash
+        run: |
+          echo "HOMEBREW_CURL_PATH=$GITHUB_WORKSPACE/scripts/ci-homebrew-curl.sh" >> "$GITHUB_ENV"
+          echo "HOMEBREW_CURL_RETRIES=5" >> "$GITHUB_ENV"
       - name: Isolate conflicting runner Python links on Intel
         if: runner.arch == 'X64'
         shell: bash
@@ -115,7 +124,17 @@ jobs:
           if brew trust --help >/dev/null 2>&1; then
             brew trust --formula 404404/keystone/keystone
           fi
-          HOMEBREW_NO_INSTALL_UPGRADE=1 brew install 404404/keystone/keystone
+          installed=0
+          for attempt in 1 2 3; do
+            if HOMEBREW_NO_INSTALL_UPGRADE=1 brew install 404404/keystone/keystone; then
+              installed=1
+              break
+            fi
+            echo "Homebrew install attempt $attempt failed" >&2
+            sleep 15
+          done
+          test "$installed" = 1
+          test -z "$(brew missing 404404/keystone/keystone)"
           brew test 404404/keystone/keystone
       # The formula file is identical on both runners, so audit it once.
       - name: Audit formula
