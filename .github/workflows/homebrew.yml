@@ -86,6 +86,9 @@ jobs:
         run: |
           echo "HOMEBREW_CURL_PATH=$GITHUB_WORKSPACE/scripts/ci-homebrew-curl.sh" >> "$GITHUB_ENV"
           echo "HOMEBREW_CURL_RETRIES=5" >> "$GITHUB_ENV"
+          echo "HOMEBREW_MAKE_JOBS=2" >> "$GITHUB_ENV"
+          echo "HOMEBREW_DOWNLOAD_CONCURRENCY=2" >> "$GITHUB_ENV"
+          echo "CMAKE_BUILD_PARALLEL_LEVEL=2" >> "$GITHUB_ENV"
       - name: Isolate conflicting runner Python links on Intel
         if: runner.arch == 'X64'
         shell: bash

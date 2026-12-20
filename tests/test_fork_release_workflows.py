@@ -97,6 +97,8 @@ def test_homebrew_intel_reuses_python_without_forcing_dependency_links():
     assert "/Library/Frameworks/Python.framework/Versions/" in brew
     assert "brew unlink " in brew
     assert "HOMEBREW_CURL_PATH=" in brew
+    assert "HOMEBREW_MAKE_JOBS=2" in brew
+    assert "HOMEBREW_DOWNLOAD_CONCURRENCY=2" in brew
     assert "test -z \"$(brew missing 404404/keystone/keystone)\"" in brew
     assert "HOMEBREW_NO_INSTALL_UPGRADE=1 brew install 404404/keystone/keystone" in brew
     assert "brew install --build-from-source" not in brew
