@@ -107,7 +107,9 @@ def test_homebrew_intel_reuses_python_without_forcing_dependency_links():
     assert "brew test 404404/keystone/keystone" in brew
 
 
-def test_generated_formula_uses_portable_homebrew_python_path():
+def test_generated_formula_supports_pinned_intel_homebrew():
     generator = (ROOT / "scripts" / "generate-brew-formula.py").read_text()
-    assert 'Formula["python@3.13"].opt_bin' in generator
-    assert "formula_opt_bin(" not in generator
+    brew = (WORKFLOWS / "homebrew.yml").read_text()
+    assert 'formula_opt_bin("python@3.13")' in generator
+    assert 'formula_opt_bin("postgresql@18")' in generator
+    assert 'Formula["#{name}"].opt_bin' in brew

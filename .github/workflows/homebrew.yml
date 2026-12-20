@@ -140,6 +140,20 @@ jobs:
             # GitHub's runner-specific workspace path may differ across architectures.
             sed -i '' "s|file://.*/keystone-|file://$PWD/keystone-|" Formula/keystone.rb
           fi
+          if [[ "$RUNNER_ARCH" == "X64" ]]; then
+            # The pinned Intel Homebrew predates formula_opt_bin. Both expressions
+            # resolve the same dependency's opt/bin directory.
+            ruby -e '
+              path = "Formula/keystone.rb"
+              source = File.read(path)
+              ["python@3.13", "postgresql@18"].each do |name|
+                old = %Q{formula_opt_bin("#{name}")}
+                abort "missing formula path" unless source.include?(old)
+                source = source.gsub(old, %Q{Formula["#{name}"].opt_bin})
+              end
+              File.write(path, source)
+            '
+          fi
           git init
           git add Formula/keystone.rb
           git -c user.name=CI -c user.email=ci@example.com commit -m "Stage formula for smoke test"

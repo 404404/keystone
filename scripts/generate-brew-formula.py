@@ -112,7 +112,7 @@ class Keystone < Formula
 
 {chr(10).join(resources)}
   def install
-    python = Formula["python@3.13"].opt_bin/"python3.13"
+    python = formula_opt_bin("python@3.13")/"python3.13"
     virtualenv_create(libexec, python, system_site_packages: false)
     wheel_dir = buildpath/"wheels"
     wheel_dir.mkpath
