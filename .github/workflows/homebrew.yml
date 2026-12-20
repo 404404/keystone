@@ -115,14 +115,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/python-framework-links"
-          for path in /usr/local/bin/{idle3.13,pip3.13,pydoc3.13,python3.13,python3.13-config,idle3.15,pip3.15,pydoc3.15,python3.15,python3.15-config}; do
-            if [[ -L "$path" && $(readlink "$path") == /Library/Frameworks/Python.framework/Versions/* ]]; then
-              mv "$path" "$RUNNER_TEMP/python-framework-links/"
-            fi
-          done
           for formula in python@3.14 python@3.13 python@3.15; do
             if brew list --versions "$formula" >/dev/null 2>&1; then
               brew unlink "$formula"
+            fi
+          done
+          for path in /usr/local/bin/{idle3.13,pip3.13,pydoc3.13,python3.13,python3.13-config,idle3.15,pip3.15,pydoc3.15,python3.15,python3.15-config}; do
+            if [[ -L "$path" && $(readlink "$path") == /Library/Frameworks/Python.framework/Versions/* ]]; then
+              mv "$path" "$RUNNER_TEMP/python-framework-links/"
             fi
           done
       - name: Ensure Homebrew Python on Intel

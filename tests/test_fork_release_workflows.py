@@ -105,3 +105,9 @@ def test_homebrew_intel_reuses_python_without_forcing_dependency_links():
     assert "HOMEBREW_NO_INSTALL_UPGRADE=1 brew install 404404/keystone/keystone" in brew
     assert "brew install --build-from-source" not in brew
     assert "brew test 404404/keystone/keystone" in brew
+
+
+def test_generated_formula_uses_portable_homebrew_python_path():
+    generator = (ROOT / "scripts" / "generate-brew-formula.py").read_text()
+    assert 'Formula["python@3.13"].opt_bin' in generator
+    assert "formula_opt_bin(" not in generator
