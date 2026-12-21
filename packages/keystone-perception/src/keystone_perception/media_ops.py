@@ -21,6 +21,7 @@ from .clip_crops import (
     match_detector_box,
     scan_motion_candidates,
 )
+from .crops import encode_jpeg
 from .geometry import iou_xyxy
 from .pipeline import UnsupportedAdapterError
 
@@ -29,6 +30,10 @@ IMAGE_LIMIT = 4 * 1024 * 1024
 NATIVE_CROP_MAX_WIDTH = 4096
 CROP_MAX_EDGE = 1920
 MULTI_CROP_MAX_EDGE = 1024
+STILL_MAX_EDGE = 4096
+STILL_MAX_PIXELS = 4096 * 2160
+STILL_CROP_LIMIT = 256 * 1024
+CROP_QUEUE_TIMEOUT = 2
 
 
 def map_subject_kind(label):
@@ -109,12 +114,23 @@ def seek_args(timestamp_sec):
     # -ss before -i only jumps to a nearby keyframe. A second -ss after -i
     # decodes forward to timestamp_sec. Clips of a second or less decode from the start.
     if timestamp_sec <= 1:
-        return [], ["-ss", str(timestamp_sec)]
+        return [], ["-ss", f"{timestamp_sec:.6f}"]
     fast = timestamp_sec - 1
-    return ["-ss", str(fast)], ["-ss", "1"]
+    return ["-ss", f"{fast:.6f}"], ["-ss", "1"]
 
 
-def frame_command(ffmpeg, path, max_width, pre, post):
+def frame_command(ffmpeg, path, max_width, pre, post, *, trim_start=None):
+    filters = f"scale='min({max_width},iw)':-2"
+    output = ["-f", "image2pipe", "pipe:1"]
+    if trim_start is not None:
+        # Keep clip-relative PTS through seeking and write the selected frame's PTS
+        # in its filename, in microseconds. trim preserves PTS while output -ss does not.
+        pre = ["-copyts", "-start_at_zero", *pre]
+        filters = f"trim=start={trim_start:.6f},{filters}"
+        output = [
+            "-enc_time_base", "1:1000000", "-f", "image2",
+            "-frame_pts", "1", str(path.with_name("frame-%d.jpg")),
+        ]
     return [
         ffmpeg,
         "-nostdin",
@@ -131,14 +147,12 @@ def frame_command(ffmpeg, path, max_width, pre, post):
         "-frames:v",
         "1",
         "-vf",
-        f"scale='min({max_width},iw)':-2",
+        filters,
         "-q:v",
         "3",
-        "-f",
-        "image2pipe",
         "-vcodec",
         "mjpeg",
-        "pipe:1",
+        *output,
     ]
 
 
@@ -152,6 +166,33 @@ async def extract_jpeg_at(ffmpeg, path, timestamp_sec, max_width):
         if jpeg and code == 0:
             return jpeg
     return None
+
+
+async def _run_timed_frame(ffmpeg, path, max_width, seek, start):
+    code, _ = await run_process(frame_command(ffmpeg, path, max_width, seek, [], trim_start=start))
+    frame = next(path.parent.glob("frame-*.jpg"), None)
+    if frame is None:
+        return None
+    jpeg = await asyncio.to_thread(frame.read_bytes)
+    frame.unlink()
+    if code != 0 or not jpeg:
+        return None
+    return jpeg, int(frame.stem.removeprefix("frame-")) / 1_000_000
+
+
+async def extract_timed_jpeg_at(ffmpeg, path, timestamp_sec, max_width):
+    pre, _ = seek_args(timestamp_sec)
+    selected = await _run_timed_frame(ffmpeg, path, max_width, pre, timestamp_sec)
+    if selected is not None:
+        return selected
+
+    duration = await media_duration(path)
+    if duration is None or not math.isfinite(duration):
+        return await _run_timed_frame(ffmpeg, path, max_width, ["-sseof", "-0.5"], 0)
+    # Older FFmpeg versions can miss the frame with -sseof on MP4s whose PTS start above zero.
+    fallback = max(0.0, duration - 0.5)
+    pre, _ = seek_args(fallback)
+    return await _run_timed_frame(ffmpeg, path, max_width, pre, fallback)
 
 
 async def media_duration(path):
@@ -342,9 +383,10 @@ async def select_frame(service, ffmpeg, video, timestamp, width, kind, hint):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "clip.mp4"
         await asyncio.to_thread(path.write_bytes, video)
-        jpeg = await extract_jpeg_at(ffmpeg, path, timestamp, width)
-        if not jpeg:
+        selected = await extract_timed_jpeg_at(ffmpeg, path, timestamp, width)
+        if selected is None:
             raise ValueError("Cannot extract a frame from this clip")
+        jpeg, frame_time = selected
         region = None
         if kind in DETECTABLE_KINDS:
             region = await grounded_region(service, jpeg, kind, hint)
@@ -354,14 +396,17 @@ async def select_frame(service, ffmpeg, video, timestamp, width, kind, hint):
                     probe = probe_time(timestamp, delta, duration)
                     if probe is None:
                         continue
-                    alt = await extract_jpeg_at(ffmpeg, path, probe, width)
-                    if not alt or alt == jpeg:
+                    candidate = await extract_timed_jpeg_at(ffmpeg, path, probe, width)
+                    if candidate is None:
                         continue
-                    region = await grounded_region(service, alt, kind, hint)
+                    probe_jpeg, probe_time_sec = candidate
+                    if probe_jpeg == jpeg:
+                        continue
+                    region = await grounded_region(service, probe_jpeg, kind, hint)
                     if region is not None:
-                        jpeg = alt
+                        jpeg, frame_time = probe_jpeg, probe_time_sec
                         break
-        return jpeg, region
+        return jpeg, region, frame_time
 
 
 async def select_multi_crops(service, ffmpeg, video, timestamp, kind, hint, max_crops, exclude):
@@ -431,18 +476,20 @@ async def extract_frame(service, body, *, ffmpeg, extraction_slots):
     can_crop = crop and (kind in DETECTABLE_KINDS or hint is not None)
     extract_width = NATIVE_CROP_MAX_WIDTH if can_crop else int(width)
     async with extraction_slots:
-        jpeg, region = await select_frame(service, ffmpeg, video, timestamp, extract_width, kind, hint)
+        jpeg, region, frame_time = await select_frame(service, ffmpeg, video, timestamp, extract_width, kind, hint)
     result = await asyncio.to_thread(
         frame_result, jpeg, (region or hint) if crop else None, padding, int(width)
     )
     if kind is not None:
         result["thumbnail_region"] = region
+    result["timestamp_sec"] = frame_time
     return result
 
 
-def _crop_bounds(start, size, pixels, padding, min_edge=0):
-    left = max(0, math.floor((start - padding * size) * pixels))
-    right = min(pixels, math.ceil((start + size + padding * size) * pixels))
+def _crop_bounds(start, size, pixels, padding, min_edge=0, *, min_padding=0):
+    margin = max(min_padding, padding * size)
+    left = max(0, math.floor((start - margin) * pixels))
+    right = min(pixels, math.ceil((start + size + margin) * pixels))
     if min_edge > 0 and right - left < min_edge:
         target = min(pixels, min_edge)
         center = (left + right) / 2
@@ -452,6 +499,15 @@ def _crop_bounds(start, size, pixels, padding, min_edge=0):
         right = min(pixels, left + 1)
         left = max(0, right - 1)
     return left, right
+
+
+def _jpeg_result(jpeg, width, height):
+    return {
+        "image_base64": base64.b64encode(jpeg).decode("ascii"),
+        "mime_type": "image/jpeg",
+        "width": width,
+        "height": height,
+    }
 
 
 def _encode_wide(jpeg, image, max_width):
@@ -468,18 +524,17 @@ def _encode_wide(jpeg, image, max_width):
         wide_out = io.BytesIO()
         wide.save(wide_out, format="JPEG", quality=90)
         wide_bytes = wide_out.getvalue()
-    return {
-        "image_base64": base64.b64encode(wide_bytes).decode("ascii"),
-        "mime_type": "image/jpeg",
-        "width": wide_width,
-        "height": wide_height,
-    }
+    return _jpeg_result(wide_bytes, wide_width, wide_height)
+
+
+def _crop_image(image, box, padding, *, min_edge=0, min_padding=0):
+    left, right = _crop_bounds(box["x"], box["w"], image.width, padding, min_edge, min_padding=min_padding)
+    top, bottom = _crop_bounds(box["y"], box["h"], image.height, padding, min_edge, min_padding=min_padding)
+    return image.crop((left, top, right, bottom))
 
 
 def _encode_crop(image, box, padding, *, min_edge=0, max_edge=CROP_MAX_EDGE):
-    left, right = _crop_bounds(box["x"], box["w"], image.width, padding, min_edge)
-    top, bottom = _crop_bounds(box["y"], box["h"], image.height, padding, min_edge)
-    crop = image.crop((left, top, right, bottom))
+    crop = _crop_image(image, box, padding, min_edge=min_edge)
     crop.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
     output = io.BytesIO()
     crop.save(output, format="JPEG", quality=90)
@@ -553,6 +608,84 @@ def frame_result(jpeg, box, padding, max_width):
                 subject_crop_height=crop_h,
             )
     return result
+
+
+def _check_still_size(width, height):
+    if max(width, height) > STILL_MAX_EDGE or width * height > STILL_MAX_PIXELS:
+        raise ValueError("Still image exceeds raster limits")
+
+
+def _check_webp_canvas(frame):
+    if frame[:4] != b"RIFF" or frame[8:12] != b"WEBP":
+        return
+
+    # Pillow's WebP decoder can allocate its canvas during Image.open. Check
+    # the first RIFF chunk before handing the compressed image to the decoder.
+    chunk = frame[12:16]
+    if chunk == b"VP8X" and len(frame) >= 30:
+        width = 1 + int.from_bytes(frame[24:27], "little")
+        height = 1 + int.from_bytes(frame[27:30], "little")
+    elif chunk == b"VP8L" and len(frame) >= 25 and frame[20] == 0x2F:
+        dimensions = int.from_bytes(frame[21:25], "little")
+        width = 1 + (dimensions & 0x3FFF)
+        height = 1 + ((dimensions >> 14) & 0x3FFF)
+    elif chunk == b"VP8 " and len(frame) >= 30 and frame[23:26] == b"\x9d\x01\x2a":
+        width = int.from_bytes(frame[26:28], "little") & 0x3FFF
+        height = int.from_bytes(frame[28:30], "little") & 0x3FFF
+    else:
+        raise ValueError("Invalid WebP canvas header")
+    _check_still_size(width, height)
+
+
+def still_crop_result(encoded, box):
+    frame = decode_media(encoded, IMAGE_LIMIT)
+    _check_webp_canvas(frame)
+    try:
+        with Image.open(io.BytesIO(frame), formats=("JPEG", "PNG", "WEBP")) as image:
+            _check_still_size(*image.size)
+            if getattr(image, "is_animated", False):
+                raise ValueError("Expected a single still image")
+            crop = _crop_image(image, box, 0.6, min_padding=0.08)
+    except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ValueError("Invalid image") from exc
+
+    if crop.mode in ("I", "I;16", "I;16B", "I;16L", "I;16N"):
+        # A direct RGB conversion clips 16-bit samples instead of scaling them.
+        crop = crop.convert("I").point(lambda sample: sample * (1 / 257) + 0.5).convert("L")
+
+    for max_edge in (CROP_MAX_EDGE, 1280, 960, 640, 480):
+        jpeg, width, height = encode_jpeg(crop, max_edge)
+        if len(jpeg) <= STILL_CROP_LIMIT:
+            return _jpeg_result(jpeg, width, height)
+    raise ValueError("Cannot encode crop within size limit")
+
+
+async def crop_frame(_service, body, *, crop_slots, crop_capacity):
+    box = read_box(body.get("hint_box"), "Invalid hint")
+    if crop_capacity.locked():
+        raise web.HTTPServiceUnavailable()
+    await crop_capacity.acquire()
+    try:
+        async with asyncio.timeout(CROP_QUEUE_TIMEOUT):
+            await crop_slots.acquire()
+    except TimeoutError as exc:
+        crop_capacity.release()
+        raise web.HTTPServiceUnavailable() from exc
+    except asyncio.CancelledError:
+        crop_capacity.release()
+        raise
+
+    def release_slot(work):
+        crop_slots.release()
+        crop_capacity.release()
+        work.exception()
+
+    work = asyncio.get_running_loop().run_in_executor(
+        None, still_crop_result, body.get("image_base64"), box
+    )
+    # Cancelling the request cannot stop Pillow in the worker thread.
+    work.add_done_callback(release_slot)
+    return await asyncio.shield(work)
 
 
 def verify_image(frame, *, jpeg_only=False):
@@ -653,7 +786,7 @@ def register_routes(
     ignores ``external_origins``; any string, including ``""``, turns the check on.
     """
 
-    def endpoint(handler, limit):
+    def endpoint(handler, limit, *, report_duration=True):
         async def handle(request):
             authenticated = authorize and authorize(request)
             if request.content_type != "application/json":
@@ -675,12 +808,15 @@ def register_routes(
                 return web.json_response({"error": "Invalid media or request"}, status=400)
             except web.HTTPBadGateway:
                 return web.json_response({"error": "Upstream request failed"}, status=502)
-            result["duration_ms"] = (time.monotonic() - started) * 1000
+            if report_duration:
+                result["duration_ms"] = (time.monotonic() - started) * 1000
             return web.json_response(result)
 
         return handle
 
     extract = partial(extract_frame, ffmpeg=ffmpeg, extraction_slots=asyncio.Semaphore(2))
     app.router.add_post("/v1/extract-frame", endpoint(extract, 15))
+    crop = partial(crop_frame, crop_slots=asyncio.Semaphore(2), crop_capacity=asyncio.Semaphore(6))
+    app.router.add_post("/v1/crop-frame", endpoint(crop, 6, report_duration=False))
     app.router.add_post("/v1/detect-diff", endpoint(detect_diff, 12))
     app.router.add_post("/v1/vlm/json", endpoint(partial(vlm_json, vision_slot=vision_slot or nullcontext), 66))
