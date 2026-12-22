@@ -2598,10 +2598,13 @@ class AiPortService:
         return target in {"ALL", cam.device_id}
 
     def _analysis_stream_status(self, cam: PairedCameraState) -> dict[str, Any]:
-        relay = cam.relay if cam.analysis_stream == "follow" else cam.analysis_relay
-        available = bool(relay and relay.stream_established and cam.latest_frame_at
+        follow = cam.analysis_stream == "follow"
+        relay = cam.relay if follow else cam.analysis_relay
+        relay_available = bool(relay and relay.stream_established)
+        direct_available = follow and (relay is None or getattr(relay, "avc_incompatible", False))
+        available = bool((relay_available or direct_available) and cam.latest_frame_at
                          and time.monotonic() - cam.latest_frame_at < LIVE_FRAME_MAX_AGE_S)
-        dimensions = relay.video_dimensions if available else None
+        dimensions = relay.video_dimensions if available and relay_available else None
         return {
             "configuredSource": cam.analysis_stream,
             "activeSource": ("follow" if cam.analysis_stream == "follow" else cam.analysis_active) if available else None,
@@ -2612,7 +2615,7 @@ class AiPortService:
             "activeProfile": cam.analysis_profile if available else None,
             "inputResolution": {"width": dimensions[0], "height": dimensions[1]} if dimensions else None,
             "inputCodec": "h264" if dimensions else None,
-            "sourceFps": relay.observed_video_fps if available else None,
+            "sourceFps": relay.observed_video_fps if available and relay_available else None,
             "effectiveFps": cam.analysis_fps if available else None,
             "fallback": bool(available and cam.analysis_active == "main"),
             "fallbackReason": cam.analysis_reason,
@@ -2644,6 +2647,10 @@ class AiPortService:
         try:
             while not cam.stopping_pipelines and not self._stopping:
                 if not cam.relay or not cam.relay.stream_established:
+                    cam.analysis_reason = (
+                        "recording relay cannot provide an H.264 clock"
+                        if cam.relay and cam.relay.avc_incompatible else "recording relay unavailable"
+                    )
                     await asyncio.sleep(1)
                     continue
                 if cam.substream_task and not cam.substream_task.done():
