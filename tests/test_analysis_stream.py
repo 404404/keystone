@@ -277,6 +277,42 @@ def test_status_clears_observations_when_source_stops():
     assert status["sourceFps"] is None and status["activeProfile"] is None
 
 
+def test_follow_status_handles_direct_rtsp_after_avc_rejection():
+    svc = AiPortService.__new__(AiPortService)
+    relay = make_relay("rtsp://192.0.2.1/main")
+    relay.stream_established = False
+    relay.avc_incompatible = True
+    cam = PairedCameraState(
+        "CAM", relay.rtsp_url, relay=relay, analysis_fps=1, latest_frame_at=time.monotonic(),
+    )
+    status = svc._analysis_stream_status(cam)
+    assert status["available"] and status["activeSource"] == "follow"
+    assert status["inputResolution"] is None and status["inputCodec"] is None
+    assert status["sourceFps"] is None and status["effectiveFps"] == 1
+    relay.avc_incompatible = False
+    assert not svc._analysis_stream_status(cam)["available"]
+
+
+async def test_independent_reports_unavailable_recording_clock():
+    svc = AiPortService.__new__(AiPortService)
+    svc._stopping = False
+    relay = make_relay("rtsp://192.0.2.1/main")
+    relay.stream_established = False
+    relay.avc_incompatible = True
+    cam = PairedCameraState("CAM", relay.rtsp_url, relay=relay, analysis_stream="substream")
+    task = asyncio.create_task(svc._manage_analysis_stream(cam))
+    try:
+        async with asyncio.timeout(2):
+            while cam.analysis_reason is None:
+                await asyncio.sleep(0.01)
+        assert cam.analysis_reason == "recording relay cannot provide an H.264 clock"
+        assert cam.analysis_relay is None
+        relay.stop.assert_not_awaited()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg")
 @pytest.mark.parametrize("source,target", [(1, 1), (1, 2), (2, 5), (5, 1), (5, 2), (5, 5), (15, 1), (20, 1), (25, 1), (25, 5), (2.5, 5)])
 def test_real_sampling_never_duplicates(source, target):
