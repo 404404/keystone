@@ -319,6 +319,8 @@ class CameraContextConfig:
     face_scan_rotations: list[int] = field(default_factory=list)
     confidence_threshold: float | dict[str, float] | None = None
     substream_discovery: bool | None = None
+    analysis_stream: str = "follow"
+    analysis_fallback: str = "retry"
 
 
 def lookup_camera_config(
@@ -784,6 +786,14 @@ class Config:
                 entry.substream_discovery = _as_bool(entry.substream_discovery)
             if entry.substream_discovery is not None and not isinstance(entry.substream_discovery, bool):
                 raise ValueError(f"cameras.{key}.substream_discovery must be a boolean")
+            stream = entry.analysis_stream
+            if (not isinstance(stream, str) or not stream.strip() or stream.strip() == "profile:"
+                    or "://" in stream or any(ord(char) < 32 for char in stream)):
+                raise ValueError(f"cameras.{key}.analysis_stream must be follow, substream or a profile token")
+            entry.analysis_stream = stream.strip()
+            if not isinstance(entry.analysis_fallback, str) or entry.analysis_fallback.strip().lower() not in {"retry", "main"}:
+                raise ValueError(f"cameras.{key}.analysis_fallback must be retry or main")
+            entry.analysis_fallback = entry.analysis_fallback.strip().lower()
 
     def validate_web(self) -> None:
         """Validate the public dashboard origins and normalize allowed clients."""
@@ -1420,6 +1430,8 @@ def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, Ca
                 face_scan_rotations=entry.get("face_scan_rotations", []),
                 confidence_threshold=entry.get("confidence_threshold"),
                 substream_discovery=entry.get("substream_discovery"),
+                analysis_stream=entry.get("analysis_stream", "follow"),
+                analysis_fallback=entry.get("analysis_fallback", "retry"),
             )
     return parsed
 

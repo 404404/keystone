@@ -204,6 +204,26 @@ class CameraClock:
         """Hold PTS pruning while fetching the timestamp for ``frame_index``."""
         self._retained_index = frame_index
 
+    async def take_frame_pts(self, frame_index: int) -> int | None:
+        """Read the matching output PTS, discarding timestamps of skipped JPEGs."""
+        self.retain_frame(frame_index)
+        try:
+            if self.failed or self._next_frame_index > frame_index:
+                return None
+            async with asyncio.timeout(0.5):
+                while self._next_frame_index < frame_index:
+                    await self.frame_times.get()
+                    self._next_frame_index += 1
+                pts_ms = await self.frame_times.get()
+                self._next_frame_index += 1
+                return pts_ms
+        except TimeoutError:
+            self.failed = True
+            return None
+        finally:
+            self._retained_index = None
+            self._prune_discarded()
+
     async def read_stderr(self, stream: asyncio.StreamReader) -> bytes:
         tail = bytearray()
         while line := await stream.readline():
