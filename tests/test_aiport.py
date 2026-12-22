@@ -8850,3 +8850,68 @@ def test_aiport_smart_detect_settings_silent_when_zones_have_no_object_types(
         )
     assert cam.enabled_types == set()
     assert not [rec for rec in caplog.records if rec.levelname == "WARNING"]
+
+
+@pytest.mark.parametrize("reconnect", [None, "recording", "analysis"])
+async def test_independent_analysis_records_lag_and_rejects_old_relay_frames(tmp_path, monkeypatch, reconnect):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.detect_fps = 2
+    svc.config.aiport.snapshot_max_width = 0
+    cam.width, cam.height = 2560, 1440
+    cam.analysis_stream = "substream"
+    recording = cam.relay = SimpleNamespace(stream_established=True, restarts=1)
+    local = SimpleNamespace(
+        closed=False, overflowed=False, source_ended=True, feed=AsyncMock(), close=Mock(),
+        frame_wall_ms=lambda pts: {9000: 99_750, 9500: 100_250}[pts],
+    )
+    source = cam.analysis_relay = SimpleNamespace(
+        stream_established=True, restarts=3, observed_video_fps=5,
+        video_dimensions=(640, 360), subscribe_local=lambda: local,
+    )
+    now = 100.125
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+    clock = SimpleNamespace(frame_stats_args=lambda args: args, take_frame_pts=AsyncMock(side_effect=[9000, 9500]))
+    monkeypatch.setattr(aiport, "CameraClock", lambda: clock)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(svc, "_detect_objects", AsyncMock(return_value=[]))
+    builder = Mock(wraps=aiport.build_analyzer_ffmpeg_args)
+    monkeypatch.setattr(aiport, "build_analyzer_ffmpeg_args", builder)
+    proc = _analyzer_stream_process()
+    proc.wait.side_effect = svc._cameras.clear
+
+    class Reader:
+        def __init__(self, *args, **kwargs):
+            self.index = 0
+
+        async def next_frame(self):
+            nonlocal now
+            self.index += 1
+            if self.index > 2:
+                return None
+            if self.index == 2 and reconnect:
+                (recording if reconnect == "recording" else source).restarts += 1
+                svc._cameras.clear()
+            offset = (self.index - 1) * 500
+            now = 100.125 + offset / 1000
+            return SimpleNamespace(
+                frame_index=self.index, frame=_make_jpeg(), arrival_mono=now - .125,
+                arrival_wall_ms=100_000 + offset, arrival_stream_ms=42_000 + offset,
+                arrival_mono_ms=100_000 + offset, relay_timing=None, relay_wall_ms=None,
+            )
+
+        def discard_pending(self):
+            pass
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(aiport, "_AnalyzerFrameReader", Reader)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), 3)
+    assert builder.call_args.kwargs["stream_width"] == 640
+    assert builder.call_args.kwargs["stream_height"] == 360
+    assert cam.frames_analyzed == (1 if reconnect else 2)
+    assert cam.recent_analyzer_lag_ms(now) == 375  # 250 ms source lag + 125 ms queue
+    assert cam.recent_analyzer_lag_ms(now + aiport.ANALYZER_LAG_WINDOW_S) == 0
+    cam.record_analyzer_lag(50, now + aiport.ANALYZER_LAG_WINDOW_S + 1)
+    assert cam.recent_analyzer_lag_ms(now + aiport.ANALYZER_LAG_WINDOW_S + 1) == 50

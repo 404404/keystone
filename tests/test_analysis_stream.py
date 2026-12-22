@@ -111,9 +111,10 @@ async def test_discovery_verifies_paired_uri_and_bounds():
     await site.start()
     port = site._server.sockets[0].getsockname()[1]
     try:
-        async def discover(selection, path="main"):
+        async def discover(selection, path="main", diagnostics=None):
             return await discover_onvif_substream(
                 f"rtsp://127.0.0.1/{path}", ports=(port,), analysis_stream=selection,
+                diagnostics=diagnostics,
             )
 
         assert (await discover("substream")).profile_token == "sub"
@@ -121,6 +122,15 @@ async def test_discovery_verifies_paired_uri_and_bounds():
         assert await discover("crop") is None
         assert await discover("other") is None
         assert await discover("sub", "unknown") is None
+        for selection, path, reason in (
+            ("crop", "main", "crop mismatch"),
+            ("other", "main", "video source mismatch"),
+            ("missing", "main", "profile not found"),
+            ("sub", "unknown", "paired profile not uniquely determined"),
+        ):
+            diagnostics = []
+            assert await discover(selection, path, diagnostics) is None
+            assert diagnostics == [reason]
     finally:
         await runner.cleanup()
 
@@ -366,3 +376,47 @@ def test_real_encoded_sampling_with_irregular_frames(tmp_path, codec):
     ], check=True, capture_output=True, text=True)
     hashes = [line.rsplit(",", 1)[-1].strip() for line in result.stdout.splitlines() if not line.startswith("#")]
     assert 0 < len(hashes) <= 10 and len(hashes) == len(set(hashes))
+
+
+@pytest.mark.parametrize(
+    "size,hardware,expected",
+    [
+        ((640, 360), False, "2"),
+        ((1280, 350), False, "2"),
+        ((2560, 1440), False, "4"),
+        ((5120, 1400), False, "4"),
+        ((None, None), False, "4"),
+        ((None, None), True, "2"),
+        ((2560, 1440), True, "2"),
+    ],
+)
+def test_analyzer_decoder_threads_use_input_dimensions(size, hardware, expected):
+    args = build_analyzer_ffmpeg_args(
+        ffmpeg_path="ffmpeg", stream_url="pipe:0", stdin_flv=True, detect_fps=1,
+        analyze_max_width=640, stream_width=size[0], stream_height=size[1],
+        vaapi_device="/dev/dri/renderD128" if hardware else None,
+    )
+    assert args[args.index("-threads") + 1] == expected
+
+
+def test_analysis_profile_rejection_reasons():
+    from keystone.onvif_substream import _analysis_profile_rejection
+
+    main = OnvifProfile("main", "H264", 2560, 1440, 25, 4096, "source", (0, 0, 2560, 1440))
+    sub = replace(main, token="sub", width=640, height=360)
+    assert _analysis_profile_rejection(sub, main) is None
+    assert _analysis_profile_rejection(replace(sub, source_verified=False), main) == "video source unverified"
+    assert _analysis_profile_rejection(replace(sub, source_token="other"), main) == "video source mismatch"
+    assert _analysis_profile_rejection(replace(sub, bounds=None), main) == "missing bounds"
+    assert _analysis_profile_rejection(replace(sub, bounds=(1, 0, 2559, 1440)), main) == "crop mismatch"
+    assert _analysis_profile_rejection(replace(sub, rotation=("ON", "90")), main) == "rotation mismatch"
+    assert _analysis_profile_rejection(replace(sub, encoding="H265"), main) == "unsupported encoding"
+
+
+def test_stream_target_does_not_merge_channel_aliases():
+    from keystone.onvif_substream import _same_stream_target
+
+    base = "rtsp://192.0.2.1/"
+    assert _same_stream_target(base + "stream1", base + "stream1")
+    assert not _same_stream_target(base + "stream1", base + "stream1&channel=1")
+    assert not _same_stream_target(base + "stream1&channel=1", base + "stream1&channel=2")

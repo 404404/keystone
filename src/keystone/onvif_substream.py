@@ -374,17 +374,29 @@ def select_substream_profiles(
     return [*preferred, *oversized]
 
 
+def _analysis_profile_rejection(profile: OnvifProfile, paired: OnvifProfile) -> str | None:
+    if not paired.source_token or not paired.source_verified or not profile.source_token or not profile.source_verified:
+        return "video source unverified"
+    if profile.source_token != paired.source_token:
+        return "video source mismatch"
+    if paired.bounds is None or profile.bounds is None:
+        return "missing bounds"
+    if profile.bounds != paired.bounds:
+        return "crop mismatch"
+    if profile.rotation != paired.rotation:
+        return "rotation mismatch"
+    if profile.encoding.upper() not in {"H264", "H.264"}:
+        return "unsupported encoding"
+    return None
+
+
 def select_analysis_profiles(
     profiles: list[OnvifProfile], paired: OnvifProfile, selection: str,
 ) -> list[OnvifProfile]:
     """Select only profiles with a verified source, crop and orientation."""
     if not paired.source_token or not paired.source_verified or paired.bounds is None:
         return []
-    compatible = [
-        p for p in profiles
-        if p.source_verified and p.source_token == paired.source_token and p.bounds == paired.bounds
-        and p.rotation == paired.rotation and p.encoding.upper() in {"H264", "H.264"}
-    ]
+    compatible = [p for p in profiles if _analysis_profile_rejection(p, paired) is None]
     if selection == "substream":
         return select_substream_profiles(compatible, main_width=paired.width)
     token = selection.removeprefix("profile:")
@@ -677,6 +689,7 @@ async def _discover_on_port(
     timeout: float,
     nonce_counts: dict[str, int],
     analysis_stream: str | None = None,
+    diagnostics: list[str] | None = None,
 ) -> tuple[bool, OnvifSubstream | None]:
     """Probe one ONVIF port. Returns ``(found_onvif_profiles, substream)``."""
     require_https = scheme == "https"
@@ -782,6 +795,7 @@ async def _discover_on_port(
     if not profiles or media_url is None:
         return False, None
 
+    all_profiles = profiles
     uri_cache: dict[str, str | None] = {}
 
     # On multi-source devices (dual-lens cameras, ONVIF NVRs/bridges), match the paired
@@ -806,9 +820,13 @@ async def _discover_on_port(
             )
             if prof_url and _same_stream_target(prof_url, stream_url):
                 if not profile.source_token:
+                    if diagnostics is not None:
+                        diagnostics.append("video source unverified")
                     return True, None
                 matched_sources.add(profile.source_token)
         if len(matched_sources) != 1:
+            if diagnostics is not None:
+                diagnostics.append("paired profile not uniquely determined")
             return True, None
         target_source = next(iter(matched_sources))
         profiles = [p for p in profiles if p.source_token == target_source]
@@ -826,8 +844,22 @@ async def _discover_on_port(
             if prof_url and _same_stream_target(prof_url, stream_url):
                 paired.append(profile)
         if len(paired) != 1 or not paired[0].source_token:
+            if diagnostics is not None:
+                diagnostics.append("paired profile not uniquely determined")
             return True, None
         candidates = select_analysis_profiles(profiles, paired[0], analysis_stream)
+        if not candidates and diagnostics is not None:
+            if analysis_stream == "substream":
+                requested = [p for p in profiles if p.width < paired[0].width]
+            else:
+                token = analysis_stream.removeprefix("profile:")
+                requested = [p for p in all_profiles if p.token == token]
+            reasons = list(dict.fromkeys(
+                reason for p in requested if (reason := _analysis_profile_rejection(p, paired[0]))
+            ))
+            diagnostics.append(", ".join(reasons) if reasons else (
+                "no compatible substream" if analysis_stream == "substream" else "profile not found"
+            ))
     else:
         candidates = select_substream_profiles(profiles, main_width=main_width)
     for profile in candidates:
@@ -856,6 +888,8 @@ async def _discover_on_port(
             bitrate_kbps=profile.bitrate_kbps,
             encoding=profile.encoding,
         )
+    if candidates and diagnostics is not None:
+        diagnostics.append("profile URI unavailable")
     return True, None
 
 
@@ -867,6 +901,7 @@ async def discover_onvif_substream(
     ports: tuple[int, ...] | None = None,
     session: aiohttp.ClientSession | None = None,
     analysis_stream: str | None = None,
+    diagnostics: list[str] | None = None,
 ) -> OnvifSubstream | None:
     """Discover a lower-resolution H.264 RTSP sub-stream from an ONVIF camera.
 
@@ -877,6 +912,8 @@ async def discover_onvif_substream(
     rtsp_scheme = parsed.scheme.lower()
     ok_port, _ = _parse_port(parsed)
     if rtsp_scheme not in ("rtsp", "rtsps") or not parsed.hostname or not ok_port:
+        if diagnostics is not None:
+            diagnostics.append("ONVIF discovery failed")
         return None
 
     host = parsed.hostname
@@ -913,9 +950,12 @@ async def discover_onvif_substream(
                 timeout=timeout,
                 nonce_counts=nonce_counts,
                 **({"analysis_stream": analysis_stream} if analysis_stream is not None else {}),
+                **({"diagnostics": diagnostics} if diagnostics is not None else {}),
             )
             if found_onvif:
                 return substream
+        if diagnostics is not None and not diagnostics:
+            diagnostics.append("ONVIF discovery failed")
         return None
     finally:
         if owns_session:

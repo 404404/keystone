@@ -584,8 +584,8 @@ def build_analyzer_ffmpeg_args(
     videotoolbox_format: str = "nv12",
     snapshot_max_width: int = 0,
     snapshot_fd: int | None = None,
-    stream_width: int = 1920,
-    stream_height: int = 1080,
+    stream_width: int | None = 1920,
+    stream_height: int | None = 1080,
     stdin_flv: bool = False,
     nonduplicating: bool = False,
 ) -> list[str]:
@@ -599,7 +599,10 @@ def build_analyzer_ffmpeg_args(
     # every frame of the main stream, so software decode of streams above 1080p (1088 is the coded
     # H.264 height) keeps more threads to stay real time. Hardware decode gains nothing from them.
     hw_decode = hwaccel_backend == "videotoolbox" or bool(vaapi_device)
-    decode_threads = 2 if hw_decode or stream_width * stream_height <= 1920 * 1088 else 4
+    small_stream = (
+        stream_width is not None and stream_height is not None and stream_width * stream_height <= 1920 * 1088
+    )
+    decode_threads = 2 if hw_decode or small_stream else 4
     replay = stream_url == "pipe:0" and not stdin_flv
     args = [
         ffmpeg_path,
@@ -2662,12 +2665,15 @@ class AiPortService:
                     await asyncio.sleep(1)
                     continue
                 selected = None
+                diagnostics: list[str] = []
                 try:
                     selected = await discover_onvif_substream(
                         cam.stream_url, main_width=cam.width, analysis_stream=cam.analysis_stream,
+                        diagnostics=diagnostics,
                     )
                 except Exception as exc:
                     LOG.debug("Analysis profile discovery failed for %s (%s)", cam.device_id, type(exc).__name__)
+                    diagnostics.append("ONVIF discovery failed")
                 relay = None
                 shared = False
                 if selected is not None:
@@ -2714,7 +2720,9 @@ class AiPortService:
                         cam, fallback, active="main" if fallback else None, reason="source unavailable",
                     )
                 else:
-                    reason = "profile validation failed" if selected is None else "source unavailable"
+                    reason = "source unavailable" if selected is not None else next(
+                        iter(diagnostics), "profile validation failed"
+                    )
                     fallback = cam.relay if cam.analysis_fallback == "main" else None
                     await self._set_analysis_source(
                         cam, fallback, active="main" if fallback else None, reason=reason,
@@ -4749,6 +4757,7 @@ class AiPortService:
                 detect_fps = min(self.config.aiport.detect_fps, source_fps)
                 recording_relay = cam.relay
                 recording_generation = cam.relay.restarts
+                source_generation = source.restarts
             else:
                 detect_fps = self.config.aiport.detect_fps
             cam.analysis_fps = detect_fps
@@ -4818,6 +4827,7 @@ class AiPortService:
             try:
                 if snapshot_width:
                     snapshot_frames = cam.snapshot_frames = AnalyzerSnapshotFrames()
+                dimensions = source.video_dimensions if independent else (cam.width, cam.height)
                 args = build_analyzer_ffmpeg_args(
                     ffmpeg_path=self.config.ffmpeg_path,
                     stream_url="pipe:0" if replay else cam.stream_url,
@@ -4829,8 +4839,8 @@ class AiPortService:
                     videotoolbox_format=videotoolbox_format,
                     snapshot_max_width=snapshot_width,
                     snapshot_fd=snapshot_frames.write_fd if snapshot_frames else None,
-                    stream_width=cam.width,
-                    stream_height=cam.height,
+                    stream_width=dimensions[0] if dimensions else None,
+                    stream_height=dimensions[1] if dimensions else None,
                     stdin_flv=local is not None,
                     nonduplicating=independent,
                 )
@@ -4911,7 +4921,9 @@ class AiPortService:
                     if sample_timing_failed:
                         break
                     if independent and (cam.relay is not recording_relay or not recording_relay.stream_established
-                                        or recording_relay.restarts != recording_generation or (local and local.closed)):
+                                        or recording_relay.restarts != recording_generation
+                                        or cam.analysis_relay is not source or source.restarts != source_generation
+                                        or (local and local.closed)):
                         break
                     if local is not None and local.overflowed:
                         break
@@ -4940,6 +4952,13 @@ class AiPortService:
                     read_wait_ms += chunk_wait_ms
                     frame_read_wait_ms += chunk_wait_ms
                     read_started_at = None
+                    # A relay can reconnect while the reader is awaiting a frame.
+                    if independent and (
+                        cam.relay is not recording_relay or recording_relay.restarts != recording_generation
+                        or not recording_relay.stream_established or cam.analysis_relay is not source
+                        or source.restarts != source_generation or (local and local.closed)
+                    ):
+                        break
                     for sample in samples:
                         if local is not None and local.overflowed:
                             break
@@ -5039,7 +5058,7 @@ class AiPortService:
                         if clock_epoch is not None and timing is None:
                             current_lag_ms = max(current_lag_ms, read_wall_ms - wall_ms)
                         current_lag_ms += queue_ms
-                        if timing is not None or clock_epoch is not None:
+                        if independent or timing is not None or clock_epoch is not None:
                             cam.record_analyzer_lag(current_lag_ms, analysis_mono)
                         if clock_epoch is None:
                             last_wall_ms = cam.tracker.last_frame_wall_ms
