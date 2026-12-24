@@ -2794,7 +2794,9 @@ class AiPortService:
     def _create_camera_relay(self, cam: PairedCameraState) -> FlvStreamRelay:
         def local_consumers_wanted() -> bool:
             # Keep the upstream alive across a decoder restart, even without Protect channels.
-            return any(task is not None and not task.done() for task in (cam.analyzer_task, cam.audio_vad_task))
+            return any(task is not None and not task.done() for task in (
+                cam.analysis_task, cam.analyzer_task, cam.audio_vad_task,
+            ))
 
         relay = FlvStreamRelay(
             ffmpeg_path=self.config.ffmpeg_path,
