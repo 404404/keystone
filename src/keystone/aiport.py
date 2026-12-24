@@ -2891,6 +2891,8 @@ class AiPortService:
             return None
         if cam.substream_relay is None:
             cam.substream_relay = self._create_substream_relay(cam, cam.substream_url)
+        if cam.audio:
+            cam.substream_relay.enable_audio()
         return cam.substream_relay
 
     def _schedule_substream_fallback(

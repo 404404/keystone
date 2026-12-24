@@ -83,6 +83,36 @@ async def test_failed_live_view_probe_does_not_stop_analysis_relay(tmp_path, mon
         await svc._stop_camera_pipelines(cam)
 
 
+@pytest.mark.parametrize("audio", [False, True])
+@pytest.mark.parametrize("channel", ["video2", "video3"])
+async def test_promoted_analysis_relay_enables_audio_for_later_preview(tmp_path, monkeypatch, audio, channel):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.audio = audio
+    cam.relay = svc._create_camera_relay(cam)
+    selected = SimpleNamespace(url="rtsp://192.0.2.1/sub", profile_token="sub",
+                               width=640, height=360, fps=5)
+    analysis = cam.analysis_relay = svc._create_substream_relay(cam, selected.url, analysis_only=True)
+    analysis._stream_established = True
+    monkeypatch.setattr(aiport, "discover_onvif_substream", AsyncMock(return_value=selected))
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", Mock())
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "wait_until_ready", AsyncMock(return_value=True))
+    try:
+        assert await svc._discover_and_attach_substream(cam, cam.stream_url)
+        assert cam.substream_relay is analysis and not analysis.include_audio
+        process = analysis._proc = Mock(returncode=None)
+        sink = {"avSerializer": {"destinations": ["tcp://192.0.2.2:7550"]}}
+        await svc._handle_change_video_settings({"deviceID": cam.device_id, "video": {channel: sink}})
+        assert cam.substream_relay is analysis
+        assert analysis.include_audio is audio
+        assert analysis._use_audio is audio
+        assert process.terminate.call_count == int(audio)
+    finally:
+        analysis._proc = None
+        await svc._stop_camera_pipelines(cam)
+        if not analysis.stopped:
+            await analysis.stop()
+
+
 class _FastAsyncio:
     def __getattr__(self, name):
         return getattr(asyncio, name)
