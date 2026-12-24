@@ -1225,6 +1225,7 @@ export function overallHealth(services: ServiceView[]): HealthView {
 export type DetectionKey = "person" | "vehicle" | "animal" | "face" | "licensePlate" | "package"
 
 export interface CameraView {
+  livePreview?: boolean
   id: string
   name: string
   showId: boolean
@@ -1292,6 +1293,7 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
       return {
         id,
         name,
+        ...(cam.livePreview ? { livePreview: true } : {}),
         showId: Boolean(id) && name !== id,
         resolution: width && height ? `${width}×${height}` : "—",
         fps: num(cam.fps),

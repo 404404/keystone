@@ -1,3 +1,5 @@
+import { useState } from "react"
+import { LivePreview } from "@/components/live-preview"
 import type { LucideIcon } from "lucide-react"
 import { AudioLines, Car, Cctv, Package, PawPrint, RectangleHorizontal, ScanFace, User } from "lucide-react"
 import { cn } from "cn"
@@ -99,6 +101,8 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
   cameraCounts: Record<string, number> | null
 }) {
   const totals = cameraTotals(cameras)
+  const [selected, setSelected] = useState("")
+  const active = cameras.find(cam => cam.livePreview && cam.id === selected)
   return (
     <section id="cameras" className="scroll-mt-28">
       <SectionHead
@@ -121,6 +125,7 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
         </Empty>
       ) : (
         <div className="overflow-hidden rounded-lg border bg-card">
+          {active && <LivePreview key={active.id} id={active.id} name={active.name} close={() => setSelected("")} />}
           <Table>
             <TableHeader>
               <TableRow className="hover:bg-transparent">
@@ -149,7 +154,14 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
                         <TooltipContent>{STATE_COPY[cam.state]}</TooltipContent>
                       </Tooltip>
                       <div className="min-w-0">
-                        <p className="truncate font-medium">{cam.name}</p>
+                        {cam.livePreview ? (
+                          <button type="button" className="flex max-w-full items-center gap-2 font-medium hover:underline"
+                            aria-label={`Live preview of ${cam.name}`} aria-expanded={active?.id === cam.id}
+                            onClick={() => setSelected(active?.id === cam.id ? "" : cam.id)}>
+                            <span className="truncate">{cam.name}</span>
+                            <Cctv className="size-4 shrink-0 text-info" />
+                          </button>
+                        ) : <p className="truncate font-medium">{cam.name}</p>}
                         {cam.showId && <p className="truncate font-mono text-[11px] text-muted-foreground">{cam.id}</p>}
                       </div>
                     </div>

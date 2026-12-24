@@ -243,6 +243,7 @@ def create_status_app(
     *,
     history: HistoryStore | None = None,
     allowed_clients: Iterable[str] = (),
+    live_preview: Handler | None = None,
 ) -> web.Application:
     networks = [parse_peer_network(entry) for entry in allowed_clients]
 
@@ -344,6 +345,17 @@ def create_status_app(
             headers={"Content-Type": METRICS_CONTENT_TYPE, "Cache-Control": "no-store"},
         )
 
+    if live_preview:
+        async def preview(request: web.Request) -> web.StreamResponse:
+            # A public status page must not implicitly expose video to the network.
+            remote = normalize_ip(request.remote)
+            if not networks and (not remote or not ip_address(remote).is_loopback):
+                raise web.HTTPForbidden()
+            if request.headers.get("X-Keystone-Preview") != "1":
+                raise web.HTTPForbidden()
+            return await live_preview(request)
+
+        app.router.add_get("/api/live/{device}", preview, allow_head=False)
     app.router.add_get("/", index)
     app.router.add_get("/api/status", api_status)
     app.router.add_get("/api/events", api_events)

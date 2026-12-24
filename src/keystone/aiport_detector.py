@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from .aiport_camera_clock import CLOCK_STEP_TOLERANCE_MS
 from .aiport_motion import MATCH_GATE, Kinematics, box_geometry, min_cost_matching, prior_for
@@ -122,6 +122,28 @@ class Detection:
     box_norm: tuple[float, float, float, float]  # [x1, y1, x2, y2] in 0..1
     vehicle_type: str | None = None
     plate: PlateDetection | None = None
+
+
+class MainStreamSnapshot(bytes):
+    """Keep an unmodified JPEG for crops and draw only on the exported full view."""
+
+    def __init__(self, jpeg: bytes, detections: list[Detection]) -> None:
+        self.boxes = tuple(det.box_norm for det in detections)
+
+    def __new__(cls, jpeg: bytes, detections: list[Detection]):
+        return super().__new__(cls, jpeg)
+
+    def annotated(self, image: Image.Image) -> bytes:
+        draw = ImageDraw.Draw(image)
+        w, h = image.size
+        for x1, y1, x2, y2 in self.boxes:
+            draw.rectangle(
+                (round(x1 * (w - 1)), round(y1 * (h - 1)), round(x2 * (w - 1)), round(y2 * (h - 1))),
+                outline=(0, 255, 128), width=max(3, round(w / 480)),
+            )
+        output = BytesIO()
+        image.save(output, format="JPEG", quality=92)
+        return output.getvalue()
 
 
 def _iou_norm(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
@@ -1439,6 +1461,9 @@ class SmartDetectTracker:
     def _live_tracks(self) -> list[_Track]:
         return [tr for tr in self._tracks.values() if tr.confirmed and not tr.stationary]
 
+    def preview_boxes(self) -> dict[int, tuple[float, float, float, float]]:
+        return {t.tracker_id: t.box_norm for t in self._live_tracks() if not t.missed_frames}
+
     def _line_loiter_changed(self) -> bool:
         """True when a crossing, loiter trigger, or line/loiter leave must be reported right away."""
         if self._line_deltas:
@@ -2260,9 +2285,12 @@ class SmartDetectTracker:
 
             if not full_fov_name:
                 full_fov_name = f"smartdetectsnap_zone_fullfov_{tr.tracker_id}_{tr.best_wall_ms}.jpg"
-                self.snapshots.put(full_fov_name, tr.best_frame_bytes)
-                with Image.open(BytesIO(tr.best_frame_bytes)) as full_img:
+                full_frame = tr.best_frame_bytes
+                with Image.open(BytesIO(full_frame)) as full_img:
                     full_fov_w, full_fov_h = full_img.size
+                    if isinstance(full_frame, MainStreamSnapshot):
+                        full_frame = full_frame.annotated(full_img)
+                self.snapshots.put(full_fov_name, full_frame)
 
             conf_int = max(1, min(99, round(tr.best_conf * 100)))
             x, y, bw, bh = tr.best_box_1000

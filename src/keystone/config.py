@@ -439,6 +439,8 @@ class AiPortConfig:
     flv_audio_header_timeout: float = 15.0
     # Query ONVIF Media GetProfiles/GetStreamUri so Protect video2/video3 use a native H.264 substream.
     substream_discovery: bool = True
+    protect_overlay: bool = False
+    detection_stream: str = "auto"  # main disables cross-stream coordinate mapping
     # Optional CLIP check before a YOLOX animal candidate reaches the smart-event tracker.
     animal_clip_verify: bool = False
     animal_clip_min_margin: float = -0.02
@@ -700,6 +702,10 @@ class Config:
         if not 0 <= reentry <= 60:
             raise ValueError("aiport.reentry_seconds must be between 0 and 60")
         self.aiport.reentry_seconds = reentry
+        if not isinstance(self.aiport.protect_overlay, bool):
+            raise ValueError("aiport.protect_overlay must be a boolean")
+        if self.aiport.detection_stream not in ("auto", "main"):
+            raise ValueError("aiport.detection_stream must be auto or main")
         if isinstance(self.aiport.substream_discovery, str):
             self.aiport.substream_discovery = _as_bool(self.aiport.substream_discovery)
         if not isinstance(self.aiport.substream_discovery, bool):
@@ -1249,6 +1255,8 @@ def load_config(
         ),
         ("AIPORT_AUDIO_ALARMS_MIN_DBFS", cfg.aiport, "audio_alarms_min_dbfs", float),
         ("AIPORT_FLV_AUDIO_HEADER_TIMEOUT", cfg.aiport, "flv_audio_header_timeout", float),
+        ("AIPORT_PROTECT_OVERLAY", cfg.aiport, "protect_overlay", _as_bool),
+        ("AIPORT_DETECTION_STREAM", cfg.aiport, "detection_stream", str),
         ("AIPORT_SUBSTREAM_DISCOVERY", cfg.aiport, "substream_discovery", _as_bool),
         ("AIPORT_ANIMAL_CLIP_VERIFY", cfg.aiport, "animal_clip_verify", _as_bool),
         ("AIPORT_ANIMAL_CLIP_MIN_MARGIN", cfg.aiport, "animal_clip_min_margin", float),

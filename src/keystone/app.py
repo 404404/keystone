@@ -151,6 +151,11 @@ class KeystoneRuntime:
                 cameras[cid] = cam.name
         return cameras
 
+    async def _live_preview(self, request: web.Request) -> web.StreamResponse:
+        if not self.aiport:
+            raise web.HTTPNotFound()
+        return await self.aiport.live_preview(request)
+
     def get_status(self) -> dict[str, Any]:
         ai_key = self.config.device.enabled
         console_info = (self.store.state.get("console_info") or {}) if self.store else {}
@@ -551,6 +556,7 @@ class KeystoneRuntime:
                 self._live_activity,
                 history=self.history,
                 allowed_clients=self.config.web.allowed_clients,
+                live_preview=self._live_preview,
             )
             self._web_runner = web.AppRunner(ui_app, access_log=None)
             await self._web_runner.setup()

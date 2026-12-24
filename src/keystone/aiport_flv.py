@@ -11,7 +11,7 @@ import re
 import ssl
 import struct
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from typing import BinaryIO
 from urllib.parse import parse_qs, urlsplit
@@ -398,6 +398,10 @@ class LocalFlvSubscription:
         live_ms = self.live_ts_ms + round((now_mono - self.live_mono) * 1000)
         return frame_ms, max(0, live_ms - ready_ms)
 
+    def arrival_mono(self, frame_ms: int) -> float:
+        """Estimate frame arrival against this subscription's latest FLV timestamp."""
+        return self.live_mono + (frame_ms - self.live_ts_ms) / 1000
+
     def mark_live(self, ts_ms: int) -> None:
         if ts_ms - self.live_ts_ms > _LOCAL_GAP_MS:
             self.late_from_ms, self.late_until_ms = self.live_ts_ms, ts_ms
@@ -522,6 +526,8 @@ class FlvStreamRelay:
         self._aac_sequence: bytes | None = None
         self._keyframe: tuple[int, bytes] | None = None
         self._keyframe_at = 0.0
+        self._previous_gop: list[tuple[int, bytes]] = []
+        self._video_head: tuple[int, float] | None = None
         self._gop: list[tuple[int, bytes]] = []
         self._media_changed = asyncio.Event()
         self._snapshot_waiters = 0
@@ -630,7 +636,34 @@ class FlvStreamRelay:
         self._keyframe = None
         self._keyframe_at = 0.0
         self._gop = []
+        self._previous_gop = []
+        self._video_head = None
         self._media_changed.set()
+
+    def snapshot_at(self, target_mono: float) -> tuple[bytes, int] | None:
+        """Return a bounded local FLV and display-frame index near an estimated arrival time."""
+        if not self._avc_sequence or not self._video_head:
+            return None
+        head_ms, head_mono = self._video_head
+        target_ms = head_ms + round((target_mono - head_mono) * 1000)
+        best = None
+        error = 151
+        for gop in (self._gop, self._previous_gop):
+            # AVC composition time is a signed 24-bit offset from DTS. FFmpeg's
+            # select filter numbers decoded pictures in presentation order.
+            video = [(ts, wire) for ts, wire in gop if wire[0] == _FLV_VIDEO and wire[12] == 1]
+            pts = sorted(ts + int.from_bytes(wire[13:16], "big", signed=True) for ts, wire in video)
+            for index, stamp in enumerate(pts):
+                delta = abs(stamp - target_ms)
+                if delta < error:
+                    error = delta
+                    best = video, index
+        if best is None:
+            return None
+        video, index = best
+        sequence = build_flv_tag(_FLV_VIDEO, self._avc_sequence, video[0][0], extended=False)
+        tags = [wire[:-_EXTENDED_TRAILER.size] for _, wire in video]
+        return b"".join([_local_header(_FLV_VIDEO), sequence, *tags]), index
 
     async def snapshot_keyframe_flv(
         self, timeout: float = 2.0, *, max_age: float = 10.0,
@@ -1242,7 +1275,10 @@ class FlvStreamRelay:
                 self._clock_backoff = 1.0
                 self._clock_retry_at = 0.0
 
-    async def _stream_flv(self, args: list[str], *, probe_write: BinaryIO | None = None) -> None:
+    async def _stream_flv(
+        self, args: list[str], *, probe_write: BinaryIO | None = None,
+        feed: Callable[[asyncio.StreamWriter], Awaitable[None]] | None = None,
+    ) -> None:
         # Dial all registered sinks concurrently while ffmpeg starts pulling RTSP
         for sink in list(self._sinks.values()):
             self._maybe_start_sink_connect(sink)
@@ -1251,9 +1287,14 @@ class FlvStreamRelay:
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **({"stdin": asyncio.subprocess.PIPE} if feed else {}),
             **({"pass_fds": (probe_write.fileno(),)} if probe_write is not None else {}),
         )
         self._proc = proc
+        feeder = None
+        if feed:
+            assert proc.stdin
+            feeder = asyncio.create_task(feed(proc.stdin))
         if probe_write is not None:
             probe_write.close()
         assert proc.stdout is not None
@@ -1350,6 +1391,8 @@ class FlvStreamRelay:
                         local_gop_tags = []
                         local_gop_bytes = 0
                         self._gop = []
+                        self._previous_gop = []
+                        self._video_head = None
                     self._avc_sequence = data
                     self._publish_local(tag_type, build_flv_tag(_FLV_VIDEO, data, ts_ms, extended=False), ts_ms)
                     seq_wire = build_flv_tag(_FLV_VIDEO, cached_avc_seq, ts_ms)
@@ -1416,6 +1459,9 @@ class FlvStreamRelay:
                     self._keyframe = local_gop_tags[0]
                     self._keyframe_at = now_mono
                     self._media_changed.set()
+                    self._previous_gop = self._gop
+                if tag_type == _FLV_VIDEO:
+                    self._video_head = (ts_ms, now_mono)
                 self._gop = local_gop_tags
                 if tag_type in (_FLV_VIDEO, _FLV_AUDIO):
                     self._publish_local(tag_type, std_wire, ts_ms)
@@ -1465,6 +1511,9 @@ class FlvStreamRelay:
 
                 self.running = any_active and bool(self._sinks)
         finally:
+            if feeder:
+                feeder.cancel()
+                await asyncio.gather(feeder, return_exceptions=True)
             await terminate_process(proc)
             self._proc = None
             if self._stopped:

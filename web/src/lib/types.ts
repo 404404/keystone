@@ -226,6 +226,7 @@ export interface ChannelInfo {
 }
 
 export interface PairedCamera {
+  livePreview?: boolean
   deviceId?: string
   name?: string
   width?: number

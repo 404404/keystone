@@ -4925,3 +4925,228 @@ async def test_analyzer_loop_passes_camera_size_to_decoder_threads(tmp_path, mon
     await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=10)
     args = launched[0]
     assert args[args.index("-threads") + 1] == threads
+
+
+async def test_shared_substream_detection_and_main_snapshot(tmp_path):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("requires ffmpeg")
+    cfg = Config(state_dir=tmp_path)
+    cfg.resolve_defaults()
+    cfg.ffmpeg_path = ffmpeg
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())
+    cam = PairedCameraState(device_id="CAM", stream_url="rtsp://192.0.2.1/main", width=1280, height=720)
+    cam.relay = main = svc._create_camera_relay(cam)
+    cam.substream_url = "rtsp://192.0.2.1/sub"
+    cam.substream_relay = sub = svc._create_substream_relay(cam, cam.substream_url)
+    cam.substream_ready = True
+    cam.substream_width, cam.substream_height = 640, 480
+    assert not svc._can_analyze_substream(cam)
+    cam.substream_height = 360
+    assert svc._can_analyze_substream(cam)
+    cfg.aiport.detection_stream = "main"
+    assert not svc._can_analyze_substream(cam)
+    cfg.aiport.detection_stream = "auto"
+    for relay, size in [(main, "1280x720"), (sub, "640x360")]:
+        encoded = await _encode_test_flv(ffmpeg, size, 8)
+        for kind, ts, body in _standard_flv_tags(encoded):
+            if kind != 9:
+                continue
+            if body[1] == 0:
+                relay._avc_sequence = body
+            elif body[1] == 1:
+                relay._gop.append((ts, aiport_flv.build_flv_tag(kind, body, ts)))
+                relay._video_head = ts, 10 + ts / 1000
+    main._previous_gop, main._gop = main._gop, []
+    assert main.snapshot_at(9.8) is None
+    assert main.snapshot_at(10.5)[1] == 4
+    jpeg = await svc._matched_snapshot(main, 10.5, 1920)
+    assert jpeg and Image.open(BytesIO(jpeg)).size == (1280, 720)
+    det = Detection("person", 0.98, (250, 250, 500, 500), (0.25, 0.25, 0.75, 0.75))
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer())
+    frame = aiport.MainStreamSnapshot(jpeg, [det])
+    tracker.update([det], frame, wall_ms=1000, stream_ms=0)
+    leave, = tracker.update([], b"", wall_ms=7000, stream_ms=6000)
+    full = tracker.snapshots.get(leave["smartDetectSnapshotFullFoV"])
+    with Image.open(BytesIO(full)) as img:
+        assert img.size == (1280, 720)
+        assert img.getpixel((321, 300))[1] > 180
+    assert Image.open(BytesIO(frame)).getpixel((321, 300))[1] < 20
+    main._reset_local_media()
+    assert main.snapshot_at(10.5) is None
+
+
+async def test_analyzer_switches_shared_inputs_without_rtsp(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.ffmpeg_hwaccel = "none"
+    cam.relay = main = svc._create_camera_relay(cam)
+    cam.substream_url = "rtsp://192.0.2.1/sub"
+    cam.substream_relay = sub = svc._create_substream_relay(cam, cam.substream_url)
+    cam.substream_width, cam.substream_height = 640, 360
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
+    inputs = []
+    for relay in (main, sub):
+        relay._avc_sequence = b"\x17\x00" + bytes(8)
+        relay._gop = [(ts, aiport_flv.build_flv_tag(9, b"\x17\x01" + bytes(8), ts)) for ts in (0, 2000)]
+    # Disable the split pipe in main-only mode for this simulated decoder.
+    svc.config.aiport.snapshot_max_width = 0
+
+    async def read(_size):
+        if len(inputs) == 1:
+            cam.substream_ready = True
+        elif len(inputs) == 2:
+            sub.unavailable = True
+        else:
+            svc._cameras.clear()
+            return b""
+        return _make_jpeg()
+
+    async def decoder(*args, **kwargs):
+        inputs.append((args[args.index("-i") + 1], len(main._local_subscribers), len(sub._local_subscribers)))
+        stdin = SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), is_closing=lambda: False, transport=None)
+        return SimpleNamespace(
+            stdin=stdin, stdout=SimpleNamespace(read=read), stderr=None,
+            returncode=0, wait=AsyncMock(return_value=0),
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", decoder)
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), 3)
+    assert inputs == [("pipe:0", 1, 0), ("pipe:0", 0, 1), ("pipe:0", 1, 0)]
+    assert not main._local_subscribers and not sub._local_subscribers
+
+
+def test_preview_interpolates_tracks_and_expires_stale_boxes():
+    cam = PairedCameraState("CAM", "")
+    cam.overlay.append((5, {1: (0, 0, .5, .5)}))
+    cam.overlay.append((6, {1: (.5, .5, 1, 1)}))
+    assert aiport.preview_boxes_at(cam, 4, 1) == []
+    assert aiport.preview_boxes_at(cam, 5.5, 1) == [(.25, .25, .75, .75)]
+    assert aiport.preview_boxes_at(cam, 8, 1) == []
+    cam.overlay.append((7, {}))
+    assert aiport.preview_boxes_at(cam, 7, 1) == []
+
+
+async def test_live_viewers_share_decoder_and_release_on_disconnect(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from keystone.web_ui import create_status_app
+
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.relay = svc._create_camera_relay(cam)
+    starts = []
+    stopped = asyncio.Event()
+
+    async def producer(camera, relay):
+        starts.append(relay)
+        try:
+            while True:
+                svc._broadcast_preview(camera, b"frame")
+                await asyncio.sleep(0.01)
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(svc, "_preview_frames", producer)
+    app = create_status_app(dict, list, live_preview=svc.live_preview)
+    async with TestClient(TestServer(app)) as client:
+        path = "/api/live/GATE"
+        headers = {"X-Keystone-Preview": "1"}
+        assert (await client.get(path)).status == 403
+        assert (await client.get("/api/live/unknown", headers=headers)).status == 404
+        one = await client.get(path, headers=headers)
+        two = await client.get(path, headers=headers)
+        assert await one.content.readexactly(5) == await two.content.readexactly(5) == b"frame"
+        assert starts == [cam.relay]
+        one.close()
+        assert await two.content.readexactly(5) == b"frame"
+        two.close()
+        await asyncio.wait_for(stopped.wait(), 2)
+        assert not cam.viewers and cam.preview_task is None
+
+
+async def test_protect_medium_overlay_extended_flv_loopback(tmp_path, monkeypatch):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("requires ffmpeg")
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.protect_overlay = True
+    svc.config.ffmpeg_path = ffmpeg
+    cam.width, cam.height = 640, 360
+    main = cam.relay = svc._create_camera_relay(cam)
+    monkeypatch.setattr(main, "start", lambda: None)
+    main.set_channel("video1", "tcp://192.0.2.1:7550", "clean")
+    video = await _encode_test_flv(ffmpeg, "640x360", 40)
+    for kind, ts, body in _standard_flv_tags(video):
+        if kind == 9 and body[1] == 0:
+            main._avc_sequence = body
+        elif kind == 9 and body[1] == 1:
+            main._gop.append((ts, aiport_flv.build_flv_tag(kind, body, ts)))
+    done = asyncio.Event()
+    received = bytearray()
+
+    async def sink(reader, writer):
+        try:
+            received.extend(await reader.readexactly(13))
+            while True:
+                header = await reader.readexactly(11)
+                payload = await reader.readexactly(int.from_bytes(header[1:4], "big") + 20)
+                received.extend(header + payload)
+                if header[0] == 9 and int.from_bytes(header[4:7], "big") >= 1600:
+                    done.set()
+                    await reader.read()
+                    return
+        except asyncio.IncompleteReadError:
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(sink, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    async def route(dest):
+        await svc._handle_change_video_settings({
+            "deviceID": cam.device_id, "video": {"video2": {"avSerializer": {
+                "destinations": [dest], "parameters": {"streamName": "boxed"},
+            }}},
+        })
+
+    try:
+        await route(f"tcp://127.0.0.1:{port}")
+        assert cam.native_overlay.source is main
+        assert main.active_channels == ["video1"]
+        start = aiport.time.monotonic() - 4.875
+        cam.overlay.extend([(start, {1: (.1, .2, .3, .8)}), (start + 1, {1: (.6, .2, .8, .8)})])
+        await asyncio.wait_for(done.wait(), 8)
+        assert len(main._local_subscribers) == 1
+    finally:
+        await route("file:///dev/null")
+        server.close()
+        await server.wait_closed()
+    assert cam.native_overlay is None and not main._local_subscribers
+    assert main.active_channels == ["video1"]
+    tags = _standard_flv_tags(bytes(received), extended=True)
+    assert b"boxed" in received and b"onClockSync" in received
+    flv = aiport_flv._local_header(9) + b"".join(
+        aiport_flv.build_flv_tag(kind, body, ts, extended=False) for kind, ts, body in tags if kind == 9
+    )
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg, "-loglevel", "error", "-f", "flv", "-i", "pipe:0", "-pix_fmt", "rgb24",
+        "-f", "rawvideo", "pipe:1", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+    )
+    raw, _ = await proc.communicate(flv)
+    assert proc.returncode == 0
+    frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 360, 640, 3)
+    left = [np.flatnonzero(frame[180, :, 1] > 160)[0] for frame in frames if frame[180, :, 1].max() > 160]
+    assert min(left) < 200 and max(left) > 370
+
+
+async def test_native_overlay_failure_restores_clean_medium(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.protect_overlay = True
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
+    cam.relay = svc._create_camera_relay(cam)
+    cam.channels["video2"] = ("tcp://192.0.2.1:7550", "medium")
+    svc._start_native_overlay(cam, *cam.channels["video2"])
+    assert not cam.relay.active_channels
+    cam.native_overlay._on_unavailable()
+    assert cam.native_overlay is None
+    assert cam.relay.active_channels == ["video2"]
