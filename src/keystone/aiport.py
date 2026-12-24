@@ -23,7 +23,7 @@ import time
 import uuid
 import zlib
 from collections import Counter, deque
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from io import BytesIO
@@ -298,7 +298,7 @@ def parse_protect_camera_names(
 
 async def poll_protect_camera_names(
     config: Config,
-    on_cameras: Callable[[Any], None],
+    on_cameras: Callable[[Any], None | Awaitable[None]],
 ) -> None:
     """Periodically refresh Protect camera names via the Integration API."""
     controller = config.controller
@@ -333,7 +333,9 @@ async def poll_protect_camera_names(
                     if response.status != 200:
                         LOG.warning("Protect camera name lookup returned HTTP %d", response.status)
                     else:
-                        on_cameras(await response.json())
+                        result = on_cameras(await response.json())
+                        if asyncio.iscoroutine(result):
+                            await result
             except (OSError, ValueError, aiohttp.ClientError) as exc:
                 LOG.warning("Protect camera name lookup failed (%s)", type(exc).__name__)
             await asyncio.sleep(CAMERA_NAME_REFRESH_SECONDS)
@@ -1604,7 +1606,8 @@ class AiPortService:
         self._protect_camera_names, self._protect_camera_display_names = (
             parse_protect_camera_names(cameras, self.config.cameras)
         )
-        ids_by_mac: dict[str, str] = {}
+        ids_by_mac: dict[str, set[str]] = {}
+        macs_by_id: dict[str, set[str]] = {}
         for camera in cameras:
             if not isinstance(camera, dict):
                 continue
@@ -1613,8 +1616,44 @@ class AiPortService:
             cam_id = raw_id.strip() if isinstance(raw_id, str) else ""
             cam_mac = raw_mac.strip() if isinstance(raw_mac, str) else ""
             if cam_id and cam_mac:
-                ids_by_mac[normalize_camera_id(cam_mac)] = cam_id
-        self._protect_camera_ids_by_mac = ids_by_mac
+                mac, ident = normalize_camera_id(cam_mac), normalize_camera_id(cam_id)
+                if mac and ident:
+                    ids_by_mac.setdefault(mac, set()).add(ident)
+                    macs_by_id.setdefault(ident, set()).add(mac)
+        # An ambiguous binding must never select another camera's spatial settings.
+        self._protect_camera_ids_by_mac = {
+            mac: ident for mac, ids in ids_by_mac.items() if len(ids) == 1
+            for ident in ids if len(macs_by_id[ident]) == 1 and (ident not in ids_by_mac or ident == mac)
+        }
+
+    async def _refresh_protect_camera_names(self, cameras: Any) -> None:
+        """Apply feature binding changes without restarting recording or analysis."""
+        async with self._cameras_lock:
+            previous_ids = self._protect_camera_ids_by_mac
+            before = {
+                cam.device_id: (
+                    self._camera_feature_enabled(cam.device_id, "hdSnapshotsEnabled"),
+                    self._camera_feature_enabled(cam.device_id, "protectOverlayEnabled"),
+                    self._plate_osd_config(cam.device_id),
+                ) for cam in self._cameras.values()
+            }
+            self._update_camera_names(cameras)
+            for cam in self._cameras.values():
+                previous = before[cam.device_id]
+                osd = self._plate_osd_config(cam.device_id)
+                mac = normalize_camera_id(cam.device_id)
+                rebound = mac in previous_ids and previous_ids[mac] != self._protect_camera_ids_by_mac.get(mac)
+                if rebound:
+                    await self.hd_snapshots.stop(cam.device_id)
+                    if cam.native_overlay:
+                        await self._restore_clean_video2(cam, cam.native_overlay)
+                if (previous[2] != osd or rebound) and previous[2]["enabled"] and osd["enabled"]:
+                    await self.plate_osd.stop(cam.device_id)
+                if previous != (
+                    self._camera_feature_enabled(cam.device_id, "hdSnapshotsEnabled"),
+                    self._camera_feature_enabled(cam.device_id, "protectOverlayEnabled"), osd,
+                ):
+                    await self._apply_camera_feature_settings(cam)
 
 
     def _camera_confidence_threshold(self, device_id: str) -> float | dict[str, float] | None:
@@ -2382,7 +2421,7 @@ class AiPortService:
         )
         if self.config.controller.api_key:
             self._camera_names_task = asyncio.create_task(
-                poll_protect_camera_names(self.config, self._update_camera_names),
+                poll_protect_camera_names(self.config, self._refresh_protect_camera_names),
                 name="keystone-aiport-camera-names",
             )
 
@@ -4033,16 +4072,37 @@ class AiPortService:
             valid[device_id] = clean_entry
         return valid
 
+    def _camera_feature_values(self, device: str, settings: Mapping[str, Any]) -> list[Any]:
+        """Return explicitly configured values in MAC, then verified Protect ID order."""
+        mac = normalize_camera_id(device)
+        ident = self._protect_camera_ids_by_mac.get(mac)
+        return [settings[key] for key in dict.fromkeys((mac, ident)) if key and key in settings]
+
     def _camera_feature_enabled(self, device: str, key: str) -> bool:
-        defaults = {
-            "hdSnapshotsEnabled": self.config.aiport.hd_snapshot_cameras.get(device, self.config.aiport.hd_snapshots),
-            "protectOverlayEnabled": self.config.aiport.protect_overlay_cameras.get(device, self.config.aiport.protect_overlay),
-            "plateOsdEnabled": bool((self.config.aiport.plate_osd.get(device) or {}).get("enabled")),
-        }
-        return self._analysis_profiles.get(device, {}).get(key, defaults[key])
+        saved = self._analysis_profiles.get(normalize_camera_id(device), {})
+        if key in saved:
+            return saved[key]
+        config = self.config.aiport
+        if key == "plateOsdEnabled":
+            return next((bool(entry["enabled"]) for entry in self._camera_feature_values(device, config.plate_osd)
+                         if isinstance(entry, Mapping) and "enabled" in entry), False)
+        settings, default = {
+            "hdSnapshotsEnabled": (config.hd_snapshot_cameras, config.hd_snapshots),
+            "protectOverlayEnabled": (config.protect_overlay_cameras, config.protect_overlay),
+        }[key]
+        return next(iter(self._camera_feature_values(device, settings)), default)
 
     def _plate_osd_config(self, device: str) -> dict[str, Any]:
-        raw = dict(self.config.aiport.plate_osd.get(device) or {})
+        entries = [entry for entry in self._camera_feature_values(device, self.config.aiport.plate_osd)
+                   if isinstance(entry, Mapping)]
+        # Regions and their source define one coordinate space. Never combine
+        # a MAC's spatial settings with an alias's regions or source.
+        spatial = {"regions", "source", "region_hint"}
+        raw = {key: value for entry in reversed(entries) for key, value in entry.items() if key not in spatial}
+        for entry in entries:
+            if spatial.intersection(entry):
+                raw.update({key: entry[key] for key in spatial if key in entry})
+                break
         raw["enabled"] = self._camera_feature_enabled(device, "plateOsdEnabled")
         return raw
 
@@ -5445,8 +5505,11 @@ class AiPortService:
         return relay
 
     async def _apply_camera_feature_settings(self, cam: PairedCameraState) -> None:
+        snapshots_enabled = self._camera_feature_enabled(cam.device_id, "hdSnapshotsEnabled")
         if cam.relay:
-            cam.relay.retain_previous_gop = self._camera_feature_enabled(cam.device_id, "hdSnapshotsEnabled")
+            cam.relay.retain_previous_gop = snapshots_enabled
+        if not snapshots_enabled:
+            await self.hd_snapshots.stop(cam.device_id)
         if cam.native_overlay and not self._camera_feature_enabled(cam.device_id, "protectOverlayEnabled"):
             await self._restore_clean_video2(cam, cam.native_overlay)
         if not self._camera_feature_enabled(cam.device_id, "plateOsdEnabled"):
