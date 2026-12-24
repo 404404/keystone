@@ -8,6 +8,11 @@ rollback notes for feature boundaries.
 
 ## Local checks
 
+The initial integration candidate passed the checks below. Final follow-up
+changes added configurable preview/overlay rates, runtime status, bounded
+snapshot upload coordination and hybrid OCR triggers. See
+[final checks](final-checks.md) for the final candidate's results.
+
 - Python: 5,520 passed, 12 skipped; full suite in a network-isolated container.
   The original audio regression cases passed on the unmodified baseline (6 cases)
   and in the candidate suite. The full container lacked local Tesseract; all
