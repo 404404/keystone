@@ -1131,6 +1131,13 @@ class FlvStreamRelay:
             self._audio_wanted is None or bool(self._sinks) or self._audio_wanted()
         )
 
+    def enable_audio(self) -> None:
+        """Enable audio when a video-only local relay gains a Protect sink."""
+        if not self.include_audio:
+            self.include_audio = True
+            self._use_audio = True
+            self.refresh_audio()
+
     def refresh_audio(self) -> None:
         """Reconnect a video-only upstream when a consumer starts requiring audio."""
         proc = self._proc
@@ -1264,6 +1271,10 @@ class FlvStreamRelay:
     @property
     def stream_established(self) -> bool:
         return self._stream_established
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
 
     @property
     def consecutive_failures(self) -> int:

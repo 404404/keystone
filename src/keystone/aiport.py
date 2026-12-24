@@ -282,6 +282,8 @@ class PairedCameraState:
     analysis_fallback: str = "retry"
     analysis_task: asyncio.Task[None] | None = None
     analysis_relay: FlvStreamRelay | None = None
+    # Publish the candidate while it is being probed so preview recovery can share it.
+    analysis_probe_relay: FlvStreamRelay | None = None
     analysis_active: str | None = None
     analysis_profile: str | None = None
     analysis_reason: str | None = None
@@ -2713,9 +2715,10 @@ class AiPortService:
                     continue
                 selected = None
                 diagnostics: list[str] = []
+                stream_url = cam.stream_url
                 try:
                     selected = await discover_onvif_substream(
-                        cam.stream_url, main_width=cam.width, analysis_stream=cam.analysis_stream,
+                        stream_url, main_width=cam.width, analysis_stream=cam.analysis_stream,
                         diagnostics=diagnostics,
                     )
                 except Exception as exc:
@@ -2724,27 +2727,40 @@ class AiPortService:
                 relay = None
                 shared = False
                 if selected is not None:
-                    if _same_stream_target(selected.url, cam.stream_url):
-                        relay = cam.relay
-                    elif cam.substream_ready and _same_stream_target(selected.url, cam.substream_url):
-                        relay = await self._ensure_substream_relay(cam)
-                        shared = True
-                    else:
-                        LOG.info("AI Port analysis for %s requires an additional RTSP session", cam.device_id)
-                        owned = self._create_substream_relay(cam, selected.url, analysis_only=True)
-                        relay = owned
+                    # Fallback and preview recovery also change relay ownership under this lock.
+                    async with self._cameras_lock:
+                        if (self._stopping or cam.stopping_pipelines or self._cameras.get(cam.device_id) is not cam
+                                or cam.stream_url != stream_url):
+                            return
+                        if not cam.relay or not cam.relay.stream_established:
+                            continue
+                        if _same_stream_target(selected.url, cam.stream_url):
+                            relay = cam.relay
+                        elif (cam.substream_relay is not None and not cam.substream_relay.stopped
+                              and _same_stream_target(selected.url, cam.substream_relay.rtsp_url)):
+                            relay = cam.substream_relay
+                            shared = True
+                        else:
+                            LOG.info("AI Port analysis for %s requires an additional RTSP session", cam.device_id)
+                            owned = self._create_substream_relay(cam, selected.url, analysis_only=True)
+                            cam.analysis_probe_relay = owned
+                            relay = owned
                     if relay is not None:
-                        with relay.hold_probe():
-                            ready = await relay.wait_until_ready(timeout=15.0, max_failures=2)
-                            deadline = time.monotonic() + 15.0
-                            while ready and relay.observed_video_fps is None and time.monotonic() < deadline:
-                                await asyncio.sleep(0.25)
-                            if (ready and relay.stream_established and relay.observed_video_fps is not None
-                                    and relay.video_dimensions == (selected.width, selected.height)
-                                    and (not shared or (relay is cam.substream_relay and cam.substream_ready))):
-                                await self._set_analysis_source(
-                                    cam, relay, active="profile", profile=selected.profile_token,
-                                )
+                        try:
+                            with relay.hold_probe():
+                                ready = await relay.wait_until_ready(timeout=15.0, max_failures=2)
+                                deadline = time.monotonic() + 15.0
+                                while ready and relay.observed_video_fps is None and time.monotonic() < deadline:
+                                    await asyncio.sleep(0.25)
+                                if (ready and relay.stream_established and relay.observed_video_fps is not None
+                                        and relay.video_dimensions == (selected.width, selected.height)
+                                        and (not shared or relay is cam.substream_relay)):
+                                    await self._set_analysis_source(
+                                        cam, relay, active="profile", profile=selected.profile_token,
+                                    )
+                        finally:
+                            if cam.analysis_probe_relay is relay:
+                                cam.analysis_probe_relay = None
                 if cam.analysis_active == "profile" and cam.analysis_relay is relay:
                     delay = 5.0
                     rate_changes = 0
@@ -2778,7 +2794,9 @@ class AiPortService:
                         cam, fallback, active="main" if fallback else None, reason=reason,
                     )
                 if owned is not None:
-                    await owned.stop()
+                    # A recovered preview may have taken ownership of this relay.
+                    if owned is not cam.substream_relay and not owned.stopped:
+                        await owned.stop()
                     owned = None
                 if (cam.substream_relay is not None and not cam.substream_relay.active_channels
                         and not cam.substream_relay.has_local_consumers):
@@ -2788,7 +2806,7 @@ class AiPortService:
         finally:
             cam.analysis_relay = None
             cam.analysis_active = cam.analysis_profile = cam.analysis_fps = None
-            if owned is not None:
+            if owned is not None and owned is not cam.substream_relay and not owned.stopped:
                 await owned.stop()
 
     def _create_camera_relay(self, cam: PairedCameraState) -> FlvStreamRelay:
@@ -2833,7 +2851,7 @@ class AiPortService:
         relay_box: list[FlvStreamRelay] = []
 
         def on_unavailable() -> None:
-            if relay_box and not analysis_only:
+            if relay_box and cam.substream_relay is relay_box[0]:
                 self._schedule_substream_fallback(cam, relay_box[0])
 
         relay = FlvStreamRelay(
@@ -2855,12 +2873,16 @@ class AiPortService:
 
     async def _stop_substream_relay(self, cam: PairedCameraState, *, force: bool = False) -> None:
         relay = cam.substream_relay
-        if relay is not None and cam.analysis_relay is relay and not force:
+        if relay is not None and self._analysis_uses_relay(cam, relay) and not force:
             return
         if relay is not None:
             cam.substream_relay = None
             cam.substream_bytes_sent += relay.bytes_sent
             await relay.stop()
+
+    @staticmethod
+    def _analysis_uses_relay(cam: PairedCameraState, relay: FlvStreamRelay) -> bool:
+        return cam.analysis_relay is relay or cam.analysis_probe_relay is relay
 
     async def _ensure_substream_relay(self, cam: PairedCameraState) -> FlvStreamRelay | None:
         if cam.substream_relay is not None and cam.substream_relay.rtsp_url != cam.substream_url:
@@ -3034,7 +3056,14 @@ class AiPortService:
                 await self._stop_substream_relay(cam, force=True)
                 if self._stopping:
                     return False
-                probe_relay = self._create_substream_relay(cam, sub.url)
+                analysis_relay = next((
+                    relay for relay in (cam.analysis_relay, cam.analysis_probe_relay)
+                    if relay is not None and relay is not cam.relay and not relay.stopped
+                    and _same_stream_target(relay.rtsp_url, sub.url)
+                    and not relay.avc_incompatible and not relay.unavailable
+                    and (relay.stream_established or relay is cam.analysis_probe_relay)
+                ), None)
+                probe_relay = analysis_relay or self._create_substream_relay(cam, sub.url)
                 cam.substream_relay = probe_relay
             if self._stopping:
                 return False
@@ -3058,8 +3087,11 @@ class AiPortService:
                         or cam.substream_relay is not probe_relay
                     ):
                         if cam.substream_relay is probe_relay:
-                            await self._stop_substream_relay(cam, force=True)
-                        else:
+                            if self._analysis_uses_relay(cam, probe_relay):
+                                cam.substream_relay = None
+                            else:
+                                await self._stop_substream_relay(cam, force=True)
+                        elif not self._analysis_uses_relay(cam, probe_relay) and not probe_relay.stopped:
                             await probe_relay.stop()
                         return False
 
@@ -3073,7 +3105,10 @@ class AiPortService:
                             sub.profile_token,
                             probe_relay.last_error or "timeout",
                         )
-                        await self._stop_substream_relay(cam, force=True)
+                        if self._analysis_uses_relay(cam, probe_relay):
+                            cam.substream_relay = None
+                        else:
+                            await self._stop_substream_relay(cam, force=True)
                         self._clear_substream_state(cam)
                         return False
 
@@ -3095,6 +3130,8 @@ class AiPortService:
                         ch: target for ch, target in cam.channels.items() if ch in _SUBSTREAM_CHANNELS
                     }
                     if sub_channels:
+                        if cam.audio:
+                            probe_relay.enable_audio()
                         for ch_key, (dest, stream_name) in sub_channels.items():
                             if cam.relay is not None:
                                 cam.relay.remove_channel(ch_key)
@@ -3105,8 +3142,11 @@ class AiPortService:
                     return True
             except asyncio.CancelledError:
                 if cam.substream_relay is probe_relay:
-                    await self._stop_substream_relay(cam)
-                elif cam.analysis_relay is not probe_relay:
+                    if self._analysis_uses_relay(cam, probe_relay):
+                        cam.substream_relay = None
+                    else:
+                        await self._stop_substream_relay(cam)
+                elif not self._analysis_uses_relay(cam, probe_relay) and not probe_relay.stopped:
                     await probe_relay.stop()
                 raise
 

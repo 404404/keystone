@@ -156,6 +156,7 @@ def test_invalid_camera_config(tmp_path, field, value):
 def make_relay(url):
     return SimpleNamespace(
         rtsp_url=url, stream_established=True, observed_video_fps=5.0,
+        stopped=False, avc_incompatible=False, unavailable=False,
         video_dimensions=(640, 360), hold_probe=contextlib.nullcontext,
         wait_until_ready=AsyncMock(return_value=True), stop=AsyncMock(),
     )
@@ -190,6 +191,8 @@ async def test_analysis_reuses_substream_without_stopping_it(monkeypatch):
     sub = make_relay("rtsp://192.0.2.1/sub")
     cam = PairedCameraState("CAM", main.rtsp_url, relay=main, analysis_stream="substream",
                             substream_url=sub.rtsp_url, substream_ready=True, substream_relay=sub)
+    svc._cameras_lock = asyncio.Lock()
+    svc._cameras = {cam.device_id: cam}
     selected = OnvifSubstream(sub.rtsp_url, "sub", 640, 360, 5, 512)
     monkeypatch.setattr("keystone.aiport.discover_onvif_substream", AsyncMock(return_value=selected))
     svc._ensure_substream_relay = AsyncMock(return_value=sub)
@@ -215,6 +218,8 @@ async def test_rejects_observed_resolution_mismatch(monkeypatch):
     main = make_relay("rtsp://192.0.2.1/main")
     sub = make_relay("rtsp://192.0.2.1/sub")
     cam = PairedCameraState("CAM", main.rtsp_url, relay=main, analysis_stream="substream")
+    svc._cameras_lock = asyncio.Lock()
+    svc._cameras = {cam.device_id: cam}
     selected = OnvifSubstream(sub.rtsp_url, "sub", 1280, 720, 5, 512)
     monkeypatch.setattr("keystone.aiport.discover_onvif_substream", AsyncMock(return_value=selected))
     svc._create_substream_relay = Mock(return_value=sub)
