@@ -54,6 +54,14 @@ class CameraClock:
         self.last_pts_ms: int | None = None
         self.calibration_pts_ms = 0
         self.resets = 0
+        # Independent analysis validates every output PTS, including frames
+        # later replaced in the reader queue.
+        self.max_output_pts_gap_ms: float | None = None
+        self._output_pts_index = 0
+        self._last_output_pts: int | None = None
+        self._output_discontinuities: deque[int] = deque()
+        self._discarded_discontinuity = False
+        self.output_discontinuous = False
 
     @property
     def calibrated(self) -> bool:
@@ -192,7 +200,15 @@ class CameraClock:
             return
         while not self.frame_times.empty() and self._next_frame_index < self._discard_before:
             self.frame_times.get_nowait()
+            self._discarded_discontinuity |= self._take_discontinuity(self._next_frame_index)
             self._next_frame_index += 1
+
+    def _take_discontinuity(self, frame_index: int) -> bool:
+        found = False
+        while self._output_discontinuities and self._output_discontinuities[0] <= frame_index:
+            self._output_discontinuities.popleft()
+            found = True
+        return found
 
     def discard_before(self, frame_index: int) -> None:
         """Drop queued PTS entries superseded by a newer live JPEG."""
@@ -216,6 +232,9 @@ class CameraClock:
                     self._next_frame_index += 1
                 pts_ms = await self.frame_times.get()
                 self._next_frame_index += 1
+                discontinuity = self._take_discontinuity(frame_index)
+                self.output_discontinuous = self._discarded_discontinuity or discontinuity
+                self._discarded_discontinuity = False
                 return pts_ms
         except TimeoutError:
             self.failed = True
@@ -234,6 +253,14 @@ class CameraClock:
                         pts_ms = round(int(ticks) * Fraction(time_base.decode()) * 1000)
                         self._prune_discarded()
                         self.frame_times.put_nowait(pts_ms)
+                        if self.max_output_pts_gap_ms is not None:
+                            self._output_pts_index += 1
+                            previous = self._last_output_pts
+                            if previous is not None and (
+                                pts_ms <= previous or pts_ms - previous > self.max_output_pts_gap_ms
+                            ):
+                                self._output_discontinuities.append(self._output_pts_index)
+                            self._last_output_pts = pts_ms
                         self._prune_discarded()
                     except (ValueError, ZeroDivisionError, asyncio.QueueFull):
                         self.failed = True

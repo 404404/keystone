@@ -4917,6 +4917,7 @@ class AiPortService:
             sample_clock = None
             sample_origin_ms = None
             sample_previous_ms = None
+            sample_previous_index = None
             sample_timing_failed = False
             probe_fds: tuple[int, ...] = ()
             probe_read = None
@@ -4948,6 +4949,7 @@ class AiPortService:
                 )
                 if independent:
                     sample_clock = CameraClock()
+                    sample_clock.max_output_pts_gap_ms = max(10000, 3000 / detect_fps)
                     args = sample_clock.frame_stats_args(args)
                 if use_camera_clock and time.monotonic() >= camera_clock_retry_at:
                     camera_clock = CameraClock()
@@ -5126,13 +5128,18 @@ class AiPortService:
                             if pts is None:
                                 sample_timing_failed = True
                                 break
-                            if sample_previous_ms is not None and (
-                                pts <= sample_previous_ms or pts - sample_previous_ms > max(10000, 3000 / detect_fps)
+                            if getattr(sample_clock, "output_discontinuous", False) or (
+                                sample_previous_ms is not None and (
+                                    pts <= sample_previous_ms
+                                    or (frame_index == sample_previous_index + 1
+                                        and pts - sample_previous_ms > max(10000, 3000 / detect_fps))
+                                )
                             ):
                                 read_clock_epoch = object()
                                 sample_timing_failed = True
                                 break
                             sample_previous_ms = pts
+                            sample_previous_index = frame_index
                             if sample_origin_ms is None:
                                 sample_origin_ms = pts
                             sampled_ms = max(0, pts - sample_origin_ms)
