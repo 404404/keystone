@@ -253,6 +253,7 @@ export default function App() {
           />
           <Services services={services} onOpen={(s) => setOpenServiceId(s.id)} />
           <Cameras
+            authenticated={managementAuthenticated}
             cameras={cameras}
             aiportEnabled={Boolean(status.aiport?.enabled)}
             range={localHistory || history.fallback ? null : history.range}

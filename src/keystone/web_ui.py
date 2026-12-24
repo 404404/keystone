@@ -325,6 +325,8 @@ def create_status_app(
     analysis_profile_update: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     analysis_profile_operation_status: Callable[[str], dict[str, Any] | None] | None = None,
     analysis_defaults_update: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    live_preview: Callable[[web.Request, Callable[[], object]], Awaitable[web.StreamResponse]] | None = None,
+    plate_osd_observations: Callable[[str], list[dict[str, Any]]] | None = None,
     management_password: str = "",
     management_trusted_proxies: Iterable[str] = (),
     perception: PerceptionService | None = None,
@@ -666,6 +668,7 @@ def create_status_app(
         allowed = {
             "deviceId", "profileToken", "detectFps", "maxWidth", "snapshotMaxWidth",
             "packageEnabled", "lprProvider", "name", "inferenceMode",
+            "hdSnapshotsEnabled", "protectOverlayEnabled", "plateOsdEnabled",
         }
         if not isinstance(body, dict) or set(body) - allowed or "deviceId" not in body:
             raise web.HTTPBadRequest(text="Invalid analysis profile request")
@@ -691,6 +694,9 @@ def create_status_app(
         ):
             raise web.HTTPBadRequest(text="snapshotMaxWidth must be zero or an even integer from 320 to 7680")
         package_enabled = body.get("packageEnabled")
+        for key in ("hdSnapshotsEnabled", "protectOverlayEnabled", "plateOsdEnabled"):
+            if body.get(key) is not None and not isinstance(body[key], bool):
+                raise web.HTTPBadRequest(text=f"{key} must be a boolean or null")
         inference_mode = body.get("inferenceMode")
         if inference_mode is not None and (
             not isinstance(inference_mode, str) or inference_mode not in {"adaptive", "fixed"}
@@ -718,6 +724,9 @@ def create_status_app(
             for key in ("profileToken", "detectFps", "maxWidth", "inferenceMode"):
                 if key in body:
                     update[key] = body[key]
+            for key in ("hdSnapshotsEnabled", "protectOverlayEnabled", "plateOsdEnabled"):
+                if key in body:
+                    update[key] = body[key]
             if "snapshotMaxWidth" in body:
                 update["snapshotMaxWidth"] = snapshot_width
             if "packageEnabled" in body:
@@ -736,6 +745,19 @@ def create_status_app(
             status=202 if result.get("accepted") and result.get("operationId") else 200,
             headers={"Cache-Control": "no-store"},
         )
+
+    async def api_live_preview(request: web.Request) -> web.StreamResponse:
+        if live_preview is None:
+            raise web.HTTPNotFound()
+        _require_management_read(request)
+        return await live_preview(request, lambda: _require_management_read(request))
+
+    async def api_plate_osd_observations(request: web.Request) -> web.Response:
+        if plate_osd_observations is None:
+            raise web.HTTPNotFound()
+        _require_management_read(request)
+        return web.json_response(plate_osd_observations(request.match_info["device"]),
+                                 headers={"Cache-Control": "no-store"})
 
     async def api_analysis_profile_operation(request: web.Request) -> web.Response:
         if analysis_profile_operation_status is None:
@@ -852,6 +874,10 @@ def create_status_app(
     if event_clips is not None:
         app.router.add_get("/api/events/{event_id}/clip.mp4", event_clips.serve, allow_head=False)
     app.router.add_get("/api/activity", api_activity)
+    if live_preview is not None:
+        app.router.add_get("/api/live/{device}", api_live_preview, allow_head=False)
+    if plate_osd_observations is not None:
+        app.router.add_get("/api/plate-osd/{device}/observations", api_plate_osd_observations, allow_head=False)
     app.router.add_get("/api/management/session", api_management_session)
     if management_credential:
         app.router.add_post("/api/management/session", api_management_login)

@@ -6,6 +6,17 @@ export type Locale = "en-US" | "zh-CN" | "zh-TW"
 const STORAGE_KEY = "keystone.dashboard.locale"
 
 const zhCN: Record<string, string> = {
+  "Viewers": "观看人数", "HD snapshots": "高清快照", "Matched / requested": "匹配 / 请求",
+  "Protect overlay": "Protect 检测框叠加", "Camera OSD OCR": "摄像头 OSD 文字识别", "Regions": "区域数",
+  "Configure OSD regions in the configuration file first.": "请先在配置文件中设置 OSD 区域。",
+  "Camera OSD OCR is configured separately.": "摄像头 OSD 文字识别单独配置。",
+  "Last decode / match error (ms)": "最近解码耗时 / 匹配偏差（毫秒）",
+  "Language packs": "语言包", "Confirmed / timeouts / cancelled": "确认 / 超时 / 取消",
+  "Overlay restarts": "叠加流重启次数",
+  "Live preview": "实时预览",
+  "Detection boxes": "检测框",
+  "Close preview": "关闭预览",
+  "Live preview unavailable": "实时预览不可用",
   "Inference device": "推理设备",
   "Requested": "请求",
   "Fallback": "回退",

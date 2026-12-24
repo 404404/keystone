@@ -1,5 +1,16 @@
 /** Traditional Chinese translations for the Dashboard's user-facing copy. */
 export const zhTW: Record<string, string> = {
+  "Viewers": "觀看人數", "HD snapshots": "高清快照", "Matched / requested": "配對 / 請求",
+  "Protect overlay": "Protect 偵測框疊加", "Camera OSD OCR": "攝影機 OSD 文字辨識", "Regions": "區域數",
+  "Configure OSD regions in the configuration file first.": "請先在設定檔中設定 OSD 區域。",
+  "Camera OSD OCR is configured separately.": "攝影機 OSD 文字辨識獨立設定。",
+  "Last decode / match error (ms)": "最近解碼耗時 / 配對偏差（毫秒）",
+  "Language packs": "語言套件", "Confirmed / timeouts / cancelled": "確認 / 逾時 / 取消",
+  "Overlay restarts": "疊加串流重新啟動次數",
+  "Live preview": "即時預覽",
+  "Detection boxes": "偵測框",
+  "Close preview": "關閉預覽",
+  "Live preview unavailable": "即時預覽無法使用",
   "Inference device": "推論裝置",
   "Requested": "要求",
   "Fallback": "回退",

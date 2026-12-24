@@ -47,6 +47,7 @@ jobs:
             codex/dashboard-i18n-global-auth
             codex/r2-upstream-integration
             codex/r2-1-inference-policy
+            feature/r2.2-preview-ocr
           EXPECTED_REPOSITORY: 404404/keystone
         run: |
           set -euo pipefail
@@ -125,7 +126,7 @@ jobs:
               --jobs "$evidence/ci-jobs.json" --required-job "$job" --run-id "$ci_run_id"
           done
 
-          if [[ "$selected_branch" == codex/r2-1-inference-policy ]]; then
+          if [[ "$selected_branch" == codex/r2-1-inference-policy || "$selected_branch" == feature/r2.2-preview-ocr ]]; then
             for job in 'macos-test' 'generate' 'smoke-test (macos-latest)' 'smoke-test (macos-15-intel)'; do
               python scripts/verify_preview_qualification.py require-job \
                 --jobs "$evidence/ci-jobs.json" --required-job "$job" --run-id "$ci_run_id"
@@ -240,7 +241,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           IMMUTABLE_TAG: sha-${{ needs.validate-release-ref.outputs.source_sha }}
-          R2_PREVIEW_TAG: ${{ (needs.validate-release-ref.outputs.qualified_branch == 'codex/r2-upstream-integration' || needs.validate-release-ref.outputs.qualified_branch == 'codex/r2-1-inference-policy') && format('preview-{0}', needs.validate-release-ref.outputs.source_sha) || '' }}
+          R2_PREVIEW_TAG: ${{ (needs.validate-release-ref.outputs.qualified_branch == 'codex/r2-upstream-integration' || needs.validate-release-ref.outputs.qualified_branch == 'codex/r2-1-inference-policy' || needs.validate-release-ref.outputs.qualified_branch == 'feature/r2.2-preview-ocr') && format('preview-{0}', needs.validate-release-ref.outputs.source_sha) || '' }}
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -434,7 +435,7 @@ jobs:
           target_tag=preview
           if [[ "$QUALIFIED_BRANCH" == codex/r2-upstream-integration ]]; then
             target_tag="preview-$SOURCE_SHA"
-          elif [[ "$QUALIFIED_BRANCH" == codex/r2-1-inference-policy ]]; then
+          elif [[ "$QUALIFIED_BRANCH" == codex/r2-1-inference-policy || "$QUALIFIED_BRANCH" == feature/r2.2-preview-ocr ]]; then
             target_tag="preview-$SOURCE_SHA"
           fi
           docker buildx imagetools create --tag "$IMAGE:$target_tag" "$IMAGE@$INDEX_DIGEST"

@@ -277,6 +277,7 @@ def test_v2_push_entries_match_only_qualified_development_branches():
         "codex/dashboard-i18n-global-auth",
         "codex/r2-upstream-integration",
         "codex/r2-1-inference-policy",
+        "feature/r2.2-preview-ocr",
     )
     entries = (
         ".github/workflows/preview-linux-amd64-push-v2.yml",

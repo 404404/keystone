@@ -613,6 +613,8 @@ class KeystoneRuntime:
                 analysis_defaults_update=(
                     update_analysis_defaults if self.config.aiport.enabled else None
                 ),
+                live_preview=self.aiport.live_preview if self.aiport else None,
+                plate_osd_observations=self.aiport.plate_osd_observations if self.aiport else None,
                 management_password=self.config.web.management_password,
                 management_trusted_proxies=self.config.web.management_trusted_proxies,
                 external_origin=self.config.web.external_origin,
