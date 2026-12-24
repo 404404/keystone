@@ -324,6 +324,8 @@ With `retry`, analysis remains unavailable until the selected source recovers. R
 
 The paired camera status includes `analysisStream` with the configured and active source, profile, observed dimensions and codec, source and effective FPS, availability and fallback reason. Unknown values are null. The effective sampling rate is capped by the observed source rate. Stream timestamps are mapped to the recording clock using relay wall-time anchors. Network and camera buffering can affect alignment, particularly when the two streams have different delays.
 
+Readiness requires at least two distinct video timestamps spanning one second. Very low-rate streams may not provide enough frames within the 15-second readiness timeout. Stale or discontinuous timestamp observations are discarded. Frames more than 10 seconds behind the recording clock or more than one second ahead are rejected. Smaller forward offsets are capped at the current recording time.
+
 Low-resolution analysis also affects event thumbnails, native face and plate recognition, and motion crops. Maximum-quality snapshots use the recording relay when the analysis image is too small, with a live analysis image as a fallback if recording capture is unavailable. Motion-video replay is disabled with independent analysis. Live camera motion notifications can still be used.
 
 If a profile remains unavailable, check the ONVIF source and bounds, H.264 support, credentials and RTSP session limits. Check the status reason before enabling `main` fallback.

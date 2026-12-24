@@ -24,6 +24,7 @@ from keystone.aiport import (
     iter_jpeg_frames,
 )
 from keystone.aiport_camera_clock import CameraClock
+from keystone.aiport_flv import FlvStreamRelay
 from keystone.config import load_config
 from keystone.onvif_substream import (
     OnvifProfile,
@@ -242,10 +243,64 @@ async def test_matching_pts_after_dropped_frames():
 def test_recording_clock_mapping_uses_each_wall_anchor():
     assert _recording_frame_clocks(100_000, 42_000, 99_750) == (99_750, 41_750)
     assert _recording_frame_clocks(101_000, 500, 100_800) == (100_800, 300)
-    assert _recording_frame_clocks(101_000, 500, 100_000) == (100_000, 0)
+    assert _recording_frame_clocks(101_000, 500, 100_000) is None
     assert _recording_frame_clocks(101_000, 500, 102_000) == (101_000, 500)
     assert _recording_frame_clocks(101_000, 500, 90_000) is None
     assert _recording_frame_clocks(101_000, 500, None) is None
+
+
+@pytest.mark.parametrize(("wall", "expected"), [
+    (100_000, (100_000, 42_000)),
+    (99_900, (99_900, 41_900)),
+    (99_500, (99_500, 41_500)),
+    (90_000, (90_000, 32_000)),
+    (89_999, None),
+    (100_100, (100_000, 42_000)),
+    (101_000, (100_000, 42_000)),
+    (101_001, None),
+    (103_000, None),
+    (None, None),
+])
+def test_recording_clock_mapping_bounds(wall, expected):
+    assert _recording_frame_clocks(100_000, 42_000, wall) == expected
+
+
+def test_recording_clock_reset_and_queue_delay_are_not_counted_twice():
+    assert _recording_frame_clocks(100_000, 20, 99_900) is None
+    assert _recording_frame_clocks(100_000, 42_000, 99_750) == (99_750, 41_750)
+    source_lag = 100_000 - 99_750
+    queue_wait = 125
+    assert source_lag + queue_wait == 375
+
+
+@pytest.mark.parametrize("interval", [200, 1000, 2000, 4000])
+def test_observed_fps_supports_slow_streams_and_expires(monkeypatch, interval):
+    from keystone import aiport_flv
+
+    now = [100.0]
+    monkeypatch.setattr(aiport_flv, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    relay = FlvStreamRelay(ffmpeg_path="ffmpeg", device_id="CAM", rtsp_url="rtsp://192.0.2.1/main")
+    relay._stream_established = True
+    for n in range(6):
+        now[0] = 100 + n * interval / 1000
+        relay._record_video_timestamp(7000 + n * interval, now[0])
+    assert relay.observed_video_fps == pytest.approx(1000 / interval)
+    now[0] += max(3, 3 * interval / 1000) + 0.01
+    assert relay.observed_video_fps is None
+    relay._record_video_timestamp(1, now[0])
+    assert relay.observed_video_fps is None
+    assert list(relay._video_timestamps) == [1]
+
+
+def test_video_timestamp_duplicates_and_discontinuities():
+    relay = FlvStreamRelay(ffmpeg_path="ffmpeg", device_id="CAM", rtsp_url="rtsp://192.0.2.1/main")
+    relay._record_video_timestamp(5000, 100)
+    relay._record_video_timestamp(5000, 100.1)
+    assert list(relay._video_timestamps) == [5000]
+    relay._record_video_timestamp(20_000, 100.2)
+    assert list(relay._video_timestamps) == [20_000]
+    relay._record_video_timestamp(100, 100.3)
+    assert list(relay._video_timestamps) == [100]
 
 
 def jpeg(width, height):
