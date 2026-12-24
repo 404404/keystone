@@ -8751,6 +8751,10 @@ class AiPortService:
                     args = CameraClock.frame_stats_args(args)
                 else:
                     frame_stats_clock = camera_clock
+                if cam.analysis_mode == "profile" and replay is None:
+                    # Validate consecutive FFmpeg outputs before the bounded queue
+                    # replaces any frames. Consumer gaps may be arbitrarily long.
+                    frame_stats_clock.max_output_pts_gap_ms = max(10_000, 3000 / detect_fps)
                 pass_fds = probe_fds + ((snapshot_frames.write_fd,) if snapshot_frames else ())
                 proc = await asyncio.create_subprocess_exec(
                     *args,
@@ -9533,6 +9537,13 @@ class AiPortService:
                             )
                             if frame_stats_clock is not None and stderr_task is not None else None
                         )
+                        if cam.analysis_mode == "profile" and replay is None and stderr_task is not None:
+                            if frame_stats_clock.output_discontinuous_at(source_sequence):
+                                exit_initiator = "analysis_source_pts_discontinuity"
+                                break
+                            if pts_ms is None:
+                                exit_initiator = "analysis_source_pts_unavailable"
+                                break
                         if first_output_mono is None:
                             first_output_mono = now_mono
                             first_output_pts_ms = pts_ms
@@ -9635,7 +9646,7 @@ class AiPortService:
                         yielded = loop.create_future()
                         loop.call_soon(lambda future=yielded: None if future.done() else future.set_result(None))
                         await yielded
-                    if exit_initiator == "direct_rtsp_decoder_lag":
+                    if exit_initiator is not None:
                         break
                     if bound_jpeg_buffer(buf):
                         frame_buffer.record_drop("jpeg_buffer_overflow")

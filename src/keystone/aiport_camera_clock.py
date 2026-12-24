@@ -47,6 +47,9 @@ class CameraClock:
         self._frame_stats_discard_before = 1
         self.frame_stats_eof = False
         self._frame_stats_arrived = asyncio.Event()
+        self.max_output_pts_gap_ms: float | None = None
+        self._last_output_pts: int | None = None
+        self._output_discontinuity_sequence: int | None = None
         self.origin_mono_ms: float | None = None
         self._offset_minima: deque[tuple[int, int]] = deque()
         self.reference_at_zero_ms: int | None = None
@@ -240,6 +243,12 @@ class CameraClock:
                             pts_ms = round(int(ticks) * Fraction(time_base.decode()) * 1000)
                             if sequence_frames:
                                 self.frame_stats_sequence += 1
+                                if self.max_output_pts_gap_ms is not None:
+                                    previous = self._last_output_pts
+                                    if (previous is not None and self._output_discontinuity_sequence is None
+                                        and (pts_ms <= previous or pts_ms - previous > self.max_output_pts_gap_ms)):
+                                        self._output_discontinuity_sequence = self.frame_stats_sequence
+                                    self._last_output_pts = pts_ms
                                 if self.frame_stats_sequence < self._frame_stats_discard_before:
                                     pass
                                 elif len(self.frame_times_by_sequence) >= MAX_PENDING_FRAMES:
@@ -260,6 +269,10 @@ class CameraClock:
             self.frame_stats_eof = True
             self._frame_stats_arrived.set()
         return bytes(tail or raw_tail)
+
+    def output_discontinuous_at(self, sequence: int) -> bool:
+        """Check source output timestamps, including frames dropped before consumption."""
+        return self._output_discontinuity_sequence is not None and sequence >= self._output_discontinuity_sequence
 
     async def frame_timestamp(
         self, read_wall_ms: int, read_mono_ms: int, *, pts_source: CameraClock | None = None,
