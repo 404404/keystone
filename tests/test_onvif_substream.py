@@ -368,6 +368,37 @@ async def test_paired_profile_verifies_direct_rtsp_when_shared_probe_is_unavaila
     assert cam.stream_url == paired.rtsp_url
 
 
+async def test_profile_refresh_serializes_direct_probes_for_one_camera(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())
+    paired, minor = _paired_and_minor_profiles()
+    cam = PairedCameraState(device_id="CAM_PAIRED", stream_url=paired.rtsp_url)
+    cam.relay = SimpleNamespace(running=True, unavailable=False, avc_incompatible=False)
+    svc._cameras[cam.device_id] = cam
+    monkeypatch.setattr("keystone.aiport.discover_onvif_profiles", AsyncMock(return_value=[paired, minor]))
+    monkeypatch.setattr("keystone.aiport.resolve_ffprobe", lambda _path: "/usr/bin/ffprobe")
+    monkeypatch.setattr("keystone.aiport.probe_paired_relay", AsyncMock(return_value=None))
+    active = peak = 0
+
+    async def verify(_probe, _ffmpeg, url, **_kwargs):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            await asyncio.sleep(0)
+            observed = paired.observed if url == paired.rtsp_url else minor.observed
+            return {"status": "playable", "decodedFrames": 2, "observed": observed}
+        finally:
+            active -= 1
+
+    monkeypatch.setattr("keystone.aiport.verify_rtsp_profile_transport", verify)
+    assert await svc.refresh_onvif_profiles(cam.device_id, trigger="restore")
+    assert peak == 1
+    assert all(item.playback["status"] == "playable" for item in cam.profile_catalog)
+
+
 @pytest.mark.parametrize("failure", ["exception", "failed", "timeout"])
 async def test_failed_profile_revalidation_preserves_old_evidence_as_ineligible_cache(
     tmp_path: Path, monkeypatch, failure: str

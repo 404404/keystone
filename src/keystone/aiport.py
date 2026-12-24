@@ -3373,6 +3373,9 @@ class AiPortService:
             changes: list[str] = []
             changed_tokens: set[str] = set()
             removed_tokens: set[str] = set()
+            # A camera may allow only one additional RTSP session beside recording.
+            # Serialize its direct probes while retaining the global cross-camera limit.
+            camera_rtsp_probe_lock = asyncio.Lock()
             try:
                 async with self._profile_refresh_semaphore:
                     async with asyncio.timeout(10.0):
@@ -3435,7 +3438,7 @@ class AiPortService:
                                     # Verify the uniquely paired ONVIF source when the local
                                     # FLV probe cannot establish playback.
                                     try:
-                                        async with self._profile_probe_semaphore:
+                                        async with camera_rtsp_probe_lock, self._profile_probe_semaphore:
                                             playback = await verify_rtsp_profile_transport(
                                                 ffprobe, self.config.ffmpeg_path, option.rtsp_url,
                                                 transport="tcp", timeout=timeout,
@@ -3494,7 +3497,7 @@ class AiPortService:
                                 return observed, playback
                             if ffprobe is None:
                                 return None, {"status": "not_observed", "reason": "ffprobe_unavailable"}
-                            async with self._profile_probe_semaphore:
+                            async with camera_rtsp_probe_lock, self._profile_probe_semaphore:
                                 playback = await verify_rtsp_profile_transport(
                                     ffprobe,
                                     self.config.ffmpeg_path,
