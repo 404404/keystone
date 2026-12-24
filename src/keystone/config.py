@@ -558,7 +558,9 @@ class AiPortConfig:
     hd_snapshot_cameras: dict[str, bool] = field(default_factory=dict)
     hd_snapshot_tolerance_ms: int = 150
     hd_snapshot_boxes: bool = False
+    live_preview_fps: int = 5  # Shared decoder rate for each camera: 5 or 10.
     protect_overlay: bool = False
+    protect_overlay_fps: int = 10  # Experimental video2 encoder rate: 5 or 10.
     protect_overlay_cameras: dict[str, bool] = field(default_factory=dict)
     detector_variant: str = "yolox_m"  # "yolox_tiny" (416px) | "yolox_s"/"yolox_m"/"yolox_l" (640px)
     detector_model_dir: str = ""  # Defaults to <state_dir>/models/yolox
@@ -731,6 +733,10 @@ class Config:
         self.validate_controller()
         if self.aiport.inference_mode not in {"adaptive", "fixed"}:
             raise ValueError("aiport.inference_mode must be adaptive or fixed")
+        for name in ("live_preview_fps", "protect_overlay_fps"):
+            value = getattr(self.aiport, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value not in {5, 10}:
+                raise ValueError(f"aiport.{name} must be 5 or 10")
         slots = self.aiport.inference_concurrency
         if slots is not None and (isinstance(slots, bool) or not isinstance(slots, int) or not 1 <= slots <= 4):
             raise ValueError("aiport.inference_concurrency must be between 1 and 4")

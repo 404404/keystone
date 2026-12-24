@@ -19,31 +19,55 @@ class HdSnapshots:
         self.ffmpeg = ffmpeg
         self.slot = asyncio.Semaphore(1)
         self.tasks: dict[str, asyncio.Task[None]] = {}
+        self.pending_names: dict[str, frozenset[str]] = {}
         self.stats: dict[str, Counter[str]] = {}
 
     def request(self, camera: str, relay: FlvStreamRelay, payload: dict, cache,
                 current: Callable[[], bool], tolerance: int, boxes: bool = False) -> None:
         name = payload.get("smartDetectSnapshotFullFoV")
         entries = payload.get("smartDetectSnapshots") or []
-        if not name or not entries:
+        if not isinstance(name, str) or not name or not isinstance(entries, list) or not entries:
             return
         stats = self.stats.setdefault(camera, Counter())
         stats["requests"] += 1
         if camera in self.tasks:
             stats["busy_fallback"] += 1
+            stats["fallback"] += 1
             return
+        self.pending_names[camera] = frozenset(
+            [name] + [entry["smartDetectSnapshot"] for entry in entries[:4]
+                      if isinstance(entry, dict) and isinstance(entry.get("smartDetectSnapshot"), str)]
+        )
         task = asyncio.create_task(self._run(camera, relay, name, entries[:4], cache, current, tolerance, boxes))
         self.tasks[camera] = task
         def done(finished: asyncio.Task[None]) -> None:
             if self.tasks.get(camera) is finished:
                 self.tasks.pop(camera, None)
+                self.pending_names.pop(camera, None)
             if not finished.cancelled():
                 finished.exception()
         task.add_done_callback(done)
 
+    async def wait_for(self, name: str, camera: str = "") -> None:
+        """Give an already running enhancement a short chance before snapshot upload."""
+        matches = [key for key, names in self.pending_names.items()
+                   if name in names and (not camera or key == camera)]
+        if len(matches) != 1 or (task := self.tasks.get(matches[0])) is None:
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=0.75)
+        except TimeoutError:
+            pass  # The original analysis image remains available.
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+        except Exception:
+            pass  # Enhancement failures must not prevent the original upload.
+
     async def _run(self, camera: str, relay: FlvStreamRelay, name: str, entries: list,
                    cache, current: Callable[[], bool], tolerance: int, boxes: bool) -> None:
         stats = self.stats[camera]
+        matched_any = False
         try:
             async with asyncio.timeout(5):
                 async with self.slot:
@@ -85,25 +109,41 @@ class HdSnapshots:
                             crop, _, _ = await asyncio.to_thread(
                                 crop_detection_jpeg, jpeg, (x, y, x + w, y + h)
                             )
+                            if not current():
+                                return
                             cache.put(crop_name, crop)
                         if index == 0 and cache.get(name) is not None:
                             if boxes:
-                                cache.put(name + ".original", jpeg)
-                                with Image.open(BytesIO(jpeg)) as image:
-                                    draw = ImageDraw.Draw(image)
-                                    iw, ih = image.size
-                                    draw.rectangle((x * iw, y * ih, (x+w) * iw, (y+h) * ih),
-                                                   outline="lime", width=max(2, iw // 500))
-                                    out = BytesIO()
-                                    image.save(out, "JPEG", quality=92)
-                                    jpeg = out.getvalue()
+                                original = jpeg
+                                jpeg = await asyncio.to_thread(self._annotate, jpeg, (x, y, w, h))
+                                if not current():
+                                    return
+                                cache.put(name + ".original", original)
                             cache.put(name, jpeg)
                         stats["matched_estimated"] += 1
+                        matched_any = True
                         stats["last_estimated_error_ms"] = error
         except TimeoutError:
             stats["timeout"] += 1
         except (OSError, ValueError, TypeError):
             stats["failed"] += 1
+        finally:
+            if matched_any:
+                stats["matched_requests"] += 1
+            else:
+                stats["fallback"] += 1
+
+    @staticmethod
+    def _annotate(jpeg: bytes, bounds: tuple[float, float, float, float]) -> bytes:
+        x, y, w, h = bounds
+        with Image.open(BytesIO(jpeg)) as image:
+            draw = ImageDraw.Draw(image)
+            iw, ih = image.size
+            draw.rectangle((x * iw, y * ih, (x+w) * iw, (y+h) * ih),
+                           outline="lime", width=max(2, iw // 500))
+            out = BytesIO()
+            image.save(out, "JPEG", quality=92)
+            return out.getvalue()
 
     async def stop(self, camera: str) -> None:
         task = self.tasks.get(camera)

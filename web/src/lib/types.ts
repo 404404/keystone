@@ -278,9 +278,9 @@ export interface PairedCamera {
   hwaccelBackend?: "vaapi" | "videotoolbox" | null
   profileDiscovery?: OnvifProfileDiscovery
   analysisStream?: AnalysisStreamStatus
-  protectOverlay?: { enabled: boolean; running: boolean; width?: number | null; height?: number | null; fps?: number | null; encoder?: string | null; restarts?: number }
-  livePreview?: { viewers: number }
-  hdSnapshots?: Record<string, number>
+  protectOverlay?: { enabled: boolean; running: boolean; width?: number | null; height?: number | null; fps?: number | null; encoder?: string | null; restarts?: number; fallbackReason?: string | null }
+  livePreview?: { viewers: number; available?: boolean; decoderRunning?: boolean; actualFps?: number | null; lastError?: string | null; resourcesReleased?: boolean }
+  hdSnapshots?: { enabled?: boolean; requests?: number; matched_estimated?: number; matched_requests?: number; fallback?: number; last_decode_ms?: number; last_estimated_error_ms?: number; backgroundTasks?: number; cacheBytes?: number; matchRate?: number }
 }
 
 export interface OnvifVideoParameters {

@@ -358,6 +358,8 @@ class PairedCameraState:
     loiter_zones: list[SmartLoiterZone] = field(default_factory=list)
     relay: FlvStreamRelay | None = None
     native_overlay: ProtectOverlayRelay | None = None
+    overlay_fallback_reason: str | None = None
+    overlay_restarts: int = 0
     overlay_samples: deque[tuple[int, int, dict[int, tuple[str, tuple[float, float, float, float]]]]] = field(
         default_factory=lambda: deque(maxlen=8)
     )
@@ -1785,14 +1787,21 @@ class AiPortService:
                         "height": cam.native_overlay.height if cam.native_overlay else None,
                         "fps": cam.native_overlay.fps if cam.native_overlay else None,
                         "encoder": "libx264" if cam.native_overlay else None,
-                        "restarts": cam.native_overlay.restarts if cam.native_overlay else 0,
+                        "restarts": cam.overlay_restarts + (cam.native_overlay.restarts if cam.native_overlay else 0),
+                        "fallbackReason": cam.overlay_fallback_reason,
                     },
-                    "livePreview": {
-                        "viewers": len(self.live_previews.cameras[cam.device_id].queues)
-                        if cam.device_id in self.live_previews.cameras else 0,
+                    "livePreview": self.live_previews.status(
+                        cam.device_id, available=bool(self._local_flv_relay(cam) and cam.relay.running
+                                                      and not cam.stopping_pipelines),
+                    ),
+                    "hdSnapshots": {
+                        **dict(self.hd_snapshots.stats.get(cam.device_id, {})),
+                        "enabled": self._camera_feature_enabled(cam.device_id, "hdSnapshotsEnabled"),
+                        "backgroundTasks": int(cam.device_id in self.hd_snapshots.tasks),
+                        "cacheBytes": cam.relay.snapshot_cache_bytes() if isinstance(cam.relay, FlvStreamRelay) else 0,
+                        "matchRate": round(100 * self.hd_snapshots.stats.get(cam.device_id, {}).get("matched_requests", 0)
+                                           / max(1, self.hd_snapshots.stats.get(cam.device_id, {}).get("requests", 0)), 1),
                     },
-                    "hdSnapshots": {**dict(self.hd_snapshots.stats.get(cam.device_id, {})),
-                                    "enabled": self._camera_feature_enabled(cam.device_id, "hdSnapshotsEnabled")},
                     "relayRunning": bool(
                         (cam.native_overlay and cam.native_overlay.running)
                         or (cam.relay and cam.relay.running)
@@ -6611,6 +6620,7 @@ class AiPortService:
         cam.overlay_samples.clear()
         if overlay:
             await overlay.stop()
+            cam.overlay_restarts += overlay.restarts
 
     async def _restore_clean_video2(self, cam: PairedCameraState, overlay: ProtectOverlayRelay) -> None:
         if cam.native_overlay is not overlay or cam.stopping_pipelines:
@@ -6630,14 +6640,19 @@ class AiPortService:
     async def _start_native_overlay(self, cam: PairedCameraState, dest: str, stream: str) -> bool:
         source = self._local_flv_relay(cam)
         if not source or not source.running or cam.stopping_pipelines:
+            cam.overlay_fallback_reason = "source_unavailable"
             return False
         if cam.native_overlay:
             await self._stop_native_overlay(cam)
+        cam.overlay_fallback_reason = None
         def fallback() -> None:
+            if cam.native_overlay is overlay:
+                cam.overlay_fallback_reason = "overlay_unavailable"
             asyncio.create_task(self._restore_clean_video2(cam, overlay))
         overlay = ProtectOverlayRelay(
             ffmpeg_path=self.config.ffmpeg_path, device_id=cam.device_id, source=source,
-            width=cam.width, height=cam.height, client_ssl_context=self._client_ssl,
+            width=cam.width, height=cam.height, fps=self.config.aiport.protect_overlay_fps,
+            client_ssl_context=self._client_ssl,
             expected_fingerprint=self.expected_fingerprint, clock_offset_ms=lambda: self._clock_offset_ms,
             boxes=lambda wall: [box for _, box in boxes_at(cam.overlay_samples, wall, cam.analysis_generation)],
             max_consecutive_failures=2, on_unavailable=fallback,
@@ -6903,6 +6918,7 @@ class AiPortService:
         quality = str(payload.get("quality") or "")
         jpeg_bytes: bytes | None = None
         if filename:
+            await self.hd_snapshots.wait_for(filename, dev_id)
             jpeg_bytes = self.snapshots.get(filename)
         else:
             if dev_id:
@@ -6964,17 +6980,18 @@ class AiPortService:
         relay = self._local_flv_relay(cam) if cam else None
         if not cam or not relay or not relay.running or cam.stopping_pipelines:
             raise web.HTTPNotFound(text="Local relay preview is unavailable")
+        fps = self.config.aiport.live_preview_fps
         args = build_analyzer_ffmpeg_args(
             ffmpeg_path=self.config.ffmpeg_path, stream_url="", stdin_flv=True,
-            detect_fps=5, analyze_max_width=1280, stream_width=cam.width, stream_height=cam.height,
+            detect_fps=fps, analyze_max_width=1280, stream_width=cam.width, stream_height=cam.height,
         )
         return await self.live_previews.stream(
             request, cam.device_id, relay, args, lambda: cam.analysis_generation,
             lambda: self._cameras.get(cam.device_id) is cam and cam.relay is relay
-            and relay.running and not cam.stopping_pipelines, authorize,
+            and relay.running and not cam.stopping_pipelines, authorize, fps,
         )
 
-    def _schedule_plate_osd(self, cam: PairedCameraState, has_vehicle: bool) -> None:
+    def _schedule_plate_osd(self, cam: PairedCameraState, has_vehicle: bool, *, periodic: bool = False) -> None:
         raw = self._plate_osd_config(cam.device_id)
         if not isinstance(raw, dict):
             return
@@ -6984,9 +7001,15 @@ class AiPortService:
             return
         if not cfg.enabled or cfg.mode == "disabled":
             return
-        if cfg.mode == "vehicle_triggered":
-            self.plate_osd.vehicle_state(cam.device_id, has_vehicle)
-            if not has_vehicle:
+        if periodic:
+            if cfg.mode not in {"periodic", "hybrid"}:
+                return
+        else:
+            if cfg.mode not in {"vehicle_triggered", "hybrid"}:
+                return
+            entering = self.plate_osd.vehicle_state(cam.device_id, has_vehicle,
+                                                    cancel_on_leave=cfg.mode == "vehicle_triggered")
+            if not entering:
                 return
         generation = cam.analysis_generation
 
@@ -7015,7 +7038,8 @@ class AiPortService:
                 await terminate_process(proc)
 
         self.plate_osd.trigger(cam.device_id, cfg, image, current,
-                               profile_identity=cam.analysis_profile_token or "follow_protect", generation=generation)
+                               profile_identity=cam.analysis_profile_token or "follow_protect", generation=generation,
+                               kind="periodic" if periodic else "vehicle")
 
     def plate_osd_observations(self, device: str) -> list[dict[str, Any]]:
         device = normalize_camera_id(device)
@@ -8933,9 +8957,10 @@ class AiPortService:
                         )
 
                     frame_bytes = frame.jpeg
-                    osd_config = self._plate_osd_config(cam.device_id)
+                    osd_config = (self._plate_osd_config(cam.device_id)
+                                  if self._camera_feature_enabled(cam.device_id, "plateOsdEnabled") else None)
                     if isinstance(osd_config, dict) and osd_config.get("mode") in {"periodic", "hybrid"}:
-                        self._schedule_plate_osd(cam, False)
+                        self._schedule_plate_osd(cam, False, periodic=True)
                     motion_clock_changed = False
                     if cam.motion_listener is not None or cam.motion_edges or cam.basic_motion.pending:
                         if not frame_is_current(frame):
@@ -9188,7 +9213,7 @@ class AiPortService:
                                     cam.device_id, wall_ms, frame.analysis_generation,
                                     cam.tracker.preview_tracks(),
                                 )
-                            if not isinstance(osd_config, dict) or osd_config.get("mode", "vehicle_triggered") == "vehicle_triggered":
+                            if isinstance(osd_config, dict) and osd_config.get("mode", "vehicle_triggered") in {"vehicle_triggered", "hybrid"}:
                                 self._schedule_plate_osd(cam, has_vehicle)
                             schedule.checked(now_mono, camera_active=cam.tracker.camera_motion is True,
                                              tracking=cam.tracker.needs_inference)

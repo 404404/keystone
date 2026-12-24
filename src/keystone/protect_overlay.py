@@ -22,13 +22,15 @@ class ProtectOverlayRelay(FlvStreamRelay):
 
     def __init__(
         self, *, source: FlvStreamRelay, width: int, height: int,
-        boxes: Callable[[float], list[tuple[float, ...]]], **kwargs,
+        boxes: Callable[[float], list[tuple[float, ...]]], fps: int = 10, **kwargs,
     ) -> None:
         super().__init__(rtsp_url="", include_audio=False, **kwargs)
         self.source = source
         self.width = min(1280, width) // 2 * 2
         self.height = max(2, round(self.width * height / width / 2) * 2)
-        self.fps = 10
+        if fps not in {5, 10}:
+            raise ValueError("Overlay FPS must be 5 or 10")
+        self.fps = fps
         self.boxes = boxes
 
     async def _stream_once(self) -> None:

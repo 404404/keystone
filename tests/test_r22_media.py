@@ -80,7 +80,8 @@ def test_overlay_draws_only_on_separate_frame():
 
 
 @pytest.mark.asyncio
-async def test_real_overlay_extended_flv_loopback(monkeypatch):
+@pytest.mark.parametrize("fps", [5, 10])
+async def test_real_overlay_extended_flv_loopback(monkeypatch, fps):
     source = media_relay()
     monkeypatch.setattr(source, "start", lambda: None)
     original = list(source._gop)
@@ -108,7 +109,8 @@ async def test_real_overlay_extended_flv_loopback(monkeypatch):
     server = await asyncio.start_server(sink, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     overlay = ProtectOverlayRelay(ffmpeg_path="ffmpeg", device_id="test", source=source,
-                                  width=320, height=180, boxes=lambda _: [(0.1, 0.1, 0.5, 0.5)])
+                                  width=320, height=180, fps=fps, boxes=lambda _: [(0.1, 0.1, 0.5, 0.5)])
+    assert overlay.fps == fps
     overlay.set_channel("video2", f"tcp://127.0.0.1:{port}", "boxed")
     overlay.start()
     try:
@@ -131,16 +133,17 @@ async def test_real_overlay_extended_flv_loopback(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_real_preview_shares_decoder_and_releases_last_viewer(monkeypatch):
+@pytest.mark.parametrize("fps", [5, 10])
+async def test_real_preview_shares_decoder_and_releases_last_viewer(monkeypatch, fps):
     source = media_relay()
     monkeypatch.setattr(source, "start", lambda: None)
     original = list(source._gop)
     previews = LivePreviews()
     args = build_analyzer_ffmpeg_args(ffmpeg_path="ffmpeg", stream_url="", stdin_flv=True,
-                                     detect_fps=5, analyze_max_width=320)
+                                     detect_fps=fps, analyze_max_width=320)
 
     async def stream(request, authorize):
-        return await previews.stream(request, "CAM", source, args, lambda: 1, lambda: True, authorize)
+        return await previews.stream(request, "CAM", source, args, lambda: 1, lambda: True, authorize, fps)
 
     async def publish():
         i = 0
@@ -172,11 +175,14 @@ async def test_real_preview_shares_decoder_and_releases_last_viewer(monkeypatch)
                     packet = await response.content.readexactly(length)
                     assert b"\xff\xd8" in packet
             assert len(source._local_subscribers) == 1
+            status = previews.status("CAM", available=True)
+            assert status["viewers"] == 2 and status["decoderRunning"] and not status["resourcesReleased"]
             one.close()
             two.close()
             async with asyncio.timeout(5):
                 while previews.cameras:
                     await asyncio.sleep(.1)
+            assert previews.status("CAM", available=True)["resourcesReleased"]
     finally:
         await previews.close("CAM")
         producer.cancel()

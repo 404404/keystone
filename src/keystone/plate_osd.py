@@ -233,10 +233,11 @@ class OsdWorker:
         self.provider = provider or TesseractOsdProvider()
         self.slots = asyncio.Semaphore(1)
         self.tasks: dict[str, asyncio.Task[None]] = {}
-        self.last: dict[str, float] = {}
+        self.last: dict[tuple[str, str], float] = {}
         self.stats: dict[str, Counter[str]] = {}
         self.observations: dict[str, deque[tuple[int, OsdRead]]] = {}
         self.absent: dict[str, int] = {}
+        self.vehicle_present: set[str] = set()
         self.durations: dict[str, deque[float]] = {}
 
     def status(self, camera: str, raw: object) -> dict:
@@ -260,13 +261,15 @@ class OsdWorker:
         }
 
     def trigger(self, camera: str, cfg: OsdConfig, image: Callable[[], Awaitable[bytes | None]],
-                current: Callable[[], bool], *, profile_identity: str = "", generation: int = 0) -> None:
+                current: Callable[[], bool], *, profile_identity: str = "", generation: int = 0,
+                kind: str = "vehicle") -> None:
         if not cfg.enabled or cfg.mode == "disabled" or not cfg.regions:
             return
         now = time.monotonic()
-        if camera in self.tasks or now - self.last.get(camera, -math.inf) < cfg.cooldown:
+        key = (camera, kind)
+        if camera in self.tasks or now - self.last.get(key, -math.inf) < cfg.cooldown:
             return
-        self.last[camera] = now
+        self.last[key] = now
         self.stats.setdefault(camera, Counter())["requests"] += 1
         task = asyncio.create_task(self._run(camera, cfg, image, current, profile_identity, generation))
         self.tasks[camera] = task
@@ -336,18 +339,25 @@ class OsdWorker:
         except (OSError, ValueError):
             stats["failed"] += 1
 
-    def vehicle_state(self, camera: str, present: bool) -> None:
+    def vehicle_state(self, camera: str, present: bool, *, cancel_on_leave: bool = True) -> bool:
         if present:
             self.absent.pop(camera, None)
-            return
+            entering = camera not in self.vehicle_present
+            self.vehicle_present.add(camera)
+            return entering
         self.absent[camera] = min(2, self.absent.get(camera, 0) + 1)
-        if self.absent[camera] >= 2 and (task := self.tasks.get(camera)):
-            task.cancel()
+        if self.absent[camera] >= 2:
+            self.vehicle_present.discard(camera)
+            if cancel_on_leave and (task := self.tasks.get(camera)):
+                task.cancel()
+        return False
 
     async def stop(self, camera: str) -> None:
         self.absent.pop(camera, None)
+        self.vehicle_present.discard(camera)
         self.observations.pop(camera, None)
-        self.last.pop(camera, None)
+        for key in [key for key in self.last if key[0] == camera]:
+            self.last.pop(key, None)
         task = self.tasks.get(camera)
         if task:
             task.cancel()

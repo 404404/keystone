@@ -1310,6 +1310,13 @@ class FlvStreamRelay:
         data += b"".join(wire[:-_EXTENDED_TRAILER.size] for _, wire in tags if wire[0] == _FLV_VIDEO)
         return data, offset, error
 
+    def snapshot_cache_bytes(self) -> int:
+        """Encoded GOP payload bytes retained for snapshot matching (excludes object overhead)."""
+        if not self.retain_previous_gop:
+            return 0
+        previous = self._previous_gop[0] if self._previous_gop else ()
+        return sum(len(wire) for _, wire in self._gop) + sum(len(wire) for _, wire in previous)
+
     async def snapshot_keyframe_flv(
         self, timeout: float = 2.0, *, max_age: float = 10.0,
     ) -> bytes | None:

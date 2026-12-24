@@ -5,7 +5,7 @@ import asyncio
 import contextlib
 import json
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -46,11 +46,32 @@ class Preview:
     samples: deque[tuple[int, int, Tracks]] = field(default_factory=lambda: deque(maxlen=8))
     task: asyncio.Task[None] | None = None
     relay: FlvStreamRelay | None = None
+    frame_times: deque[float] = field(default_factory=lambda: deque(maxlen=32))
+    error: str | None = None
+    closing: bool = False
 
 
 class LivePreviews:
     def __init__(self) -> None:
         self.cameras: dict[str, Preview] = {}
+        self.errors: OrderedDict[str, str | None] = OrderedDict()
+
+    def status(self, camera: str, *, available: bool) -> dict:
+        state = self.cameras.get(camera)
+        now = time.monotonic()
+        times = [t for t in state.frame_times if now - t <= 2] if state else []
+        fps = (round((len(times) - 1) / (times[-1] - times[0]), 2)
+               if len(times) > 1 and times[-1] > times[0] else None)
+        return {"available": available, "viewers": len(state.queues) if state else 0,
+                "decoderRunning": bool(state and state.task and not state.task.done()),
+                "actualFps": fps, "lastError": (state.error if state else self.errors.get(camera)),
+                "resourcesReleased": state is None}
+
+    def _remember(self, camera: str, error: str | None) -> None:
+        self.errors.pop(camera, None)
+        self.errors[camera] = error
+        if len(self.errors) > 128:
+            self.errors.popitem(last=False)
 
     def note(self, camera: str, stamp: int | None, generation: int, tracks: Tracks) -> None:
         state = self.cameras.get(camera)
@@ -59,9 +80,10 @@ class LivePreviews:
 
     async def stream(self, request: web.Request, camera: str, relay: FlvStreamRelay,
                      args: list[str], generation: Callable[[], int],
-                     current: Callable[[], bool], authorize: Callable[[], object]) -> web.StreamResponse:
+                     current: Callable[[], bool], authorize: Callable[[], object],
+                     fps: int = 5) -> web.StreamResponse:
         state = self.cameras.get(camera)
-        if state and state.relay is not relay:
+        if state and (state.relay is not relay or state.closing):
             raise web.HTTPConflict(text="Preview source changed")
         if state is None:
             state = self.cameras[camera] = Preview(relay=relay)
@@ -74,7 +96,7 @@ class LivePreviews:
         try:
             await response.prepare(request)
             if state.task is None:
-                state.task = asyncio.create_task(self._decode(state, relay, args, generation, current))
+                state.task = asyncio.create_task(self._decode(state, relay, args, generation, current, fps))
             while current():
                 authorize()
                 try:
@@ -90,12 +112,8 @@ class LivePreviews:
             pass
         finally:
             state.queues.discard(queue)
-            if not state.queues and self.cameras.get(camera) is state:
-                self.cameras.pop(camera, None)
-                if state.task:
-                    state.task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await state.task
+            if not state.queues and not state.closing and self.cameras.get(camera) is state:
+                await self.close(camera)
         return response
 
     @staticmethod
@@ -106,7 +124,7 @@ class LivePreviews:
             queue.put_nowait(data)
 
     async def _decode(self, state: Preview, relay: FlvStreamRelay, args: list[str],
-                      generation: Callable[[], int], current: Callable[[], bool]) -> None:
+                      generation: Callable[[], int], current: Callable[[], bool], fps: int) -> None:
         local = relay.subscribe_local()
         proc = feeder = None
         try:
@@ -121,9 +139,12 @@ class LivePreviews:
             while state.queues and current():
                 chunk = await asyncio.wait_for(proc.stdout.read(65536), 10)
                 if not chunk:
+                    if state.queues and current():
+                        state.error = "decoder_eof"
                     break
                 buf.extend(chunk)
                 if len(buf) > 16 * 1024 * 1024:
+                    state.error = "decoder_buffer_limit"
                     break
                 while True:
                     start = buf.find(b"\xff\xd8")
@@ -132,16 +153,19 @@ class LivePreviews:
                         break
                     jpeg = bytes(buf[start:end + 2])
                     del buf[:end + 2]
-                    timing = local.frame_timing((index + 0.5) * 200, time.monotonic())
+                    timing = local.frame_timing((index + 0.5) * 1000 / fps, time.monotonic())
                     index += 1
                     if timing is None or timing[1] > 1000:
                         continue
                     wall = local.frame_wall_ms(timing[0])
                     boxes = boxes_at(state.samples, wall, generation()) if wall is not None else []
                     header = json.dumps(boxes, separators=(",", ":")).encode() + b"\n"
+                    state.frame_times.append(time.monotonic())
                     self._broadcast(state, (len(header) + len(jpeg)).to_bytes(4, "big") + header + jpeg)
-        except (OSError, TimeoutError):
-            pass
+        except TimeoutError:
+            state.error = "decoder_timeout"
+        except OSError:
+            state.error = "decoder_failed"
         finally:
             self._broadcast(state, b"")
             local.close()
@@ -152,10 +176,14 @@ class LivePreviews:
                     await feeder
 
     async def close(self, camera: str) -> None:
-        state = self.cameras.pop(camera, None)
-        if state:
+        state = self.cameras.get(camera)
+        if state and not state.closing:
+            state.closing = True
             self._broadcast(state, b"")
             if state.task:
                 state.task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await state.task
+            self._remember(camera, state.error)
+            if self.cameras.get(camera) is state:
+                self.cameras.pop(camera, None)

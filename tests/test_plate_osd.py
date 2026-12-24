@@ -57,6 +57,33 @@ async def test_shadow_worker_fences_and_confirms_separate_regions():
 
 
 @pytest.mark.asyncio
+async def test_hybrid_vehicle_entry_is_independent_of_periodic_cooldown():
+    worker = OsdWorker()
+    cfg = OsdConfig(enabled=True, mode="hybrid", regions=((0, 0, 1, 1),),
+                    initial_delay=0, max_samples=1, confirmation_count=1)
+
+    async def image():
+        return None
+
+    worker.trigger("cam", cfg, image, lambda: True, kind="periodic")
+    await worker.tasks["cam"]
+    await asyncio.sleep(0)
+    assert worker.vehicle_state("cam", True, cancel_on_leave=False)
+    worker.trigger("cam", cfg, image, lambda: True, kind="vehicle")
+    await worker.tasks["cam"]
+    await asyncio.sleep(0)
+    assert worker.stats["cam"]["requests"] == 2
+    assert not worker.vehicle_state("cam", True, cancel_on_leave=False)
+    worker.vehicle_state("cam", False, cancel_on_leave=False)
+    worker.vehicle_state("cam", False, cancel_on_leave=False)
+    assert worker.vehicle_state("cam", True, cancel_on_leave=False)
+    worker.trigger("cam", cfg, image, lambda: True, kind="vehicle")
+    assert worker.stats["cam"]["requests"] == 2
+    await worker.stop("cam")
+    assert not worker.last and not worker.vehicle_present
+
+
+@pytest.mark.asyncio
 @pytest.mark.skipif(not shutil.which("tesseract"), reason="local Tesseract executable unavailable")
 async def test_real_tesseract_english_osd():
     image = Image.new("RGB", (480, 100), "white")
