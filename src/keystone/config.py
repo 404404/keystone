@@ -312,6 +312,9 @@ def _parse_camera_confidence_threshold(
     return _parse_camera_float(raw, field_name=field_name, lo=0.05, hi=0.99)
 
 
+_UNSET_CAMERA_SETTING: Any = object()
+
+
 @dataclass
 class CameraContextConfig:
     name: str = ""
@@ -319,8 +322,19 @@ class CameraContextConfig:
     face_scan_rotations: list[int] = field(default_factory=list)
     confidence_threshold: float | dict[str, float] | None = None
     substream_discovery: bool | None = None
-    analysis_stream: str = "follow"
-    analysis_fallback: str = "retry"
+    analysis_stream: str = _UNSET_CAMERA_SETTING
+    analysis_fallback: str = _UNSET_CAMERA_SETTING
+    _analysis_fields: frozenset[str] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        # Preserve field presence so explicit defaults can override another alias.
+        defaults = {"analysis_stream": "follow", "analysis_fallback": "retry"}
+        self._analysis_fields = frozenset(
+            name for name in defaults if getattr(self, name) is not _UNSET_CAMERA_SETTING
+        )
+        for name, default in defaults.items():
+            if name not in self._analysis_fields:
+                setattr(self, name, default)
 
 
 def lookup_camera_config(
@@ -1413,7 +1427,7 @@ def _validate_search_ollama_url(value: str) -> None:
 
 def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, CameraContextConfig]:
     parsed: dict[str, CameraContextConfig] = {}
-    field_names = {item.name for item in fields(CameraContextConfig)}
+    field_names = {item.name for item in fields(CameraContextConfig) if item.init}
     for cam_id, entry in raw.items():
         key = str(cam_id).strip()
         if not key or entry is None:
@@ -1430,8 +1444,7 @@ def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, Ca
                 face_scan_rotations=entry.get("face_scan_rotations", []),
                 confidence_threshold=entry.get("confidence_threshold"),
                 substream_discovery=entry.get("substream_discovery"),
-                analysis_stream=entry.get("analysis_stream", "follow"),
-                analysis_fallback=entry.get("analysis_fallback", "retry"),
+                **{name: entry[name] for name in ("analysis_stream", "analysis_fallback") if name in entry},
             )
     return parsed
 

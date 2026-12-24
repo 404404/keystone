@@ -21,7 +21,7 @@ import time
 import uuid
 import zlib
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -204,7 +204,7 @@ def parse_protect_camera_names(
 
 async def poll_protect_camera_names(
     config: Config,
-    on_cameras: Callable[[Any], None],
+    on_cameras: Callable[[Any], None | Awaitable[None]],
 ) -> None:
     """Periodically refresh Protect camera names via the Integration API."""
     controller = config.controller
@@ -239,7 +239,9 @@ async def poll_protect_camera_names(
                     if response.status != 200:
                         LOG.warning("Protect camera name lookup returned HTTP %d", response.status)
                     else:
-                        on_cameras(await response.json())
+                        result = on_cameras(await response.json())
+                        if asyncio.iscoroutine(result):
+                            await result
             except (OSError, ValueError, aiohttp.ClientError) as exc:
                 LOG.warning("Protect camera name lookup failed (%s)", type(exc).__name__)
             await asyncio.sleep(CAMERA_NAME_REFRESH_SECONDS)
@@ -1158,6 +1160,38 @@ class AiPortService:
                 entries.append(entry)
         return entries
 
+    def _camera_analysis_settings(self, device_id: str) -> tuple[str, str]:
+        entries = self._camera_config_entries(device_id)
+        return (
+            next((entry.analysis_stream for entry in entries if "analysis_stream" in entry._analysis_fields), "follow"),
+            next((entry.analysis_fallback for entry in entries if "analysis_fallback" in entry._analysis_fields), "retry"),
+        )
+
+    async def _refresh_protect_camera_names(self, cameras: Any) -> None:
+        # The first Protect lookup may arrive after the stream was paired.
+        async with self._cameras_lock:
+            previous_ids = self._protect_camera_ids_by_mac
+            self._update_camera_names(cameras)
+            for cam in self._cameras.values():
+                mac = normalize_camera_id(cam.device_id)
+                if mac in previous_ids:
+                    # Keep the last known alias for an active pairing if a lookup omits it.
+                    self._protect_camera_ids_by_mac.setdefault(mac, previous_ids[mac])
+            if self._stopping:
+                return
+            for cam in self._cameras.values():
+                if cam.ui_stream or cam.stopping_pipelines:
+                    continue
+                settings = self._camera_analysis_settings(cam.device_id)
+                if settings != (cam.analysis_stream, cam.analysis_fallback):
+                    await self._configure_camera_analysis(cam, settings)
+                    self._update_camera_motion_buffer(cam)
+                    if cam.analysis_stream != "follow":
+                        cam.analysis_task = asyncio.create_task(
+                            self._manage_analysis_stream(cam), name=f"keystone-analysis-source-{cam.device_id}"
+                        )
+                    self._ensure_analyzer(cam)
+
     def _camera_face_scan_rotations(self, device_id: str) -> tuple[int, ...]:
         for entry in self._camera_config_entries(device_id):
             if entry.face_scan_rotations:
@@ -1749,7 +1783,7 @@ class AiPortService:
         self._task = asyncio.create_task(self._run_loop(), name="keystone-aiport")
         if self.config.controller.api_key:
             self._camera_names_task = asyncio.create_task(
-                poll_protect_camera_names(self.config, self._update_camera_names),
+                poll_protect_camera_names(self.config, self._refresh_protect_camera_names),
                 name="keystone-aiport-camera-names",
             )
 
@@ -2515,32 +2549,11 @@ class AiPortService:
         cam.camera_motion_selected = (
             cam.motion_uses_relay_clock and normalize_camera_id(dev_id) in self.store.state.get("motion_alarm_cameras", ())
         )
-        entry = lookup_camera_config(self.config.cameras, cam.device_id) if onvif else None
-        analysis_stream = entry.analysis_stream if entry else "follow"
-        if analysis_stream != cam.analysis_stream and cam.analysis_task is not None:
-            cam.analysis_task.cancel()
-            await join_cancelled_task(cam.analysis_task)
-            cam.analysis_task = None
-            if cam.analyzer_task is not None:
-                cam.analyzer_task.cancel()
-                await join_cancelled_task(cam.analyzer_task)
-                cam.analyzer_task = None
-            cam.latest_frame, cam.latest_frame_at = b"", 0.0
-        cam.analysis_stream = analysis_stream
-        cam.analysis_fallback = entry.analysis_fallback if entry else "retry"
-        # Replay uses the recording GOP and cannot serve an independent source.
-        use_buffer = cam.motion_uses_relay_clock and not self._uses_camera_clock(cam) and cam.analysis_stream == "follow"
-        if cam.motion_video is not None and not use_buffer:
-            cam.motion_video.reset()
-            cam.motion_video = None
-        if use_buffer and cam.motion_video is None:
-            cam.motion_video = MotionVideoBuffer()
-        if cam.motion_video is not None:
-            cam.motion_video.enabled = cam.camera_motion_selected
-        if cam.relay is not None:
-            cam.relay.motion_video = cam.motion_video
-            if isinstance(cam.relay, FlvStreamRelay):
-                cam.relay.local_only = cam.ui_stream
+        settings = self._camera_analysis_settings(cam.device_id) if onvif else ("follow", "retry")
+        await self._configure_camera_analysis(cam, settings)
+        self._update_camera_motion_buffer(cam)
+        if isinstance(cam.relay, FlvStreamRelay):
+            cam.relay.local_only = cam.ui_stream
         cam.width = int(payload.get("width") or cam.width or 1920)
         cam.height = int(payload.get("height") or cam.height or 1080)
         cam.fps = int(payload.get("fps") or cam.fps or 25)
@@ -2586,6 +2599,29 @@ class AiPortService:
         # Schedule EventFeatureFlagsUpdated + EventAIPortStatus after OnvifStreamControl reply
         asyncio.create_task(self._emit_camera_ready(cam))
         return {"status": "started", "usedPoints": used_points}
+
+    async def _configure_camera_analysis(self, cam: PairedCameraState, settings: tuple[str, str]) -> None:
+        if settings != (cam.analysis_stream, cam.analysis_fallback):
+            for task in (cam.analysis_task, cam.analyzer_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    await join_cancelled_task(task)
+            cam.analysis_task = cam.analyzer_task = None
+            cam.latest_frame, cam.latest_frame_at = b"", 0.0
+        cam.analysis_stream, cam.analysis_fallback = settings
+
+    def _update_camera_motion_buffer(self, cam: PairedCameraState) -> None:
+        # Replay uses the recording GOP and cannot serve an independent source.
+        use_buffer = cam.motion_uses_relay_clock and not self._uses_camera_clock(cam) and cam.analysis_stream == "follow"
+        if cam.motion_video is not None and not use_buffer:
+            cam.motion_video.reset()
+            cam.motion_video = None
+        if use_buffer and cam.motion_video is None:
+            cam.motion_video = MotionVideoBuffer()
+        if cam.motion_video is not None:
+            cam.motion_video.enabled = cam.camera_motion_selected
+        if cam.relay is not None:
+            cam.relay.motion_video = cam.motion_video
 
     def _camera_substream_discovery_enabled(self, cam: PairedCameraState) -> bool:
         global_enabled = self.config.aiport.substream_discovery
