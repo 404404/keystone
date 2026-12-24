@@ -138,16 +138,16 @@ async def test_discovery_verifies_paired_uri_and_bounds():
 @pytest.mark.parametrize("value", ["substream", "profile:follow", "Profile_2"])
 def test_camera_config_round_trip(tmp_path, value):
     path = tmp_path / "config.yaml"
-    path.write_text(f'cameras:\n  "02:00:00:00:00:01":\n    analysis_stream: "{value}"\n    analysis_fallback: main\n')
+    path.write_text(f'cameras:\n  "test-camera":\n    analysis_stream: "{value}"\n    analysis_fallback: main\n')
     cfg = load_config(path)
-    camera = cfg.cameras["02:00:00:00:00:01"]
+    camera = cfg.cameras["test-camera"]
     assert camera.analysis_stream == value and camera.analysis_fallback == "main"
 
 
 @pytest.mark.parametrize("field,value", [("analysis_stream", '""'), ("analysis_fallback", "automatic")])
 def test_invalid_camera_config(tmp_path, field, value):
     path = tmp_path / "config.yaml"
-    path.write_text(f'cameras:\n  "02:00:00:00:00:01":\n    {field}: {value}\n')
+    path.write_text(f'cameras:\n  "test-camera":\n    {field}: {value}\n')
     with pytest.raises(ValueError, match=field):
         load_config(path)
 

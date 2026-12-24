@@ -300,7 +300,7 @@ Set `aiport.substream_discovery: false` (or `KEYSTONE_AIPORT_SUBSTREAM_DISCOVERY
 
 ```yaml title="config.yaml"
 cameras:
-  "02:00:00:00:00:01":
+  "camera-id-1":
     substream_discovery: false
 ```
 
@@ -313,8 +313,8 @@ cameras:
   "02:00:00:00:00:01":
     analysis_stream: substream
     analysis_fallback: retry
-  "02:00:00:00:00:02":
-    analysis_stream: "profile:profile_2"
+  "camera-id-2":
+    analysis_stream: "profile:token-2"
     analysis_fallback: main
 ```
 
