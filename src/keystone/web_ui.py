@@ -531,7 +531,13 @@ def create_status_app(
                 and parsed_referer.password is None
             )
             return referer_matches
-        return fetch_site == "same-origin"
+        # Plain HTTP LAN origins may omit both Fetch Metadata and Referer
+        # (the dashboard uses Referrer-Policy: no-referrer). A non-simple
+        # header requires a CORS preflight for cross-origin browser requests;
+        # this application does not grant cross-origin access.
+        return fetch_site == "same-origin" or (
+            management_auth_mode == "trusted_lan" and not fetch_site and request.headers.get("X-Keystone-Read") == "1"
+        )
 
     def _is_secure_management_request(request: web.Request) -> bool:
         if request.secure:

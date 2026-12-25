@@ -59,7 +59,7 @@ export default function App() {
     let disposed = false
     const refreshSession = async () => {
       try {
-        const response = await fetch("api/management/session", { cache: "no-store" })
+        const response = await fetch("api/management/session", { cache: "no-store", headers: { "X-Keystone-Read": "1" } })
         if (!response.ok) return
         let session = await response.json() as {
           configured?: boolean; authenticated?: boolean; csrfToken?: string

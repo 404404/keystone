@@ -114,3 +114,16 @@ def test_config_defaults_and_environment(monkeypatch, tmp_path):
     assert config.web.management_trusted_clients == ["192.168.1.2/32", "fd00::12/128"]
     assert config.web.management_allowed_hosts == [HOST]
     assert config.web.management_allow_http is True
+
+
+async def test_http_browser_read_without_fetch_metadata_requires_non_simple_header():
+    async with TestClient(TestServer(app_for())) as client:
+        response = await client.post("/api/management/trusted-session", json={}, headers=HEADERS)
+        cookie = {"keystone_management": response.cookies["keystone_management"].value}
+        endpoint = "/api/management/session"
+        assert (await client.get(endpoint, headers={"Host": HOST}, cookies=cookie)).status == 403
+        headers = {"Host": HOST, "X-Keystone-Read": "1"}
+        assert (await client.get(endpoint, headers=headers, cookies=cookie)).status == 200
+        for extra in ({"Origin": "http://evil.example"}, {"Sec-Fetch-Site": "cross-site"},
+                      {"Referer": "http://evil.example/"}):
+            assert (await client.get(endpoint, headers={**headers, **extra}, cookies=cookie)).status == 403
