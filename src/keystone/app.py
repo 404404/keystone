@@ -814,9 +814,11 @@ class KeystoneRuntime:
             await self.enhancer.close()
         if self.vision is not None:
             await self.vision.close()
-        if self._local_clip_task is not None:
-            self._local_clip_task.cancel()
-            await asyncio.gather(self._local_clip_task, return_exceptions=True)
+        local_clip_task = getattr(self, "_local_clip_task", None)
+        if local_clip_task is not None:
+            local_clip_task.cancel()
+            await asyncio.gather(local_clip_task, return_exceptions=True)
+            self._local_clip_task = None
         if self.embedder is not None:
             await self.embedder.close()
         if self.stt is not None:

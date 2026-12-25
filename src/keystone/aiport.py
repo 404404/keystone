@@ -1557,7 +1557,10 @@ class AiPortService:
         return device_id, "identifier"
 
     def _camera_name(self, device_id: str) -> str:
-        return self.camera_display_name(device_id)[0]
+        # Preserve the legacy optional name field. Display consumers use
+        # camera_display_name to obtain the identifier fallback.
+        name, source = self.camera_display_name(device_id)
+        return "" if source == "identifier" else name
 
     @property
     def display_camera_names(self) -> dict[str, str]:
@@ -1835,7 +1838,7 @@ class AiPortService:
                 {
                     "deviceId": cam.device_id,
                     "name": self._camera_name(cam.device_id),
-                    "displayName": self._camera_name(cam.device_id),
+                    "displayName": self.camera_display_name(cam.device_id)[0],
                     "nameSource": self.camera_display_name(cam.device_id)[1],
                     "width": cam.width,
                     "height": cam.height,
