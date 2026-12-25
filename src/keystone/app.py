@@ -142,7 +142,7 @@ class KeystoneRuntime:
 
     def _status_cameras(self) -> dict[str, str]:
         if self.aiport is not None:
-            attr = "protect_camera_names" if self.config.device.enabled else "paired_protect_camera_names"
+            attr = "display_camera_names"
             discovered = getattr(self.aiport, attr, None) or {}
         else:
             discovered = self._protect_camera_display_names

@@ -1541,14 +1541,33 @@ class AiPortService:
         self.motion_crop_hits = 0
         self.recent_activity: deque[dict[str, Any]] = deque(maxlen=ACTIVITY_MAX_ITEMS)
 
-    def _camera_name(self, device_id: str) -> str:
-        cam = self._cameras.get(normalize_camera_id(device_id))
-        if cam is not None and cam.friendly_name_override:
-            return cam.friendly_name_override
-        return (
-            _lookup_configured_camera_name(self.config.cameras, device_id)
-            or self.lookup_protect_camera_name(device_id)
+    def camera_display_name(self, device_id: str) -> tuple[str, str]:
+        """Resolve a display label without changing the camera's identity."""
+        mac = normalize_camera_id(device_id)
+        cam = self._cameras.get(mac)
+        custom = (cam.friendly_name_override if cam else None) or _lookup_configured_camera_name(
+            self.config.cameras, device_id
         )
+        if custom:
+            return custom, "custom"
+        protected = self.lookup_protect_camera_name(device_id)
+        if protected:
+            return protected, "protect"
+        return device_id, "identifier"
+
+    def _camera_name(self, device_id: str) -> str:
+        return self.camera_display_name(device_id)[0]
+
+    @property
+    def display_camera_names(self) -> dict[str, str]:
+        names = dict(self._protect_camera_display_names)
+        for cam in self._cameras.values():
+            name, _ = self.camera_display_name(cam.device_id)
+            names[cam.device_id] = name
+            protect_id = self._protect_camera_ids_by_mac.get(normalize_camera_id(cam.device_id))
+            if protect_id:
+                names[protect_id] = name
+        return names
 
     def _effective_analysis_fps(self, cam: PairedCameraState) -> float:
         if cam.analysis_detect_fps is not None:
@@ -1815,6 +1834,8 @@ class AiPortService:
                 {
                     "deviceId": cam.device_id,
                     "name": self._camera_name(cam.device_id),
+                    "displayName": self._camera_name(cam.device_id),
+                    "nameSource": self.camera_display_name(cam.device_id)[1],
                     "width": cam.width,
                     "height": cam.height,
                     "fps": cam.fps,
@@ -6520,6 +6541,8 @@ class AiPortService:
             "effectiveLprProvider": self._effective_lpr_provider(cam),
             "configuredLprProvider": cam.lpr_provider_override,
             "friendlyNameOverride": cam.friendly_name_override,
+            "displayName": self.camera_display_name(cam.device_id)[0],
+            "nameSource": self.camera_display_name(cam.device_id)[1],
             "analysisFpsObserved": observed_fps,
             "analysisConsumerFpsObserved": consumer_fps,
             "analysisConsumerFpsWindowSeconds": 60,
