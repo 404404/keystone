@@ -5,10 +5,13 @@ import { Input } from "@/components/ui/input"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { useI18n } from "@/lib/i18n"
 
-export function ManagementLoginDialog({ open, onOpenChange, configured, authenticated, onLogin, onLogout, error }: {
+export function ManagementLoginDialog({ open, onOpenChange, configured, authenticated, onLogin, onLogout, error, mode, httpManagement, onTrustedLogin }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   configured: boolean
+  mode: "password" | "trusted_lan" | "readonly"
+  httpManagement: boolean
+  onTrustedLogin: () => Promise<void>
   authenticated: boolean
   onLogin: (password: string) => Promise<void>
   onLogout: () => Promise<void>
@@ -38,9 +41,14 @@ export function ManagementLoginDialog({ open, onOpenChange, configured, authenti
       <SheetContent side="right" className="w-full sm:max-w-md">
         <SheetHeader>
           <SheetTitle>{t("Dashboard management")}</SheetTitle>
-          <SheetDescription>{t("Configuration changes require HTTPS, a signed-in session, same-origin requests and CSRF validation.")}</SheetDescription>
+          <SheetDescription>{mode === "trusted_lan"
+            ? t("Trusted LAN management requires an authorized direct connection and CSRF validation.")
+            : t("Configuration changes require HTTPS, a signed-in session, same-origin requests and CSRF validation.")}</SheetDescription>
         </SheetHeader>
         <div className="space-y-4 px-4 pb-4">
+          {httpManagement && window.location.protocol === "http:" && (
+            <p role="alert" className="text-sm text-destructive">{t("HTTP management sends session data without encryption.")}</p>
+          )}
           {authenticated ? (
             <>
               <p className="text-sm text-muted-foreground">{t("You are signed in. The session expires after eight hours.")}</p>
@@ -53,6 +61,12 @@ export function ManagementLoginDialog({ open, onOpenChange, configured, authenti
                 {t("Sign out")}
               </Button>
             </>
+          ) : mode === "trusted_lan" ? (
+            <Button type="button" onClick={() => void onTrustedLogin().then(() => onOpenChange(false)).catch(() => undefined)}>
+              {t("Resume trusted session")}
+            </Button>
+          ) : mode === "readonly" ? (
+            <p className="text-sm text-muted-foreground">{t("This device has read-only access.")}</p>
           ) : configured ? (
             <form className="space-y-3" onSubmit={(event) => void submit(event)}>
               <label className="block space-y-1 text-sm">

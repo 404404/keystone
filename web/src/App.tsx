@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 
 import { Animals } from "@/components/animals"
 import { Activity } from "@/components/activity"
@@ -47,6 +47,9 @@ export default function App() {
   const [openServiceId, setOpenServiceId] = useState<ServiceId | null>(null)
   const [openEvent, setOpenEvent] = useState<FeedItem | null>(null)
   const [managementConfigured, setManagementConfigured] = useState(false)
+  const [managementMode, setManagementMode] = useState<"password" | "trusted_lan" | "readonly">("readonly")
+  const [httpManagement, setHttpManagement] = useState(false)
+  const trustedAttempted = useRef(false)
   const [managementAuthenticated, setManagementAuthenticated] = useState(false)
   const [managementCsrf, setManagementCsrf] = useState("")
   const [managementError, setManagementError] = useState("")
@@ -58,8 +61,25 @@ export default function App() {
       try {
         const response = await fetch("api/management/session", { cache: "no-store" })
         if (!response.ok) return
-        const session = await response.json() as { configured?: boolean; authenticated?: boolean; csrfToken?: string }
+        let session = await response.json() as {
+          configured?: boolean; authenticated?: boolean; csrfToken?: string
+          authMode?: string; canStartTrustedSession?: boolean; httpManagement?: boolean
+        }
         if (disposed) return
+        if (!session.authenticated && session.canStartTrustedSession && !trustedAttempted.current) {
+          trustedAttempted.current = true
+          const login = await fetch("api/management/trusted-session", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: "{}", cache: "no-store",
+          })
+          if (login.ok) session = { ...session, ...await login.json() }
+        }
+        if (disposed) return
+        setManagementMode(!session.configured ? "readonly"
+          : session.authMode === "trusted_lan"
+            ? (session.canStartTrustedSession || session.authenticated ? "trusted_lan" : "readonly")
+            : "password")
+        setHttpManagement(Boolean(session.httpManagement))
         setManagementConfigured(Boolean(session.configured))
         setManagementAuthenticated(Boolean(session.authenticated))
         setManagementCsrf(session.authenticated ? (session.csrfToken ?? "") : "")
@@ -101,6 +121,20 @@ export default function App() {
       setManagementError("Sign in failed. Confirm HTTPS access and the management password.")
       throw new Error("Management sign in failed")
     }
+  }
+
+  async function startTrustedManagement() {
+    setManagementError("")
+    const response = await fetch("api/management/trusted-session", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}", cache: "no-store",
+    })
+    if (!response.ok) {
+      setManagementError("Trusted LAN access was denied.")
+      throw new Error("Trusted LAN access denied")
+    }
+    const session = await response.json() as { csrfToken: string }
+    setManagementCsrf(session.csrfToken)
+    setManagementAuthenticated(true)
   }
 
   async function logoutManagement() {
@@ -226,9 +260,12 @@ export default function App() {
           theme={preference}
           setTheme={setPreference}
           managementConfigured={managementConfigured}
+          managementMode={managementMode}
+          httpManagement={httpManagement}
           managementAuthenticated={managementAuthenticated}
           managementError={managementError}
           onLogin={loginManagement}
+          onTrustedLogin={startTrustedManagement}
           onLogout={logoutManagement}
           sections={[
             { id: "services", label: t("Services"), tone: health.tone === "ok" ? undefined : health.tone },
@@ -238,6 +275,11 @@ export default function App() {
             { id: "activity", label: t("Activity"), count: history.counts?.all },
           ]}
         />
+        {httpManagement && window.location.protocol === "http:" && (
+          <p role="alert" className="mx-auto max-w-[1200px] px-4 py-2 text-sm text-destructive sm:px-6">
+            {t("HTTP management sends session data without encryption.")}
+          </p>
+        )}
         <main className="mx-auto max-w-[1200px] space-y-12 px-4 pb-16 sm:px-6">
           <Overview
             status={status}

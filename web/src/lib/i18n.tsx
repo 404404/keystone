@@ -6,6 +6,19 @@ export type Locale = "en-US" | "zh-CN" | "zh-TW"
 const STORAGE_KEY = "keystone.dashboard.locale"
 
 const zhCN: Record<string, string> = {
+  "This device has read-only access.": "此设备只有查看权限。",
+  "Runtime model providers": "运行时模型设备",
+  "Name source": "名称来源",
+  "custom": "自定义",
+  "protect": "Protect",
+  "identifier": "设备标识",
+  "Trusted LAN": "可信内网",
+  "Password Protected": "密码保护",
+  "Read Only": "只读",
+  "Trusted LAN management requires an authorized direct connection and CSRF validation.": "可信内网管理需要授权直连及 CSRF 验证。",
+  "HTTP management sends session data without encryption.": "HTTP 管理会以明文传输会话数据。",
+  "Resume trusted session": "恢复可信会话",
+  "Trusted LAN access was denied.": "可信内网访问被拒绝。",
   "Viewers": "观看人数", "HD snapshots": "高清快照", "Matched / requested": "匹配 / 请求",
   "Protect overlay": "Protect 检测框叠加", "Camera OSD OCR": "摄像头 OSD 文字识别", "Regions": "区域数",
   "Configure OSD regions in the configuration file first.": "请先在配置文件中设置 OSD 区域。",

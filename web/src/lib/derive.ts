@@ -453,7 +453,6 @@ export function resolveCameraName(
   cameras: KeystoneStatus["cameras"],
 ): string {
   const exp = str(explicitName)
-  if (exp && exp !== camId) return exp
   if (camId && cameras && typeof cameras === "object") {
     const pick = (v: unknown) =>
       typeof v === "string" ? v.trim() : v && typeof v === "object" ? str((v as { name?: string }).name) : ""
@@ -468,7 +467,7 @@ export function resolveCameraName(
       }
     }
   }
-  return camId || "Unknown camera"
+  return exp || camId || "Unknown camera"
 }
 
 /** Normalize stored history, recent activity, and embedded snapshots for display. */

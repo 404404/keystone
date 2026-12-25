@@ -629,6 +629,7 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
               <label className="space-y-1 sm:col-span-2">
                 <span className="text-muted-foreground">{t("Friendly name override")}</span>
                 <Input maxLength={64} value={friendlyName} onChange={(event) => setFriendlyName(event.target.value)} disabled={!authenticated || busy} placeholder={camera.name} />
+                <p className="text-xs text-muted-foreground">{t("Name source")}: {t(analysis?.nameSource ?? "identifier")}</p>
               </label>
               {advancedFeatureKeys.map((key) => (
                 <label key={key} className="space-y-1">

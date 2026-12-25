@@ -335,6 +335,17 @@ export function Settings({ status, cameras, refreshProfiles, updateProfile, upda
       <div className="flex flex-wrap items-start justify-between gap-3">
         <SectionHead title={t("Settings")} meta={authenticated ? t("Management session active") : t("Read only until sign in")} />
       </div>
+      {status.aiport && (
+        <div className="rounded-lg border p-3 text-xs">
+          <p className="font-medium">{t("Runtime model providers")}</p>
+          <p>{t("Object detector")}: {status.aiport.objectDetector?.provider ?? t("Unknown")}</p>
+          <p>{t("Package detection")}: {status.aiport.packageDetection?.provider ?? t("Not loaded")}
+            {" · "}{status.aiport.packageDetection?.quantization ?? "—"}</p>
+          <p>CLIP: {String(status.aiport.packageDetection?.clipProvider ?? t("Not loaded"))}
+            {" · "}{String(status.aiport.packageDetection?.clipQuantization ?? "—")}</p>
+          <p>{t("CPU fallback")}: {String(status.aiport.packageDetection?.fallbackReason ?? "—")}</p>
+        </div>
+      )}
       <div role="tablist" aria-label={t("Settings categories")} className="flex gap-1 overflow-x-auto rounded-lg border bg-muted/30 p-1">
         {TABS.map(({ id, label, icon: Icon }) => (
           <button key={id} type="button" role="tab" aria-selected={tab === id} onClick={() => setTab(id)} className={`inline-flex shrink-0 items-center gap-2 rounded-md px-3 py-2 text-xs font-medium ${tab === id ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"}`}>
