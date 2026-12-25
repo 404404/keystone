@@ -1471,6 +1471,7 @@ class AiPortService:
             clip_verify=config.aiport.package_clip_verify,
             clip_min_margin=config.aiport.package_clip_min_margin,
             embedder=embedder,
+            acceleration=config.acceleration,
         )
 
         self._started_at = time.monotonic()
