@@ -927,6 +927,8 @@ class Config:
 
         emb = self.embeddings
         emb.backend = str(emb.backend or "clip").strip().lower()
+        if self.aiport.local_clip_enabled and emb.backend != "clip":
+            raise ValueError("aiport.local_clip_enabled requires embeddings.backend=clip")
         emb.model = normalize_clip_model(emb.model, backend=emb.backend)
         emb.quantization = normalize_quantization(emb.quantization, model=emb.model)
         default_repo = CLIP_MODEL_SOURCES[emb.model][0]

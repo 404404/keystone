@@ -6,6 +6,7 @@ import asyncio
 import errno
 import logging
 import os
+from dataclasses import replace
 from typing import Any
 
 from aiohttp import web
@@ -91,7 +92,10 @@ class KeystoneRuntime:
         self.embedder: Embedder | None = (
             embedder
             if embedder is not None
-            else (create_embedder(self.config.embeddings, acceleration=accel)
+            else (create_embedder(
+                replace(self.config.embeddings, auto_download=False) if not ai_key else self.config.embeddings,
+                acceleration=accel,
+            )
                   if ai_key or (self.config.aiport.enabled and self.config.aiport.local_clip_enabled
                                 and (self.config.aiport.package_clip_verify and self.config.aiport.package_enabled
                                      or self.config.aiport.animal_clip_verify)) else None)
