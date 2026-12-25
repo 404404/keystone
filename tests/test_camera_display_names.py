@@ -50,3 +50,32 @@ async def test_invalid_display_name_is_rejected(tmp_path, name):
     service._cameras[camera.device_id] = camera
     with pytest.raises(ValueError, match="name must"):
         await service.update_analysis_profile({"deviceId": camera.device_id, "name": name})
+
+
+def test_model_fallback_requires_unique_camera_binding(tmp_path):
+    config = Config(state_dir=tmp_path / "state")
+    config.aiport.enabled = True
+    config.resolve_defaults()
+    service = AiPortService(config, expected_fingerprint="0" * 64, detector=SimpleNamespace())
+    service._update_camera_names([{"id": "protect-a", "mac": "AABBCCDDEEFF", "model": "IPC-400"}])
+    assert service.camera_display_name("AABBCCDDEEFF") == ("IPC-400 · EEFF", "model")
+    assert service._camera_name("AABBCCDDEEFF") == ""
+    service._update_camera_names([
+        {"id": "protect-a", "mac": "AABBCCDDEEFF", "model": "IPC-400"},
+        {"id": "protect-a", "mac": "112233445566", "model": "IPC-500"},
+    ])
+    assert service.camera_display_name("AABBCCDDEEFF") == ("AABBCCDDEEFF", "identifier")
+    assert service.camera_display_name("112233445566") == ("112233445566", "identifier")
+
+
+def test_ambiguous_protect_names_do_not_cross_cameras(tmp_path):
+    config = Config(state_dir=tmp_path / "state")
+    config.aiport.enabled = True
+    config.resolve_defaults()
+    service = AiPortService(config, expected_fingerprint="0" * 64, detector=SimpleNamespace())
+    service._update_camera_names([
+        {"id": "protect-a", "mac": "AABBCCDDEEFF", "name": "Entrance"},
+        {"id": "protect-a", "mac": "112233445566", "name": "Garage"},
+    ])
+    assert service.camera_display_name("AABBCCDDEEFF") == ("AABBCCDDEEFF", "identifier")
+    assert service.camera_display_name("112233445566") == ("112233445566", "identifier")

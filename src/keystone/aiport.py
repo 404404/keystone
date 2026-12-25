@@ -1512,6 +1512,7 @@ class AiPortService:
         self._protect_camera_names: dict[str, str] = {}
         self._protect_camera_display_names: dict[str, str] = {}
         self._protect_camera_ids_by_mac: dict[str, str] = {}
+        self._protect_camera_models: dict[str, str] = {}
         self._state_epoch = 0
         self._adoption_generation = 0
         self._resetting = False
@@ -1554,13 +1555,16 @@ class AiPortService:
         protected = self.lookup_protect_camera_name(device_id)
         if protected:
             return protected, "protect"
+        model = self._protect_camera_models.get(mac)
+        if model:
+            return f"{model} · {mac[-4:]}", "model"
         return device_id, "identifier"
 
     def _camera_name(self, device_id: str) -> str:
         # Preserve the legacy optional name field. Display consumers use
         # camera_display_name to obtain the identifier fallback.
         name, source = self.camera_display_name(device_id)
-        return "" if source == "identifier" else name
+        return name if source in {"custom", "protect"} else ""
 
     @property
     def display_camera_names(self) -> dict[str, str]:
@@ -1648,6 +1652,40 @@ class AiPortService:
             mac: ident for mac, ids in ids_by_mac.items() if len(ids) == 1
             for ident in ids if len(macs_by_id[ident]) == 1 and (ident not in ids_by_mac or ident == mac)
         }
+        # Suppress labels for conflicting bindings as well as feature settings.
+        # A partial or ambiguous API response must not assign another camera's name.
+        ambiguous = {
+            mac for mac, ids in ids_by_mac.items() if len(ids) != 1
+        } | {
+            ident for ident, macs in macs_by_id.items() if len(macs) != 1
+        }
+        for mac, ids in ids_by_mac.items():
+            if mac in ambiguous or any(ident in ambiguous or
+                (ident in ids_by_mac and ident != mac) for ident in ids):
+                ambiguous.add(mac)
+                ambiguous.update(ids)
+        for ident in ambiguous:
+            self._protect_camera_names.pop(ident, None)
+        self._protect_camera_display_names = {
+            key: value for key, value in self._protect_camera_display_names.items()
+            if normalize_camera_id(key) not in ambiguous
+        }
+        # Only use model labels from a uniquely bound Protect camera record.
+        # Never infer a model from a profile name or a media URL.
+        models: dict[str, str] = {}
+        for camera in cameras:
+            if not isinstance(camera, dict):
+                continue
+            raw_mac, raw_id = camera.get("mac"), camera.get("id")
+            if not isinstance(raw_mac, str) or not isinstance(raw_id, str):
+                continue
+            mac, ident = normalize_camera_id(raw_mac), normalize_camera_id(raw_id)
+            model = camera.get("model") or camera.get("type")
+            if (self._protect_camera_ids_by_mac.get(mac) == ident and ident
+                and isinstance(model, str) and 0 < len(model.strip()) <= 64
+                and model.strip().isprintable() and model.strip().lower() != "camera"):
+                models[mac] = model.strip()
+        self._protect_camera_models = models
 
     async def _refresh_protect_camera_names(self, cameras: Any) -> None:
         """Apply feature binding changes without restarting recording or analysis."""
