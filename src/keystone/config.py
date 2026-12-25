@@ -654,6 +654,7 @@ class AiPortConfig:
     package_auto_download: bool = True
     package_confidence_threshold: float = 0.45
     package_clip_verify: bool = True
+    local_clip_enabled: bool = False  # Explicit AI Port-only CLIP; does not enable AI Key.
     package_clip_min_margin: float = 0.02
     package_scan_interval_seconds: float = 2.0
     package_threads: int = 2
@@ -1104,6 +1105,10 @@ class Config:
             ap.motion_crop_clip_animals = _as_bool(ap.motion_crop_clip_animals)
         if not isinstance(ap.motion_crop_clip_animals, bool):
             raise ValueError("aiport.motion_crop_clip_animals must be a boolean")
+        if isinstance(ap.local_clip_enabled, str):
+            ap.local_clip_enabled = _as_bool(ap.local_clip_enabled)
+        if not isinstance(ap.local_clip_enabled, bool):
+            raise ValueError("aiport.local_clip_enabled must be a boolean")
         if isinstance(ap.animal_clip_verify, str):
             ap.animal_clip_verify = _as_bool(ap.animal_clip_verify)
         if not isinstance(ap.animal_clip_verify, bool):
@@ -1665,6 +1670,7 @@ def load_config(
         ("AIPORT_PACKAGE_AUTO_DOWNLOAD", cfg.aiport, "package_auto_download", _as_bool),
         ("AIPORT_PACKAGE_CONFIDENCE_THRESHOLD", cfg.aiport, "package_confidence_threshold", float),
         ("AIPORT_PACKAGE_CLIP_VERIFY", cfg.aiport, "package_clip_verify", _as_bool),
+        ("AIPORT_LOCAL_CLIP_ENABLED", cfg.aiport, "local_clip_enabled", _as_bool),
         ("AIPORT_PACKAGE_CLIP_MIN_MARGIN", cfg.aiport, "package_clip_min_margin", float),
         ("AIPORT_PACKAGE_SCAN_INTERVAL_SECONDS", cfg.aiport, "package_scan_interval_seconds", float),
         ("AIPORT_PACKAGE_THREADS", cfg.aiport, "package_threads", int),

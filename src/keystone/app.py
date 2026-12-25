@@ -91,8 +91,12 @@ class KeystoneRuntime:
         self.embedder: Embedder | None = (
             embedder
             if embedder is not None
-            else (create_embedder(self.config.embeddings, acceleration=accel) if ai_key else None)
+            else (create_embedder(self.config.embeddings, acceleration=accel)
+                  if ai_key or (self.config.aiport.enabled and self.config.aiport.local_clip_enabled
+                                and (self.config.aiport.package_clip_verify and self.config.aiport.package_enabled
+                                     or self.config.aiport.animal_clip_verify)) else None)
         )
+        self._local_clip_task: asyncio.Task[None] | None = None
         self.notifier = EventNotifier(self.config.notifier)
         self.faces: FaceRecognizer | None = (
             FaceRecognizer(self.config.faces, acceleration=accel)
@@ -662,6 +666,15 @@ class KeystoneRuntime:
             await self.worker.start()
 
         if self.config.aiport.enabled:
+            if not ai_key and self.embedder is not None and self.config.aiport.local_clip_enabled:
+                async def prepare_local_clip() -> None:
+                    try:
+                        assert self.embedder is not None
+                        await self.embedder.prepare()
+                    except Exception as exc:
+                        LOG.warning("Local AI Port CLIP unavailable (%s)", type(exc).__name__)
+                self._local_clip_task = asyncio.create_task(prepare_local_clip())
+
             def _on_aiport_reset() -> None:
                 if self.discovery is not None:
                     self.discovery.ensure_unicast_announce_loop()
@@ -672,7 +685,7 @@ class KeystoneRuntime:
                 history=self.history,
                 face_recognizer=self.faces,  # shared instance: zero duplicate model RAM
                 lpr=self.lpr,  # shared instance: zero duplicate model RAM
-                embedder=self.embedder if self.config.embeddings.enabled else None,
+                embedder=self.embedder if (self.config.embeddings.enabled or self.config.aiport.local_clip_enabled) else None,
                 on_reset=_on_aiport_reset,
             )
             if self.worker is not None:
@@ -797,6 +810,9 @@ class KeystoneRuntime:
             await self.enhancer.close()
         if self.vision is not None:
             await self.vision.close()
+        if self._local_clip_task is not None:
+            self._local_clip_task.cancel()
+            await asyncio.gather(self._local_clip_task, return_exceptions=True)
         if self.embedder is not None:
             await self.embedder.close()
         if self.stt is not None:
