@@ -369,6 +369,12 @@ class GuardedSession:
             else:
                 try:
                     out = session.run(*args, **kwargs)
+                except Exception as exc:
+                    if cpu_fallback is None or not provider.startswith(OPENVINO_EP):
+                        raise
+                    cpu = self._switch_to_cpu(session, f"{type(exc).__name__}: {exc}")
+                    provider = CPU_EP
+                    out = cpu.run(*args, **kwargs)
                 finally:
                     # ORT can replace OpenVINO with its own CPU session during run().
                     if provider.startswith(OPENVINO_EP) and _session_dropped_openvino(session):
