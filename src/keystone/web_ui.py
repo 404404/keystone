@@ -42,6 +42,7 @@ from .event_clips import EventClips
 from .frame_cache import EventFrameCache
 from .history import HistoryStore
 from .history_query import HistoryQuery, query_history
+from .management_lan import normalize_management_hosts, normalize_management_networks
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .metrics import render_metrics
 from .peer_networks import parse_peer_network
@@ -328,6 +329,10 @@ def create_status_app(
     live_preview: Callable[[web.Request, Callable[[], object]], Awaitable[web.StreamResponse]] | None = None,
     plate_osd_observations: Callable[[str], list[dict[str, Any]]] | None = None,
     management_password: str = "",
+    management_auth_mode: str = "password",
+    management_trusted_clients: Iterable[str] = (),
+    management_allowed_hosts: Iterable[str] = (),
+    management_allow_http: bool = False,
     management_trusted_proxies: Iterable[str] = (),
     perception: PerceptionService | None = None,
     external_origin: str = "",
@@ -337,8 +342,16 @@ def create_status_app(
     networks = [parse_peer_network(entry) for entry in allowed_clients]
     trusted_proxies = [parse_peer_network(entry) for entry in management_trusted_proxies]
     management_credential = hash_password_sync("dashboard", management_password) if management_password else None
+    if management_auth_mode not in {"password", "trusted_lan"}:
+        raise ValueError("Invalid management authentication mode")
+    lan_networks = [parse_peer_network(entry) for entry in normalize_management_networks(
+        list(management_trusted_clients)
+    )]
+    lan_hosts = set(normalize_management_hosts(list(management_allowed_hosts)))
     management_limiter = AuthRateLimiter()
-    management_sessions: dict[str, tuple[str, float]] = {}
+    # The peer and transport are bound to trusted-LAN sessions. Password sessions
+    # retain their existing behavior.
+    management_sessions: dict[str, tuple[str, float, str | None, bool]] = {}
 
     @web.middleware
     async def only_allowed_clients(request: web.Request, handler: Handler) -> web.StreamResponse:
@@ -349,8 +362,27 @@ def create_status_app(
             raise web.HTTPForbidden(text="This client is not allowed to open the dashboard")
         return await handler(request)
 
+    @web.middleware
+    async def audit_management(request: web.Request, handler: Handler) -> web.StreamResponse:
+        if request.method not in {"POST", "PUT", "PATCH", "DELETE"} or not request.path.startswith("/api/"):
+            return await handler(request)
+        status = 500
+        try:
+            response = await handler(request)
+            status = response.status
+            return response
+        except web.HTTPException as exc:
+            status = exc.status
+            raise
+        finally:
+            resource = request.match_info.route.resource
+            route = resource.canonical if resource is not None else "unmatched"
+            logging.getLogger(__name__).info(
+                "management audit method=%s route=%s status=%s", request.method, route, status
+            )
+
     app = web.Application(
-        middlewares=[only_allowed_clients] if networks else [],
+        middlewares=([only_allowed_clients] if networks else []) + [audit_management],
         client_max_size=16 * 1024,
     )
 
@@ -456,7 +488,10 @@ def create_status_app(
 
     def _same_origin(request: web.Request) -> bool:
         origin = request.headers.get("Origin")
-        parsed_origin = urlsplit(origin) if origin else None
+        try:
+            parsed_origin = urlsplit(origin) if origin else None
+        except ValueError:
+            return False
         return bool(
             parsed_origin is not None
             and parsed_origin.scheme in {"http", "https"}
@@ -485,7 +520,10 @@ def create_status_app(
         if origin:
             return _same_origin(request)
         if referer:
-            parsed_referer = urlsplit(referer)
+            try:
+                parsed_referer = urlsplit(referer)
+            except ValueError:
+                return False
             referer_matches = (
                 parsed_referer.scheme in {"http", "https"}
                 and parsed_referer.netloc.lower() == request.host.lower()
@@ -504,6 +542,37 @@ def create_status_app(
         forwarded_proto = request.headers.get("X-Forwarded-Proto", "").strip().lower()
         return forwarded_proto == "https"
 
+    def _trusted_client(request: web.Request) -> bool:
+        if management_auth_mode != "trusted_lan" or not lan_networks or not lan_hosts:
+            return False
+        # Direct peer only. A proxy's address cannot identify its downstream client.
+        if any(
+            key.lower() in {"forwarded", "x-real-ip"} or key.lower().startswith("x-forwarded-")
+            for key in request.headers
+        ):
+            return False
+        remote = normalize_ip(request.remote)
+        if remote is None:
+            return False
+        address = ip_address(remote)
+        if any(address in network for network in trusted_proxies):
+            return False
+        if networks and not any(address in network for network in networks):
+            return False
+        if not any(address in network for network in lan_networks):
+            return False
+        if request.headers.get("Host", "").lower() not in lan_hosts:
+            return False
+        return request.secure or management_allow_http
+
+    def _trusted_origin(request: web.Request) -> bool:
+        if not _trusted_client(request) or not _same_origin(request):
+            return False
+        try:
+            return urlsplit(request.headers["Origin"]).scheme == request.scheme
+        except (KeyError, ValueError):
+            return False
+
     def _session(request: web.Request) -> tuple[str, str] | None:
         sid = request.cookies.get("keystone_management")
         if not sid:
@@ -511,18 +580,29 @@ def create_status_app(
         session = management_sessions.get(sid)
         if session is None:
             return None
-        csrf, expires_at = session
+        csrf, expires_at, peer, secure = session
         if expires_at <= time.monotonic():
             management_sessions.pop(sid, None)
             return None
+        if management_auth_mode == "trusted_lan" and (
+            not _trusted_client(request) or peer != normalize_ip(request.remote) or secure != request.secure
+        ):
+            return None
         return sid, csrf
 
+    def _management_transport(request: web.Request) -> None:
+        if management_auth_mode == "trusted_lan":
+            if not _trusted_client(request):
+                raise web.HTTPForbidden(text="Trusted management source required")
+        else:
+            if not management_credential:
+                raise web.HTTPServiceUnavailable(text="Dashboard management is not configured")
+            if not _is_secure_management_request(request):
+                raise web.HTTPUpgradeRequired(text="HTTPS is required for management actions")
+
     def _require_management(request: web.Request) -> tuple[str, str]:
-        if not management_credential:
-            raise web.HTTPServiceUnavailable(text="Dashboard management is not configured")
-        if not _is_secure_management_request(request):
-            raise web.HTTPUpgradeRequired(text="HTTPS is required for management actions")
-        if not _same_origin(request):
+        _management_transport(request)
+        if not (_trusted_origin(request) if management_auth_mode == "trusted_lan" else _same_origin(request)):
             raise web.HTTPForbidden(text="Same-origin request required")
         session = _session(request)
         if session is None:
@@ -532,20 +612,67 @@ def create_status_app(
         return session
 
     def _require_management_read(request: web.Request) -> tuple[str, str]:
-        """Require HTTPS, same-origin browser context, and a live session for GETs."""
-        if not management_credential:
-            raise web.HTTPServiceUnavailable(text="Dashboard management is not configured")
-        if not _is_secure_management_request(request):
-            raise web.HTTPUpgradeRequired(text="HTTPS is required for management actions")
+        """Require a live session and a same-origin browser context for reads."""
+        _management_transport(request)
         if not _same_origin_read(request):
             raise web.HTTPForbidden(text="Same-origin request required")
+        if management_auth_mode == "trusted_lan":
+            referer = request.headers.get("Referer")
+            origin = request.headers.get("Origin")
+            if origin and not _trusted_origin(request):
+                raise web.HTTPForbidden(text="Same-origin request required")
+            if referer and urlsplit(referer).scheme != request.scheme:
+                raise web.HTTPForbidden(text="Same-origin request required")
         session = _session(request)
         if session is None:
             raise web.HTTPUnauthorized(text="Management authentication required")
         return session
 
+    def _new_session(request: web.Request, *, trusted: bool) -> web.Response:
+        sid = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(32)
+        now = time.monotonic()
+        for key, (_, expiry, _, _) in list(management_sessions.items()):
+            if expiry <= now:
+                management_sessions.pop(key, None)
+        if len(management_sessions) >= 256:
+            oldest = min(management_sessions, key=lambda key: management_sessions[key][1])
+            management_sessions.pop(oldest, None)
+        management_sessions[sid] = (
+            csrf, now + 8 * 60 * 60,
+            normalize_ip(request.remote) if trusted else None,
+            request.secure if trusted else True,
+        )
+        response = web.json_response({"authenticated": True, "csrfToken": csrf})
+        response.headers["Cache-Control"] = "no-store"
+        response.set_cookie(
+            "keystone_management", sid, httponly=True,
+            secure=request.secure if trusted else True, samesite="Strict", path="/", max_age=8 * 60 * 60,
+        )
+        return response
+
+    async def api_management_trusted_session(request: web.Request) -> web.Response:
+        if not _trusted_origin(request):
+            raise web.HTTPForbidden(text="Trusted same-origin management required")
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(text="JSON required")
+        if request.content_length is not None and request.content_length > 1024:
+            raise web.HTTPRequestEntityTooLarge(max_size=1024, actual_size=request.content_length)
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise web.HTTPBadRequest(text="Invalid JSON") from exc
+        if body != {}:
+            raise web.HTTPBadRequest(text="Empty JSON object required")
+        existing = _session(request)
+        if existing is not None:
+            return web.json_response(
+                {"authenticated": True, "csrfToken": existing[1]}, headers={"Cache-Control": "no-store"}
+            )
+        return _new_session(request, trusted=True)
+
     async def api_management_login(request: web.Request) -> web.Response:
-        if not management_credential:
+        if management_auth_mode != "password" or not management_credential:
             raise web.HTTPServiceUnavailable(text="Dashboard management is not configured")
         if not _is_secure_management_request(request):
             raise web.HTTPUpgradeRequired(text="HTTPS is required for management actions")
@@ -577,41 +704,24 @@ def create_status_app(
             )
         if not matched:
             raise web.HTTPUnauthorized(text="Invalid management password")
-        sid = secrets.token_urlsafe(32)
-        csrf = secrets.token_urlsafe(32)
-        # Bound the in-memory session table. No session material is persisted or logged.
-        now = time.monotonic()
-        for key, (_, expiry) in list(management_sessions.items()):
-            if expiry <= now:
-                management_sessions.pop(key, None)
-        if len(management_sessions) >= 256:
-            oldest = min(management_sessions, key=lambda key: management_sessions[key][1])
-            management_sessions.pop(oldest, None)
-        management_sessions[sid] = (csrf, now + 8 * 60 * 60)
-        response = web.json_response({"authenticated": True, "csrfToken": csrf})
-        response.headers["Cache-Control"] = "no-store"
-        response.set_cookie(
-            "keystone_management",
-            sid,
-            httponly=True,
-            secure=True,
-            samesite="Strict",
-            path="/",
-            max_age=8 * 60 * 60,
-        )
-        return response
+        return _new_session(request, trusted=False)
 
     async def api_management_session(request: web.Request) -> web.Response:
+        trusted = management_auth_mode == "trusted_lan"
+        can_start = trusted and _trusted_client(request)
         session = _session(request)
-        if session is None:
-            return web.json_response(
-                {"configured": bool(management_credential), "authenticated": False},
-                headers={"Cache-Control": "no-store"},
-            )
-        return web.json_response(
-            {"configured": bool(management_credential), "authenticated": True, "csrfToken": session[1]},
-            headers={"Cache-Control": "no-store"},
-        )
+        if trusted and session is not None and not _same_origin_read(request):
+            raise web.HTTPForbidden(text="Same-origin request required")
+        data = {
+            "configured": bool(lan_networks and lan_hosts) if trusted else bool(management_credential),
+            "authenticated": session is not None,
+            "authMode": management_auth_mode,
+            "canStartTrustedSession": can_start,
+            "httpManagement": bool(trusted and management_allow_http),
+        }
+        if session is not None:
+            data["csrfToken"] = session[1]
+        return web.json_response(data, headers={"Cache-Control": "no-store"})
 
     async def api_management_logout(request: web.Request) -> web.Response:
         sid, _ = _require_management(request)
@@ -879,7 +989,10 @@ def create_status_app(
     if plate_osd_observations is not None:
         app.router.add_get("/api/plate-osd/{device}/observations", api_plate_osd_observations, allow_head=False)
     app.router.add_get("/api/management/session", api_management_session)
-    if management_credential:
+    if management_auth_mode == "trusted_lan":
+        app.router.add_post("/api/management/trusted-session", api_management_trusted_session)
+        app.router.add_delete("/api/management/session", api_management_logout)
+    elif management_credential:
         app.router.add_post("/api/management/session", api_management_login)
         app.router.add_delete("/api/management/session", api_management_logout)
     if onvif_profile_refresh is not None:

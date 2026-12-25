@@ -503,6 +503,10 @@ class WebConfig:
     allowed_clients: list[str] = field(default_factory=list)  # Empty allows any client
     management_password: str = field(default="", repr=False)  # Configure via secret environment variable
     management_trusted_proxies: list[str] = field(default_factory=list)
+    management_auth_mode: str = "password"
+    management_trusted_clients: list[str] = field(default_factory=list)
+    management_allowed_hosts: list[str] = field(default_factory=list)
+    management_allow_http: bool = False
     external_origin: str = ""
 
 
@@ -793,6 +797,16 @@ class Config:
         """Validate dashboard origin and normalize trusted peers."""
         if self.web.management_password and len(self.web.management_password) < 16:
             raise ValueError("web.management_password must contain at least 16 characters")
+        from .management_lan import normalize_management_hosts, normalize_management_networks
+
+        if self.web.management_auth_mode not in {"password", "trusted_lan"}:
+            raise ValueError("web.management_auth_mode must be password or trusted_lan")
+        if isinstance(self.web.management_allow_http, str):
+            self.web.management_allow_http = _as_bool(self.web.management_allow_http)
+        if not isinstance(self.web.management_allow_http, bool):
+            raise ValueError("web.management_allow_http must be a boolean")
+        self.web.management_trusted_clients = normalize_management_networks(self.web.management_trusted_clients)
+        self.web.management_allowed_hosts = normalize_management_hosts(self.web.management_allowed_hosts)
         origin = self.web.external_origin
         if origin != "":
             try:
@@ -1816,6 +1830,10 @@ def load_config(
         ("WEB_PORT", cfg.web, "port", int),
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
         ("WEB_MANAGEMENT_PASSWORD", cfg.web, "management_password", str),
+        ("WEB_MANAGEMENT_AUTH_MODE", cfg.web, "management_auth_mode", str),
+        ("WEB_MANAGEMENT_TRUSTED_CLIENTS", cfg.web, "management_trusted_clients", str),
+        ("WEB_MANAGEMENT_ALLOWED_HOSTS", cfg.web, "management_allowed_hosts", str),
+        ("WEB_MANAGEMENT_ALLOW_HTTP", cfg.web, "management_allow_http", _as_bool),
         ("WEB_MANAGEMENT_TRUSTED_PROXIES", cfg.web, "management_trusted_proxies", str),
         ("WEB_EXTERNAL_ORIGIN", cfg.web, "external_origin", str),
     ]
