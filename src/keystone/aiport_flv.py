@@ -12,7 +12,7 @@ import ssl
 import struct
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from fractions import Fraction
@@ -1126,6 +1126,8 @@ class FlvStreamRelay:
         self._keyframe_at = 0.0
         self._gop: list[tuple[int, bytes]] = []
         self._gop_anchors: list[tuple[int, int]] = []
+        self.retain_previous_gop = False
+        self._previous_gop: tuple[list[tuple[int, bytes]], list[tuple[int, int]]] | None = None
         self._media_changed = asyncio.Event()
         self._snapshot_waiters = 0
         self._probe_waiters = 0
@@ -1277,7 +1279,43 @@ class FlvStreamRelay:
         self._keyframe_at = 0.0
         self._gop = []
         self._gop_anchors.clear()
+        self._previous_gop = None
         self._media_changed.set()
+
+    def snapshot_gop_at(self, wall_ms: int, tolerance_ms: int = 150) -> tuple[bytes, int, int] | None:
+        """Return a GOP and seek offset using arrival-clock estimates, never capture-time proof."""
+        if self._avc_sequence is None or not self.retain_previous_gop:
+            return None
+        best = None
+        groups = [(self._gop, self._gop_anchors)]
+        if self._previous_gop:
+            groups.append(self._previous_gop)
+        for tags, anchors in groups:
+            if not tags:
+                continue
+            times = dict(anchors)
+            first = tags[0][0]
+            for dts, wire in tags:
+                if len(wire) < 16 or wire[0] != _FLV_VIDEO or wire[12] != 1 or dts not in times:
+                    continue
+                cts = int.from_bytes(wire[13:16], "big", signed=True)
+                error = abs(times[dts] + cts - wall_ms)
+                if error <= max(0, tolerance_ms) and (best is None or error < best[0]):
+                    best = (error, tags, max(0, dts + cts - first))
+        if best is None:
+            return None
+        error, tags, offset = best
+        first = tags[0][0]
+        data = _local_header(_FLV_VIDEO) + build_flv_tag(_FLV_VIDEO, self._avc_sequence, first, extended=False)
+        data += b"".join(wire[:-_EXTENDED_TRAILER.size] for _, wire in tags if wire[0] == _FLV_VIDEO)
+        return data, offset, error
+
+    def snapshot_cache_bytes(self) -> int:
+        """Encoded GOP payload bytes retained for snapshot matching (excludes object overhead)."""
+        if not self.retain_previous_gop:
+            return 0
+        previous = self._previous_gop[0] if self._previous_gop else ()
+        return sum(len(wire) for _, wire in self._gop) + sum(len(wire) for _, wire in previous)
 
     async def snapshot_keyframe_flv(
         self, timeout: float = 2.0, *, max_age: float = 10.0,
@@ -2027,13 +2065,17 @@ class FlvStreamRelay:
                 self._clock_backoff = 1.0
                 self._clock_retry_at = 0.0
 
-    async def _stream_flv(self, args: list[str], *, probe_write: BinaryIO | None = None) -> None:
+    async def _stream_flv(
+        self, args: list[str], *, probe_write: BinaryIO | None = None,
+        feed: Callable[[asyncio.StreamWriter], Awaitable[None]] | None = None,
+    ) -> None:
         # Dial all registered sinks concurrently while ffmpeg starts pulling RTSP
         for sink in list(self._sinks.values()):
             self._maybe_start_sink_connect(sink)
 
         proc = await asyncio.create_subprocess_exec(
             *args,
+            stdin=asyncio.subprocess.PIPE if feed else None,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             **({"env": profile_media_environment()} if self._hardened_profile else {}),
@@ -2043,6 +2085,7 @@ class FlvStreamRelay:
         if probe_write is not None:
             probe_write.close()
         assert proc.stdout is not None
+        feed_task = asyncio.create_task(feed(proc.stdin)) if feed and proc.stdin else None
         stderr_task = asyncio.create_task(self._drain_stderr(proc))
         try:
             # Demand may have changed while subprocess creation was in flight.
@@ -2245,6 +2288,8 @@ class FlvStreamRelay:
                     self.last_video_wall_clock_ms = wall_ms
 
                 # Keep raw video tags (including recovery-point SEI on open-GOP streams) for local decoders.
+                if is_keyframe and self.retain_previous_gop and self._gop:
+                    self._previous_gop = (list(self._gop), list(self._gop_anchors))
                 local_gop_tags, local_gop_bytes = _update_gop_cache(
                     local_gop_tags, local_gop_bytes, ts_ms, raw_wire, is_keyframe=is_keyframe
                 )
@@ -2311,6 +2356,10 @@ class FlvStreamRelay:
             if not self._audio_upgrade_pending:
                 raise
         finally:
+            if feed_task:
+                feed_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await feed_task
             if self.motion_video is not None:
                 self.motion_video.reset(int(time.monotonic() * 1000))
             await terminate_process(proc)

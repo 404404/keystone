@@ -82,9 +82,15 @@ def select_qualification_run(
 
 
 def require_job_result(
-    jobs_response: dict[str, Any], *, required_job: str, expected_run_id: int
+    jobs_response: dict[str, Any],
+    *,
+    required_job: str,
+    expected_run_id: int,
+    expected_source_sha: str
 ) -> None:
     """Require a completed successful job with the named reusable-workflow suffix."""
+    if len(expected_source_sha) != 40 or any(c not in "0123456789abcdef" for c in expected_source_sha):
+        raise ValueError("the required candidate SHA is invalid")
     if jobs_response.get("run_id") not in (None, expected_run_id):
         raise ValueError("job results belong to a different workflow run")
     jobs = jobs_response.get("jobs")
@@ -104,8 +110,60 @@ def require_job_result(
     if len(matching) != 1:
         raise ValueError("required workflow job is missing or ambiguous")
     job = matching[0]
+    if job.get("run_id") != expected_run_id or job.get("head_sha") != expected_source_sha:
+        raise ValueError("required job belongs to a different run or candidate")
     if job.get("status") != "completed" or job.get("conclusion") != "success":
         raise ValueError("required workflow job did not succeed")
+
+
+def _digest(value: Any) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) != 71
+        or not value.startswith("sha256:")
+        or any(c not in "0123456789abcdef" for c in value[7:])
+    ):
+        raise ValueError("invalid SHA256 digest")
+    return value
+
+
+def select_attestation_digest(index: dict[str, Any], platform_digest: str) -> str:
+    """Find the BuildKit attestation bound to the qualified platform manifest."""
+    _digest(platform_digest)
+    descriptors = index.get("manifests")
+    if not isinstance(descriptors, list):
+        raise ValueError("image index has no provenance attestation")
+    matches = []
+    for descriptor in descriptors:
+        if not isinstance(descriptor, dict):
+            continue
+        annotations = descriptor.get("annotations") or {}
+        if (
+            annotations.get("vnd.docker.reference.type") == "attestation-manifest"
+            and annotations.get("vnd.docker.reference.digest") == platform_digest
+        ):
+            matches.append(_digest(descriptor.get("digest")))
+    if len(matches) != 1:
+        raise ValueError("expected one attestation for the platform manifest")
+    return matches[0]
+
+
+def verify_attestation_manifest(path: Path, expected_digest: str) -> None:
+    """Check the referenced manifest digest and presence of a SLSA predicate."""
+    import hashlib
+
+    raw = path.read_bytes()
+    if "sha256:" + hashlib.sha256(raw).hexdigest() != _digest(expected_digest):
+        raise ValueError("attestation manifest digest mismatch")
+    manifest = json.loads(raw)
+    layers = manifest.get("layers")
+    predicates = {"https://slsa.dev/provenance/v0.2", "https://slsa.dev/provenance/v1"}
+    if not isinstance(layers, list) or not any(
+        isinstance(layer, dict)
+        and (layer.get("annotations") or {}).get("in-toto.io/predicate-type") in predicates
+        for layer in layers
+    ):
+        raise ValueError("attestation has no SLSA provenance predicate")
 
 
 def main() -> int:
@@ -125,8 +183,17 @@ def main() -> int:
     jobs.add_argument("--jobs", type=Path, required=True)
     jobs.add_argument("--required-job", required=True)
     jobs.add_argument("--run-id", type=int, required=True)
+    jobs.add_argument("--source-sha", required=True)
+
+    attestation = subparsers.add_parser("attestation-digest")
+    attestation.add_argument("--index", type=Path, required=True)
+    attestation.add_argument("--platform-digest", required=True)
+    verify = subparsers.add_parser("verify-attestation")
+    verify.add_argument("--manifest", type=Path, required=True)
+    verify.add_argument("--digest", required=True)
 
     args = parser.parse_args()
+
     try:
         if args.command == "resolve-run":
             run_id = select_qualification_run(
@@ -139,11 +206,18 @@ def main() -> int:
                 source_sha=args.source_sha,
             )
             print(run_id)
+        elif args.command == "attestation-digest":
+            print(select_attestation_digest(_read_json(args.index), args.platform_digest))
+        elif args.command == "verify-attestation":
+            verify_attestation_manifest(args.manifest, args.digest)
+            print("provenance_manifest=verified")
         else:
+
             require_job_result(
                 _read_json(args.jobs),
                 required_job=args.required_job,
                 expected_run_id=args.run_id,
+                expected_source_sha=args.source_sha,
             )
             print(f"required_job={args.required_job} result=success run_id={args.run_id}")
     except ValueError as exc:

@@ -136,6 +136,8 @@ def test_requires_the_named_reusable_workflow_gate_job_to_succeed():
             "jobs": [
                 {"name": "preview / tests", "status": "completed", "conclusion": "success"},
                 {
+                    "run_id": 5678,
+                    "head_sha": _SHA,
                     "name": "preview / required-result",
                     "status": "completed",
                     "conclusion": "success",
@@ -144,6 +146,7 @@ def test_requires_the_named_reusable_workflow_gate_job_to_succeed():
         },
         required_job="required-result",
         expected_run_id=5678,
+        expected_source_sha=_SHA,
     )
 
 
@@ -169,4 +172,90 @@ def test_rejects_missing_failed_or_incomplete_required_job(jobs_response):
             jobs_response,
             required_job="compare",
             expected_run_id=12,
+            expected_source_sha=_SHA,
         )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"run_id": 123},
+        {"head_sha": "b" * 40},
+        {"status": "in_progress"},
+        {"conclusion": "skipped"},
+        {"conclusion": "cancelled"},
+        {"conclusion": "failure"},
+    ],
+)
+def test_required_jobs_must_succeed_for_the_exact_run_and_sha(overrides):
+    job = {
+        "name": "full-ci / dashboard",
+        "run_id": 5678,
+        "head_sha": _SHA,
+        "status": "completed",
+        "conclusion": "success",
+        **overrides,
+    }
+    with pytest.raises(ValueError):
+        require_job_result(
+            {"total_count": 1, "jobs": [job]},
+            required_job="dashboard",
+            expected_run_id=5678,
+            expected_source_sha=_SHA,
+        )
+
+
+def test_ambiguous_and_missing_jobs_do_not_qualify():
+    job = {
+        "name": "full-ci / dashboard",
+        "run_id": 5678,
+        "head_sha": _SHA,
+        "status": "completed",
+        "conclusion": "success",
+    }
+    for jobs in ([], [job, job]):
+        with pytest.raises(ValueError):
+            require_job_result(
+                {"total_count": len(jobs), "jobs": jobs},
+                required_job="dashboard",
+                expected_run_id=5678,
+                expected_source_sha=_SHA,
+            )
+
+
+def test_attestation_is_bound_to_the_exact_platform_and_manifest(tmp_path):
+    import hashlib
+    import json
+
+    from scripts.verify_preview_qualification import (
+        select_attestation_digest,
+        verify_attestation_manifest,
+    )
+
+    manifest = json.dumps({
+        "layers": [{"annotations": {"in-toto.io/predicate-type": "https://slsa.dev/provenance/v0.2"}}]
+    }).encode()
+    digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
+    platform = "sha256:" + "a" * 64
+    descriptor = {
+        "digest": digest,
+        "annotations": {
+            "vnd.docker.reference.type": "attestation-manifest",
+            "vnd.docker.reference.digest": platform,
+        },
+    }
+    assert select_attestation_digest({"manifests": [descriptor]}, platform) == digest
+    path = tmp_path / "manifest.json"
+    path.write_bytes(manifest)
+    verify_attestation_manifest(path, digest)
+    with pytest.raises(ValueError, match="digest mismatch"):
+        verify_attestation_manifest(path, "sha256:" + "b" * 64)
+    for descriptors in ([], [descriptor, descriptor]):
+        with pytest.raises(ValueError, match="one attestation"):
+            select_attestation_digest({"manifests": descriptors}, platform)
+    with pytest.raises(ValueError, match="one attestation"):
+        select_attestation_digest({"manifests": [descriptor]}, "sha256:" + "b" * 64)
+    without_provenance = b'{"layers":[]}'
+    path.write_bytes(without_provenance)
+    with pytest.raises(ValueError, match="no SLSA"):
+        verify_attestation_manifest(path, "sha256:" + hashlib.sha256(without_provenance).hexdigest())

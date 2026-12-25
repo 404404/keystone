@@ -278,6 +278,9 @@ export interface PairedCamera {
   hwaccelBackend?: "vaapi" | "videotoolbox" | null
   profileDiscovery?: OnvifProfileDiscovery
   analysisStream?: AnalysisStreamStatus
+  protectOverlay?: { enabled: boolean; running: boolean; width?: number | null; height?: number | null; fps?: number | null; encoder?: string | null; restarts?: number; fallbackReason?: string | null }
+  livePreview?: { viewers: number; available?: boolean; decoderRunning?: boolean; actualFps?: number | null; lastError?: string | null; resourcesReleased?: boolean }
+  hdSnapshots?: { enabled?: boolean; requests?: number; matched_estimated?: number; matched_requests?: number; fallback?: number; last_decode_ms?: number; last_estimated_error_ms?: number; backgroundTasks?: number; cacheBytes?: number; matchRate?: number }
 }
 
 export interface OnvifVideoParameters {
@@ -335,6 +338,12 @@ export interface OnvifProfileOption {
 }
 
 export interface AnalysisStreamStatus {
+  configuredAdvancedFeatures?: Partial<Record<"hdSnapshotsEnabled" | "protectOverlayEnabled" | "plateOsdEnabled", boolean | null>>
+  plateOsd?: {
+    enabled: boolean; provider: string; mode?: string; regions?: number; shadow?: boolean
+    binaryAvailable?: boolean; languagesAvailable?: boolean | null; state?: string; stats?: Record<string, number>
+    p50Ms?: number | null; p95Ms?: number | null; p99Ms?: number | null
+  }
   schemaVersion?: number
   deviceId?: string
   pairingGeneration?: number

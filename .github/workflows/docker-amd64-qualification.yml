@@ -1,0 +1,32 @@
+name: Linux AMD64 Docker Qualification
+
+on:
+  workflow_call:
+    inputs:
+      source_sha:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  docker-amd64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+      - name: Verify exact candidate
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build Linux AMD64 application and PostgreSQL images
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/amd64 --load -t keystone-ci-amd64 -f Dockerfile .
+          docker buildx build --platform linux/amd64 --load -t keystone-postgres-ci-amd64 -f docker/Dockerfile.postgres .
+          test "$(docker image inspect keystone-ci-amd64 --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
+          test "$(docker image inspect keystone-postgres-ci-amd64 --format '{{.Os}}/{{.Architecture}}')" = linux/amd64

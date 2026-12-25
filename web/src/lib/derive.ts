@@ -1317,6 +1317,9 @@ export interface CameraView {
   audioEvents: number
   profileDiscovery?: OnvifProfileDiscovery
   analysisStream?: AnalysisStreamStatus
+  protectOverlay?: PairedCamera["protectOverlay"]
+  livePreview?: PairedCamera["livePreview"]
+  hdSnapshots?: PairedCamera["hdSnapshots"]
 }
 
 const DETECTION_ORDER: DetectionKey[] = ["person", "vehicle", "animal", "face", "licensePlate", "package"]
@@ -1387,6 +1390,9 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
         audioEvents: num(cam.audioEventsEmitted),
         profileDiscovery: cam.profileDiscovery,
         analysisStream: cam.analysisStream,
+        protectOverlay: cam.protectOverlay,
+        livePreview: cam.livePreview,
+        hdSnapshots: cam.hdSnapshots,
       } satisfies CameraView
     })
 }

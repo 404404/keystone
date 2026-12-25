@@ -23,7 +23,7 @@ import time
 import uuid
 import zlib
 from collections import Counter, deque
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from io import BytesIO
@@ -130,11 +130,13 @@ from .ffmpeg_security import (
     validate_profile_rtsp_url,
     verify_profile_media_tools,
 )
+from .hd_snapshot import HdSnapshots
 from .history import HistoryStore
 from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_video_decode
 from .inference_policy import BASIC_TYPES, detection_coverage, inference_trigger
 from .launchd import AIPORT_SOCKET, activated_sockets
+from .live_preview import LivePreviews, boxes_at
 from .lpr import (
     LPR_LOCK_CONFIDENCE,
     LicensePlateRecognizer,
@@ -150,6 +152,8 @@ from .onvif_substream import (
     discover_onvif_substream,
     profile_view_compatibility_result,
 )
+from .plate_osd import OsdConfig, OsdWorker
+from .protect_overlay import ProtectOverlayRelay
 from .tls import (
     PinnedTCPConnector,
     build_client_ssl_context,
@@ -294,7 +298,7 @@ def parse_protect_camera_names(
 
 async def poll_protect_camera_names(
     config: Config,
-    on_cameras: Callable[[Any], None],
+    on_cameras: Callable[[Any], None | Awaitable[None]],
 ) -> None:
     """Periodically refresh Protect camera names via the Integration API."""
     controller = config.controller
@@ -329,7 +333,9 @@ async def poll_protect_camera_names(
                     if response.status != 200:
                         LOG.warning("Protect camera name lookup returned HTTP %d", response.status)
                     else:
-                        on_cameras(await response.json())
+                        result = on_cameras(await response.json())
+                        if asyncio.iscoroutine(result):
+                            await result
             except (OSError, ValueError, aiohttp.ClientError) as exc:
                 LOG.warning("Protect camera name lookup failed (%s)", type(exc).__name__)
             await asyncio.sleep(CAMERA_NAME_REFRESH_SECONDS)
@@ -353,6 +359,12 @@ class PairedCameraState:
     lines: list[SmartLine] = field(default_factory=list)
     loiter_zones: list[SmartLoiterZone] = field(default_factory=list)
     relay: FlvStreamRelay | None = None
+    native_overlay: ProtectOverlayRelay | None = None
+    overlay_fallback_reason: str | None = None
+    overlay_restarts: int = 0
+    overlay_samples: deque[tuple[int, int, dict[int, tuple[str, tuple[float, float, float, float]]]]] = field(
+        default_factory=lambda: deque(maxlen=8)
+    )
     substream_url: str = ""
     substream_ready: bool = False
     substream_width: int = 0
@@ -1404,6 +1416,9 @@ class AiPortService:
         self.face_recognizer = face_recognizer
         self.lpr = lpr
         self.native_lpr_provider = NativeLprProvider(lpr) if lpr is not None else None
+        self.plate_osd = OsdWorker()
+        self.live_previews = LivePreviews()
+        self.hd_snapshots = HdSnapshots(config.ffmpeg_path)
         self.embedder = embedder
         self.animal_verifier = AnimalVerifier(config.aiport, embedder)
         self.animal_spotter = ClipAnimalSpotter(config.aiport, embedder)
@@ -1591,7 +1606,8 @@ class AiPortService:
         self._protect_camera_names, self._protect_camera_display_names = (
             parse_protect_camera_names(cameras, self.config.cameras)
         )
-        ids_by_mac: dict[str, str] = {}
+        ids_by_mac: dict[str, set[str]] = {}
+        macs_by_id: dict[str, set[str]] = {}
         for camera in cameras:
             if not isinstance(camera, dict):
                 continue
@@ -1600,8 +1616,44 @@ class AiPortService:
             cam_id = raw_id.strip() if isinstance(raw_id, str) else ""
             cam_mac = raw_mac.strip() if isinstance(raw_mac, str) else ""
             if cam_id and cam_mac:
-                ids_by_mac[normalize_camera_id(cam_mac)] = cam_id
-        self._protect_camera_ids_by_mac = ids_by_mac
+                mac, ident = normalize_camera_id(cam_mac), normalize_camera_id(cam_id)
+                if mac and ident:
+                    ids_by_mac.setdefault(mac, set()).add(ident)
+                    macs_by_id.setdefault(ident, set()).add(mac)
+        # An ambiguous binding must never select another camera's spatial settings.
+        self._protect_camera_ids_by_mac = {
+            mac: ident for mac, ids in ids_by_mac.items() if len(ids) == 1
+            for ident in ids if len(macs_by_id[ident]) == 1 and (ident not in ids_by_mac or ident == mac)
+        }
+
+    async def _refresh_protect_camera_names(self, cameras: Any) -> None:
+        """Apply feature binding changes without restarting recording or analysis."""
+        async with self._cameras_lock:
+            previous_ids = self._protect_camera_ids_by_mac
+            before = {
+                cam.device_id: (
+                    self._camera_feature_enabled(cam.device_id, "hdSnapshotsEnabled"),
+                    self._camera_feature_enabled(cam.device_id, "protectOverlayEnabled"),
+                    self._plate_osd_config(cam.device_id),
+                ) for cam in self._cameras.values()
+            }
+            self._update_camera_names(cameras)
+            for cam in self._cameras.values():
+                previous = before[cam.device_id]
+                osd = self._plate_osd_config(cam.device_id)
+                mac = normalize_camera_id(cam.device_id)
+                rebound = mac in previous_ids and previous_ids[mac] != self._protect_camera_ids_by_mac.get(mac)
+                if rebound:
+                    await self.hd_snapshots.stop(cam.device_id)
+                    if cam.native_overlay:
+                        await self._restore_clean_video2(cam, cam.native_overlay)
+                if (previous[2] != osd or rebound) and previous[2]["enabled"] and osd["enabled"]:
+                    await self.plate_osd.stop(cam.device_id)
+                if previous != (
+                    self._camera_feature_enabled(cam.device_id, "hdSnapshotsEnabled"),
+                    self._camera_feature_enabled(cam.device_id, "protectOverlayEnabled"), osd,
+                ):
+                    await self._apply_camera_feature_settings(cam)
 
 
     def _camera_confidence_threshold(self, device_id: str) -> float | dict[str, float] | None:
@@ -1767,8 +1819,31 @@ class AiPortService:
                     "height": cam.height,
                     "fps": cam.fps,
                     "streamName": cam.stream_name,
+                    "protectOverlay": {
+                        "enabled": self._camera_feature_enabled(cam.device_id, "protectOverlayEnabled"),
+                        "running": bool(cam.native_overlay and cam.native_overlay.running),
+                        "width": cam.native_overlay.width if cam.native_overlay else None,
+                        "height": cam.native_overlay.height if cam.native_overlay else None,
+                        "fps": cam.native_overlay.fps if cam.native_overlay else None,
+                        "encoder": "libx264" if cam.native_overlay else None,
+                        "restarts": cam.overlay_restarts + (cam.native_overlay.restarts if cam.native_overlay else 0),
+                        "fallbackReason": cam.overlay_fallback_reason,
+                    },
+                    "livePreview": self.live_previews.status(
+                        cam.device_id, available=bool(self._local_flv_relay(cam) and cam.relay.running
+                                                      and not cam.stopping_pipelines),
+                    ),
+                    "hdSnapshots": {
+                        **dict(self.hd_snapshots.stats.get(cam.device_id, {})),
+                        "enabled": self._camera_feature_enabled(cam.device_id, "hdSnapshotsEnabled"),
+                        "backgroundTasks": int(cam.device_id in self.hd_snapshots.tasks),
+                        "cacheBytes": cam.relay.snapshot_cache_bytes() if isinstance(cam.relay, FlvStreamRelay) else 0,
+                        "matchRate": round(100 * self.hd_snapshots.stats.get(cam.device_id, {}).get("matched_requests", 0)
+                                           / max(1, self.hd_snapshots.stats.get(cam.device_id, {}).get("requests", 0)), 1),
+                    },
                     "relayRunning": bool(
-                        (cam.relay and cam.relay.running)
+                        (cam.native_overlay and cam.native_overlay.running)
+                        or (cam.relay and cam.relay.running)
                         or (cam.substream_relay and cam.substream_relay.running)
                     ),
                     "avcIncompatible": bool(cam.relay and cam.relay.avc_incompatible),
@@ -1776,6 +1851,7 @@ class AiPortService:
                         cam.relay.last_error if cam.relay and cam.relay.avc_incompatible else None
                     ),
                     "channels": {
+                        **(cam.native_overlay.channel_status() if cam.native_overlay else {}),
                         **(cam.relay.channel_status() if cam.relay else {}),
                         **(cam.substream_relay.channel_status() if cam.substream_relay else {}),
                     },
@@ -2345,7 +2421,7 @@ class AiPortService:
         )
         if self.config.controller.api_key:
             self._camera_names_task = asyncio.create_task(
-                poll_protect_camera_names(self.config, self._update_camera_names),
+                poll_protect_camera_names(self.config, self._refresh_protect_camera_names),
                 name="keystone-aiport-camera-names",
             )
 
@@ -3297,6 +3373,9 @@ class AiPortService:
             changes: list[str] = []
             changed_tokens: set[str] = set()
             removed_tokens: set[str] = set()
+            # A camera may allow only one additional RTSP session beside recording.
+            # Serialize its direct probes while retaining the global cross-camera limit.
+            camera_rtsp_probe_lock = asyncio.Lock()
             try:
                 async with self._profile_refresh_semaphore:
                     async with asyncio.timeout(10.0):
@@ -3359,7 +3438,7 @@ class AiPortService:
                                     # Verify the uniquely paired ONVIF source when the local
                                     # FLV probe cannot establish playback.
                                     try:
-                                        async with self._profile_probe_semaphore:
+                                        async with camera_rtsp_probe_lock, self._profile_probe_semaphore:
                                             playback = await verify_rtsp_profile_transport(
                                                 ffprobe, self.config.ffmpeg_path, option.rtsp_url,
                                                 transport="tcp", timeout=timeout,
@@ -3418,7 +3497,7 @@ class AiPortService:
                                 return observed, playback
                             if ffprobe is None:
                                 return None, {"status": "not_observed", "reason": "ffprobe_unavailable"}
-                            async with self._profile_probe_semaphore:
+                            async with camera_rtsp_probe_lock, self._profile_probe_semaphore:
                                 playback = await verify_rtsp_profile_transport(
                                     ffprobe,
                                     self.config.ffmpeg_path,
@@ -3976,6 +4055,11 @@ class AiPortService:
             }
             if snapshot_width is not None:
                 clean_entry["snapshotMaxWidth"] = snapshot_width
+            if entry.get("inferenceMode") in ("adaptive", "fixed"):
+                clean_entry["inferenceMode"] = entry["inferenceMode"]
+            for key in ("hdSnapshotsEnabled", "protectOverlayEnabled", "plateOsdEnabled"):
+                if isinstance(entry.get(key), bool):
+                    clean_entry[key] = entry[key]
             if package_enabled is not None:
                 clean_entry["packageEnabled"] = package_enabled
             if lpr_provider is not None:
@@ -3990,6 +4074,40 @@ class AiPortService:
                 clean_entry["profileView"] = view
             valid[device_id] = clean_entry
         return valid
+
+    def _camera_feature_values(self, device: str, settings: Mapping[str, Any]) -> list[Any]:
+        """Return explicitly configured values in MAC, then verified Protect ID order."""
+        mac = normalize_camera_id(device)
+        ident = self._protect_camera_ids_by_mac.get(mac)
+        return [settings[key] for key in dict.fromkeys((mac, ident)) if key and key in settings]
+
+    def _camera_feature_enabled(self, device: str, key: str) -> bool:
+        saved = self._analysis_profiles.get(normalize_camera_id(device), {})
+        if key in saved:
+            return saved[key]
+        config = self.config.aiport
+        if key == "plateOsdEnabled":
+            return next((bool(entry["enabled"]) for entry in self._camera_feature_values(device, config.plate_osd)
+                         if isinstance(entry, Mapping) and "enabled" in entry), False)
+        settings, default = {
+            "hdSnapshotsEnabled": (config.hd_snapshot_cameras, config.hd_snapshots),
+            "protectOverlayEnabled": (config.protect_overlay_cameras, config.protect_overlay),
+        }[key]
+        return next(iter(self._camera_feature_values(device, settings)), default)
+
+    def _plate_osd_config(self, device: str) -> dict[str, Any]:
+        entries = [entry for entry in self._camera_feature_values(device, self.config.aiport.plate_osd)
+                   if isinstance(entry, Mapping)]
+        # Regions and their source define one coordinate space. Never combine
+        # a MAC's spatial settings with an alias's regions or source.
+        spatial = {"regions", "source", "region_hint"}
+        raw = {key: value for entry in reversed(entries) for key, value in entry.items() if key not in spatial}
+        for entry in entries:
+            if spatial.intersection(entry):
+                raw.update({key: entry[key] for key in spatial if key in entry})
+                break
+        raw["enabled"] = self._camera_feature_enabled(device, "plateOsdEnabled")
+        return raw
 
     @staticmethod
     def _clean_profile_media(value: Any) -> dict[str, Any]:
@@ -4639,6 +4757,18 @@ class AiPortService:
             request.get("name") if "name" in request else cam.friendly_name_override
         )
         inference_mode = request.get("inferenceMode", cam.inference_mode_override)
+        feature_keys = ("hdSnapshotsEnabled", "protectOverlayEnabled", "plateOsdEnabled")
+        for key in feature_keys:
+            value = request.get(key)
+            if value is not None and not isinstance(value, bool):
+                raise ValueError(f"{key} must be a boolean or null")
+        if request.get("plateOsdEnabled") is True:
+            try:
+                osd = OsdConfig.parse(self._plate_osd_config(device_id))
+            except (TypeError, ValueError):
+                raise ValueError("Configure valid OSD regions before enabling OCR") from None
+            if not osd.regions or osd.mode == "disabled":
+                raise ValueError("Configure OSD regions and a trigger mode before enabling OCR")
         if inference_mode is not None and (
             not isinstance(inference_mode, str) or inference_mode not in {"adaptive", "fixed"}
         ):
@@ -4676,6 +4806,9 @@ class AiPortService:
             "lprProvider": lpr_provider,
             "name": friendly_name,
         }
+        for key in feature_keys:
+            if key in request:
+                camera_settings[key] = request[key]
         requested_profile_token = profile_token
         current_profile_token = (
             cam.analysis_profile_token if cam.analysis_mode == "profile" else None
@@ -4717,6 +4850,8 @@ class AiPortService:
             and package_enabled == cam.package_detection_override
             and lpr_provider == cam.lpr_provider_override
             and friendly_name == cam.friendly_name_override
+            and all(key not in request or request[key] == self._analysis_profiles.get(device_id, {}).get(key)
+                    for key in feature_keys)
         )
         metadata_only = not any(
             key in request for key in ("profileToken", "detectFps", "maxWidth", "snapshotMaxWidth")
@@ -4794,6 +4929,7 @@ class AiPortService:
                 self._refresh_tracker_types(cam)
                 if mode_changed and cam.motion_video is not None:
                     cam.motion_video.motion_changed.set()
+                await self._apply_camera_feature_settings(cam)
             return {
                 "ok": True,
                 "mode": cam.analysis_mode,
@@ -5222,6 +5358,7 @@ class AiPortService:
             except asyncio.CancelledError:
                 await asyncio.gather(stop_task, return_exceptions=True)
                 raise
+        await self._apply_camera_feature_settings(cam)
         return {
             "ok": True,
             "mode": cam.analysis_mode,
@@ -5367,7 +5504,19 @@ class AiPortService:
             if channel not in _SUBSTREAM_CHANNELS or not (cam.substream_ready and cam.substream_url):
                 relay.set_channel(channel, destination, stream_name)
         relay.motion_video = cam.motion_video
+        relay.retain_previous_gop = self._camera_feature_enabled(cam.device_id, "hdSnapshotsEnabled")
         return relay
+
+    async def _apply_camera_feature_settings(self, cam: PairedCameraState) -> None:
+        snapshots_enabled = self._camera_feature_enabled(cam.device_id, "hdSnapshotsEnabled")
+        if cam.relay:
+            cam.relay.retain_previous_gop = snapshots_enabled
+        if not snapshots_enabled:
+            await self.hd_snapshots.stop(cam.device_id)
+        if cam.native_overlay and not self._camera_feature_enabled(cam.device_id, "protectOverlayEnabled"):
+            await self._restore_clean_video2(cam, cam.native_overlay)
+        if not self._camera_feature_enabled(cam.device_id, "plateOsdEnabled"):
+            await self.plate_osd.stop(cam.device_id)
 
     @staticmethod
     def _clear_substream_state(cam: PairedCameraState) -> None:
@@ -6357,6 +6506,10 @@ class AiPortService:
             "analysisSourceRateLimited": source_limited,
             "configuredAnalysisFps": cam.analysis_detect_fps,
             "configuredInferenceMode": cam.inference_mode_override,
+            "configuredAdvancedFeatures": {
+                key: self._analysis_profiles.get(cam.device_id, {}).get(key)
+                for key in ("hdSnapshotsEnabled", "protectOverlayEnabled", "plateOsdEnabled")
+            },
             "effectiveInferenceMode": self._effective_inference_mode(cam),
             "configuredAnalysisMaxWidth": cam.analysis_max_width,
             "configuredSnapshotMaxWidth": cam.analysis_snapshot_max_width,
@@ -6420,6 +6573,7 @@ class AiPortService:
             "packageInferenceP95Ms": self._duration_percentile(cam.package_inference_times, now, 0.95),
             "lprInferenceCount": cam.lpr_inference_runs,
             "lprInferenceFailures": cam.lpr_inference_failures,
+            "plateOsd": self.plate_osd.status(cam.device_id, self._plate_osd_config(cam.device_id)),
             "lprInferenceLastMs": cam.lpr_inference_last_ms,
             "lprInferenceP50Ms": self._duration_percentile(cam.lpr_inference_times, now, 0.50),
             "lprInferenceP95Ms": self._duration_percentile(cam.lpr_inference_times, now, 0.95),
@@ -6527,6 +6681,57 @@ class AiPortService:
                 },
             )
 
+    async def _stop_native_overlay(self, cam: PairedCameraState) -> None:
+        overlay, cam.native_overlay = cam.native_overlay, None
+        cam.overlay_samples.clear()
+        if overlay:
+            await overlay.stop()
+            cam.overlay_restarts += overlay.restarts
+
+    async def _restore_clean_video2(self, cam: PairedCameraState, overlay: ProtectOverlayRelay) -> None:
+        if cam.native_overlay is not overlay or cam.stopping_pipelines:
+            return
+        await self._stop_native_overlay(cam)
+        target = cam.channels.get("video2")
+        if not target or cam.stopping_pipelines:
+            return
+        route = self._resolve_media_route(cam)
+        relay = await self._ensure_substream_relay(cam) if route.preview_url != route.recording_url else cam.relay
+        if relay is None:
+            relay = cam.relay
+        if relay:
+            relay.set_channel("video2", *target)
+            relay.start()
+
+    async def _start_native_overlay(self, cam: PairedCameraState, dest: str, stream: str) -> bool:
+        source = self._local_flv_relay(cam)
+        if not source or not source.running or cam.stopping_pipelines:
+            cam.overlay_fallback_reason = "source_unavailable"
+            return False
+        if cam.native_overlay:
+            await self._stop_native_overlay(cam)
+        cam.overlay_fallback_reason = None
+        def fallback() -> None:
+            if cam.native_overlay is overlay:
+                cam.overlay_fallback_reason = "overlay_unavailable"
+            asyncio.create_task(self._restore_clean_video2(cam, overlay))
+        overlay = ProtectOverlayRelay(
+            ffmpeg_path=self.config.ffmpeg_path, device_id=cam.device_id, source=source,
+            width=cam.width, height=cam.height, fps=self.config.aiport.protect_overlay_fps,
+            client_ssl_context=self._client_ssl,
+            expected_fingerprint=self.expected_fingerprint, clock_offset_ms=lambda: self._clock_offset_ms,
+            boxes=lambda wall: [box for _, box in boxes_at(cam.overlay_samples, wall, cam.analysis_generation)],
+            max_consecutive_failures=2, on_unavailable=fallback,
+        )
+        cam.native_overlay = overlay
+        cam.channels["video2"] = (dest, stream)
+        source.remove_channel("video2")
+        if cam.substream_relay:
+            cam.substream_relay.remove_channel("video2")
+        overlay.set_channel("video2", dest, stream)
+        overlay.start()
+        return True
+
     async def _handle_change_video_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         dev_id = str(payload.get("deviceID") or "").strip().upper()
         video = payload.get("video") if isinstance(payload.get("video"), dict) else {}
@@ -6552,6 +6757,12 @@ class AiPortService:
                 prev_stream = cam.channels[ch_key][1] if ch_key in cam.channels else f"{dev_id}_{ordinal}"
                 stream_name = str(params.get("streamName") or prev_stream)
 
+                if ch_key == "video2" and cam.native_overlay:
+                    await self._stop_native_overlay(cam)
+                overlay_enabled = self._camera_feature_enabled(cam.device_id, "protectOverlayEnabled")
+                if (ch_key == "video2" and overlay_enabled and not dest.startswith("file:///dev/null")
+                    and await self._start_native_overlay(cam, dest, stream_name)):
+                    continue
                 if dest.startswith("file:///dev/null"):
                     cam.channels.pop(ch_key, None)
                     if cam.relay is not None:
@@ -6773,6 +6984,7 @@ class AiPortService:
         quality = str(payload.get("quality") or "")
         jpeg_bytes: bytes | None = None
         if filename:
+            await self.hd_snapshots.wait_for(filename, dev_id)
             jpeg_bytes = self.snapshots.get(filename)
         else:
             if dev_id:
@@ -6828,6 +7040,84 @@ class AiPortService:
         if time.monotonic() - cam.latest_frame_at > LIVE_FRAME_MAX_AGE_S:
             return b"", b""
         return (cam.snapshot_frames.latest if cam.snapshot_frames else b""), cam.latest_frame
+
+    async def live_preview(self, request: web.Request, authorize: Callable[[], object]) -> web.StreamResponse:
+        cam = self._cameras.get(request.match_info["device"])
+        relay = self._local_flv_relay(cam) if cam else None
+        if not cam or not relay or not relay.running or cam.stopping_pipelines:
+            raise web.HTTPNotFound(text="Local relay preview is unavailable")
+        fps = self.config.aiport.live_preview_fps
+        args = build_analyzer_ffmpeg_args(
+            ffmpeg_path=self.config.ffmpeg_path, stream_url="", stdin_flv=True,
+            detect_fps=fps, analyze_max_width=1280, stream_width=cam.width, stream_height=cam.height,
+        )
+        return await self.live_previews.stream(
+            request, cam.device_id, relay, args, lambda: cam.analysis_generation,
+            lambda: self._cameras.get(cam.device_id) is cam and cam.relay is relay
+            and relay.running and not cam.stopping_pipelines, authorize, fps,
+        )
+
+    def _schedule_plate_osd(self, cam: PairedCameraState, has_vehicle: bool, *, periodic: bool = False) -> None:
+        raw = self._plate_osd_config(cam.device_id)
+        if not isinstance(raw, dict):
+            return
+        try:
+            cfg = OsdConfig.parse(raw)
+        except (TypeError, ValueError):
+            return
+        if not cfg.enabled or cfg.mode == "disabled":
+            return
+        if periodic:
+            if cfg.mode not in {"periodic", "hybrid"}:
+                return
+        else:
+            if cfg.mode not in {"vehicle_triggered", "hybrid"}:
+                return
+            entering = self.plate_osd.vehicle_state(cam.device_id, has_vehicle,
+                                                    cancel_on_leave=cfg.mode == "vehicle_triggered")
+            if not entering:
+                return
+        generation = cam.analysis_generation
+
+        def current() -> bool:
+            return (not cam.stopping_pipelines and self._cameras.get(cam.device_id) is cam
+                    and cam.analysis_generation == generation)
+
+        async def image() -> bytes | None:
+            if cfg.source == "analysis":
+                return self._live_analyzer_frames(cam)[1] or None
+            # Only reuse the paired relay. Never open a second camera connection for OCR.
+            relay = self._local_flv_relay(cam)
+            keyframe = await relay.snapshot_keyframe_flv(max_age=5) if relay else None
+            if not keyframe or not current():
+                return None
+            proc = await asyncio.create_subprocess_exec(
+                self.config.ffmpeg_path, "-nostdin", "-loglevel", "error", "-f", "flv",
+                "-i", "pipe:0", "-map", "0:v:0", "-frames:v", "1", "-f", "image2pipe",
+                "-vcodec", "mjpeg", "pipe:1", stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                data, _ = await proc.communicate(keyframe)
+                return data if proc.returncode == 0 and data.startswith(b"\xff\xd8") else None
+            finally:
+                await terminate_process(proc)
+
+        self.plate_osd.trigger(cam.device_id, cfg, image, current,
+                               profile_identity=cam.analysis_profile_token or "follow_protect", generation=generation,
+                               kind="periodic" if periodic else "vehicle")
+
+    def plate_osd_observations(self, device: str) -> list[dict[str, Any]]:
+        device = normalize_camera_id(device)
+        if device not in self._cameras:
+            return []
+        return [
+            {"timestampMs": stamp, "raw": read.raw, "normalized": read.normalized,
+             "region": read.region, "confidence": read.confidence, "roi": read.roi,
+             "confirmed": read.confirmed, "source": "camera_osd", "profile": read.profile_identity,
+             "generation": read.generation}
+            for stamp, read in self.plate_osd.observations.get(device, ())
+        ]
 
     async def _source_snapshot(self, cam: PairedCameraState) -> bytes | None:
         """Decode one unscaled JPEG, preferring a keyframe from the shared reader."""
@@ -7603,7 +7893,7 @@ class AiPortService:
 
     async def _close_camera_flv_sinks(self, cam: PairedCameraState) -> None:
         await asyncio.gather(*(
-            close_sinks() for relay in (cam.substream_relay, cam.relay)
+            close_sinks() for relay in (cam.native_overlay, cam.substream_relay, cam.relay)
             if callable(close_sinks := getattr(relay, "close_sinks", None))
         ))
 
@@ -7633,6 +7923,10 @@ class AiPortService:
         cam.profile_refresh_task = None
         cam.profile_auto_refresh_task = None
         cam.analysis_restore_task = None
+        await self._stop_native_overlay(cam)
+        await self.hd_snapshots.stop(cam.device_id)
+        await self.live_previews.close(cam.device_id)
+        await self.plate_osd.stop(cam.device_id)
         await self._close_camera_flv_sinks(cam)
         await self._stop_motion_listener(cam)
         await self._stop_audio_vad(cam)
@@ -8032,6 +8326,17 @@ class AiPortService:
             )
 
     async def _emit_smart_event(self, cam: PairedCameraState, payload: dict[str, Any]) -> None:
+        enabled = self._camera_feature_enabled(cam.device_id, "hdSnapshotsEnabled")
+        relay = self._local_flv_relay(cam) if enabled else None
+        if relay and relay.retain_previous_gop:
+            generation = cam.analysis_generation
+            self.hd_snapshots.request(
+                cam.device_id, relay, payload, self.snapshots,
+                lambda: self._cameras.get(cam.device_id) is cam and not cam.stopping_pipelines
+                and cam.analysis_generation == generation and cam.relay is relay,
+                max(0, min(1000, self.config.aiport.hd_snapshot_tolerance_ms)),
+                self.config.aiport.hd_snapshot_boxes,
+            )
         if not await self._send_msg("EventSmartDetect", payload):
             return
         cam.events_emitted += 1
@@ -8449,6 +8754,10 @@ class AiPortService:
                     args = CameraClock.frame_stats_args(args)
                 else:
                     frame_stats_clock = camera_clock
+                if cam.analysis_mode == "profile" and replay is None:
+                    # Validate consecutive FFmpeg outputs before the bounded queue
+                    # replaces any frames. Consumer gaps may be arbitrarily long.
+                    frame_stats_clock.max_output_pts_gap_ms = max(10_000, 3000 / detect_fps)
                 pass_fds = probe_fds + ((snapshot_frames.write_fd,) if snapshot_frames else ())
                 proc = await asyncio.create_subprocess_exec(
                     *args,
@@ -8718,6 +9027,10 @@ class AiPortService:
                         )
 
                     frame_bytes = frame.jpeg
+                    osd_config = (self._plate_osd_config(cam.device_id)
+                                  if self._camera_feature_enabled(cam.device_id, "plateOsdEnabled") else None)
+                    if isinstance(osd_config, dict) and osd_config.get("mode") in {"periodic", "hybrid"}:
+                        self._schedule_plate_osd(cam, False, periodic=True)
                     motion_clock_changed = False
                     if cam.motion_listener is not None or cam.motion_edges or cam.basic_motion.pending:
                         if not frame_is_current(frame):
@@ -8961,6 +9274,17 @@ class AiPortService:
                             faces=faces,
                         )
                         if should_infer:
+                            if cam.native_overlay:
+                                cam.overlay_samples.append(
+                                    (wall_ms, frame.analysis_generation, cam.tracker.preview_tracks())
+                                )
+                            if cam.device_id in self.live_previews.cameras:
+                                self.live_previews.note(
+                                    cam.device_id, wall_ms, frame.analysis_generation,
+                                    cam.tracker.preview_tracks(),
+                                )
+                            if isinstance(osd_config, dict) and osd_config.get("mode", "vehicle_triggered") in {"vehicle_triggered", "hybrid"}:
+                                self._schedule_plate_osd(cam, has_vehicle)
                             schedule.checked(now_mono, camera_active=cam.tracker.camera_motion is True,
                                              tracking=cam.tracker.needs_inference)
                             self._update_package_person_state(cam, dets, now_mono)
@@ -9216,6 +9540,13 @@ class AiPortService:
                             )
                             if frame_stats_clock is not None and stderr_task is not None else None
                         )
+                        if cam.analysis_mode == "profile" and replay is None and stderr_task is not None:
+                            if frame_stats_clock.output_discontinuous_at(source_sequence):
+                                exit_initiator = "analysis_source_pts_discontinuity"
+                                break
+                            if pts_ms is None:
+                                exit_initiator = "analysis_source_pts_unavailable"
+                                break
                         if first_output_mono is None:
                             first_output_mono = now_mono
                             first_output_pts_ms = pts_ms
@@ -9318,7 +9649,7 @@ class AiPortService:
                         yielded = loop.create_future()
                         loop.call_soon(lambda future=yielded: None if future.done() else future.set_result(None))
                         await yielded
-                    if exit_initiator == "direct_rtsp_decoder_lag":
+                    if exit_initiator is not None:
                         break
                     if bound_jpeg_buffer(buf):
                         frame_buffer.record_drop("jpeg_buffer_overflow")

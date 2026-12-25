@@ -1934,6 +1934,9 @@ class SmartDetectTracker:
                     if not tr.idle_since_ms:
                         tr.idle_since_ms = entered_ms
 
+    def preview_tracks(self) -> dict[int, tuple[str, tuple[float, float, float, float]]]:
+        return {t.tracker_id: (t.object_type, t.box_norm) for t in self._live_tracks() if not t.missed_frames}
+
     def _live_tracks(self) -> list[_Track]:
         return [tr for tr in self._tracks.values() if tr.confirmed and not tr.stationary]
 

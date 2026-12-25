@@ -5,6 +5,41 @@ description: Every aiport.* key in config.yaml for third-party ONVIF cameras, YO
 
 The built-in virtual AI Port (`UP AI PORT X`, `0xa5f5`) for ONVIF cameras and older UniFi cameras without smart detections. See [Third-party cameras](/docs/features/third-party-cameras/) and [Configuration overview](/docs/reference/configuration/).
 
+## Optional preview features [#preview-features]
+
+Live preview is available to an authenticated Dashboard management session. It shares the paired relay and releases its decoder after the last viewer disconnects. Detection boxes are time limited and scoped to the current analysis generation.
+
+HD snapshots and Protect video overlays are off by default. Both reuse the paired relay; they do not open a new camera connection. The snapshot time match uses an arrival clock estimate and falls back to the analysis image when no suitable GOP is available. Overlay is experimental: it replaces only the video2 output, may have no audio, and recording video2 can record the boxes. Video1 remains unchanged.
+
+The authenticated camera settings can override HD snapshots, overlay and OSD OCR independently. Overrides are stored with the camera analysis settings; choosing the default uses the configuration file. Configure OSD regions in the file before enabling OCR. Overlay starts when Protect requests video2; disabling it restores the clean channel.
+
+```yaml title="config.yaml"
+aiport:
+  hd_snapshots: false
+  hd_snapshot_tolerance_ms: 150
+  hd_snapshot_boxes: false
+  live_preview_fps: 5  # 5 or 10, shared by viewers of a camera
+  hd_snapshot_cameras:
+    "00:00:5e:00:53:01": true
+  protect_overlay: false
+  protect_overlay_fps: 10  # 5 or 10; video2 only
+  protect_overlay_cameras:
+    "00:00:5e:00:53:01": false
+  plate_osd:
+    "00:00:5e:00:53:01":
+      enabled: false
+      mode: vehicle_triggered
+      source: main
+      regions: [[0.10, 0.10, 0.40, 0.16], [0.10, 0.17, 0.40, 0.23]]
+      initial_delay: 1
+      interval: 1
+      confirmation_count: 2
+      cooldown: 15
+      max_samples: 5
+```
+
+OSD OCR uses local Tesseract with `chi_sim`, `chi_tra` and `eng` language data. Install them before enabling it. Regions are normalized `[left, top, right, bottom]` coordinates. `main` uses the existing paired recording relay; it cannot provide a higher resolution than the paired stream. `analysis` uses the current analysis frame. OCR is shadow only: confirmed observations are kept in bounded memory and are not sent to Protect. An authenticated management session can read them at `/api/plate-osd/{device}/observations`. The `periodic` and `hybrid` modes use the configured cooldown. Native LPR is independent. Set `region_hint` to `HK` or `MO` to resolve overlapping plate formats; `auto` retains an ambiguous label.
+
 <div id="aiport" />
 
 ## Adoption and network [#aiport-adoption]

@@ -21,11 +21,11 @@ def test_full_release_requires_macos_and_homebrew_but_preview_stays_fast():
     brew = workflow("homebrew.yml")
     assert full["jobs"]["full-ci"]["with"]["linux_amd64_preview"] == "false"
     assert preview["jobs"]["full-ci"]["with"]["linux_amd64_preview"] == (
-        "${{ github.ref_name != 'codex/r2-1-inference-policy' }}"
+        "${{ github.ref_name != 'codex/r2-1-inference-policy' && (github.ref_name != 'feature/r2.2-preview-ocr' || github.repository == '404404/keystone') }}"
     )
     assert preview["jobs"]["homebrew-qualification"]["uses"] == "./.github/workflows/homebrew.yml"
     assert preview["jobs"]["homebrew-qualification"]["if"] == (
-        "${{ github.ref_name == 'codex/r2-1-inference-policy' }}"
+        "${{ github.ref_name == 'codex/r2-1-inference-policy' || (github.ref_name == 'feature/r2.2-preview-ocr' && github.repository != '404404/keystone') }}"
     )
     assert "macos-test" in ci["jobs"]["aio-image-qualification"]["needs"]
     assert "needs.macos-test.result == 'success'" in ci["jobs"]["aio-image-qualification"]["if"]
@@ -113,3 +113,38 @@ def test_generated_formula_supports_pinned_intel_homebrew():
     assert 'formula_opt_bin("python@3.13")' in generator
     assert 'formula_opt_bin("postgresql@18")' in generator
     assert 'Formula["#{name}"].opt_bin' in brew
+
+
+def test_personal_amd64_policy_preserves_cross_platform_release_gates():
+    ci = workflow("ci.yml")
+    push = workflow("ci-push-v2.yml")
+    publisher = (WORKFLOWS / "preview-publisher.yml").read_text()
+    docker = workflow("docker.yml")
+    amd64 = push["jobs"]["docker-amd64"]
+    assert "github.repository == '404404/keystone'" in amd64["if"]
+    assert "github.ref_name == 'feature/r2.2-preview-ocr'" in amd64["if"]
+    assert amd64["uses"] == "./.github/workflows/docker-amd64-qualification.yml"
+    build = workflow("docker-amd64-qualification.yml")
+    assert build["jobs"]["docker-amd64"]["runs-on"] == "ubuntu-24.04"
+    assert "docker buildx build --platform linux/amd64" in str(build["jobs"]["docker-amd64"]["steps"])
+    assert "github.repository == '404404/keystone'" in push["jobs"]["full-ci"]["with"]["linux_amd64_preview"]
+    assert "github.repository != '404404/keystone'" in push["jobs"]["homebrew-qualification"]["if"]
+    assert ci["jobs"]["macos-test"]["if"] == "${{ !inputs.linux_amd64_preview }}"
+    assert "if" not in workflow("ci-push.yml")["jobs"]["homebrew-qualification"]
+    assert workflow("ci-push.yml")["jobs"]["full-ci"]["with"]["linux_amd64_preview"] == "false"
+    assert "for job in 'docker-amd64'" in publisher
+    assert 'if [[ "$selected_branch" == codex/r2-1-inference-policy ]]; then' in publisher
+    assert "--source-sha \"$source_sha\"" in publisher
+    assert "feature/r2.2-preview-ocr" in docker["jobs"]["image"]["strategy"]["matrix"]["exclude"]
+    assert "ubuntu-24.04-arm" in docker["jobs"]["image"]["strategy"]["matrix"]["exclude"]
+
+
+def test_personal_docker_pr_excludes_only_nonrequired_platforms():
+    docker = workflow("docker.yml")
+    matrix = docker["jobs"]["image"]["strategy"]["matrix"]
+    assert {platform["arch"] for platform in matrix["platform"]} == {"amd64", "arm64"}
+    assert "github.event.pull_request.head.repo.full_name == '404404/keystone'" in matrix["exclude"]
+    assert "github.event.pull_request.head.ref == 'feature/r2.2-preview-ocr'" in matrix["exclude"]
+    assert '"arch":"arm64"' in matrix["exclude"]
+    assert "github.event_name != 'pull_request'" in docker["jobs"]["cuda"]["if"]
+    assert "github.event.pull_request.head.ref != 'feature/r2.2-preview-ocr'" in docker["jobs"]["cuda"]["if"]

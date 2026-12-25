@@ -158,6 +158,7 @@ COPY --from=ffmpeg-build /out/metadata/build-dependencies.txt /usr/share/doc/key
 COPY --from=ffmpeg-build /out/source/ /usr/share/doc/keystone/ffmpeg-source/
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
+        tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-chi-tra \
         /tmp/ffmpeg-packages/ffmpeg_*.deb \
         /tmp/ffmpeg-packages/libavcodec61_*.deb \
         /tmp/ffmpeg-packages/libavdevice61_*.deb \

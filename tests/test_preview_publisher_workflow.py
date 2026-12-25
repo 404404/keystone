@@ -277,6 +277,7 @@ def test_v2_push_entries_match_only_qualified_development_branches():
         "codex/dashboard-i18n-global-auth",
         "codex/r2-upstream-integration",
         "codex/r2-1-inference-policy",
+        "feature/r2.2-preview-ocr",
     )
     entries = (
         ".github/workflows/preview-linux-amd64-push-v2.yml",
@@ -361,3 +362,12 @@ def test_r21_health_check_isolated_from_real_controller():
     assert "KEYSTONE_EMBEDDINGS_ENABLED=false" in script
     assert "/healthz" in script
     assert "docker rm -f -v" in script
+
+
+def test_personal_preview_requires_buildkit_provenance_and_oci_identity():
+    workflow = (ROOT / ".github/workflows/preview-publisher.yml").read_text()
+    assert "provenance_args=(--provenance=mode=min)" in workflow
+    assert "attestation-digest" in workflow
+    assert "verify-attestation" in workflow
+    assert 'labels.get("org.opencontainers.image.source") == "https://github.com/404404/keystone"' in workflow
+    assert 'labels.get("org.opencontainers.image.version") == "preview-" + sys.argv[2]' in workflow

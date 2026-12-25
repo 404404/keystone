@@ -552,6 +552,16 @@ class AiPortConfig:
     restream_tls: bool = False
     username: str = "ubnt"
     password: str = "ubnt"
+    # Optional OSD OCR settings keyed by paired camera MAC; disabled unless explicitly configured.
+    plate_osd: dict[str, dict[str, Any]] = field(default_factory=dict)
+    hd_snapshots: bool = False
+    hd_snapshot_cameras: dict[str, bool] = field(default_factory=dict)
+    hd_snapshot_tolerance_ms: int = 150
+    hd_snapshot_boxes: bool = False
+    live_preview_fps: int = 5  # Shared decoder rate for each camera: 5 or 10.
+    protect_overlay: bool = False
+    protect_overlay_fps: int = 10  # Experimental video2 encoder rate: 5 or 10.
+    protect_overlay_cameras: dict[str, bool] = field(default_factory=dict)
     detector_variant: str = "yolox_m"  # "yolox_tiny" (416px) | "yolox_s"/"yolox_m"/"yolox_l" (640px)
     detector_model_dir: str = ""  # Defaults to <state_dir>/models/yolox
     detector_auto_download: bool = True
@@ -723,6 +733,10 @@ class Config:
         self.validate_controller()
         if self.aiport.inference_mode not in {"adaptive", "fixed"}:
             raise ValueError("aiport.inference_mode must be adaptive or fixed")
+        for name in ("live_preview_fps", "protect_overlay_fps"):
+            value = getattr(self.aiport, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value not in {5, 10}:
+                raise ValueError(f"aiport.{name} must be 5 or 10")
         slots = self.aiport.inference_concurrency
         if slots is not None and (isinstance(slots, bool) or not isinstance(slots, int) or not 1 <= slots <= 4):
             raise ValueError("aiport.inference_concurrency must be between 1 and 4")
@@ -1471,6 +1485,15 @@ def _merge_dict(obj: Any, data: dict[str, Any], unknown_keys: list[str], prefix:
             obj.camera_motion_events = mode
         elif isinstance(obj, AiPortConfig) and key == "onvif_motion_sources":
             obj.onvif_motion_sources = _parse_onvif_motion_sources(value)
+        elif isinstance(obj, AiPortConfig) and key in {
+            "plate_osd", "hd_snapshot_cameras", "protect_overlay_cameras",
+        }:
+            if not isinstance(value, dict):
+                raise ValueError(f"aiport.{key} must be a camera mapping")
+            normalized = {normalize_camera_id(str(camera)): settings for camera, settings in value.items()}
+            if len(normalized) != len(value) or "" in normalized:
+                raise ValueError(f"aiport.{key} contains duplicate or empty camera IDs")
+            setattr(obj, key, normalized)
         elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
             setattr(obj, key, _parse_vehicles(value))
         elif isinstance(current, Path):

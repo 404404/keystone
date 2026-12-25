@@ -3,6 +3,7 @@ import { Fragment, useEffect, useRef, useState } from "react"
 import { AudioLines, Car, ChevronDown, Cctv, Package, PawPrint, RefreshCw, RectangleHorizontal, ScanFace, User } from "lucide-react"
 import { cn } from "cn"
 
+import { LivePreview } from "@/components/live-preview"
 import { SectionHead } from "@/components/services"
 import { SoftBadge, StatusDot } from "@/components/status"
 import { Button } from "@/components/ui/button"
@@ -171,7 +172,14 @@ export type ProfileUpdate = {
   packageEnabled?: boolean | null
   lprProvider?: "native" | "disabled" | null
   name?: string | null
+  hdSnapshotsEnabled?: boolean | null
+  protectOverlayEnabled?: boolean | null
+  plateOsdEnabled?: boolean | null
 }
+
+const advancedFeatureKeys = ["hdSnapshotsEnabled", "protectOverlayEnabled", "plateOsdEnabled"] as const
+type AdvancedFeatureKey = typeof advancedFeatureKeys[number]
+type FeatureChoices = Record<AdvancedFeatureKey, "default" | "enabled" | "disabled">
 
 export type ProfileApplyResult = {
   active?: boolean
@@ -219,6 +227,10 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
       : analysis.configuredPackageDetection ? "enabled" : "disabled",
     lprProvider: analysis?.configuredLprProvider ?? "default",
     friendlyName: analysis?.friendlyNameOverride ?? "",
+    features: Object.fromEntries(advancedFeatureKeys.map((key) => {
+      const value = analysis?.configuredAdvancedFeatures?.[key]
+      return [key, value == null ? "default" : value ? "enabled" : "disabled"]
+    })) as FeatureChoices,
   }
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
@@ -231,10 +243,11 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
   const [packageEnabled, setPackageEnabled] = useState(initial.packageEnabled)
   const [lprProvider, setLprProvider] = useState(initial.lprProvider)
   const [friendlyName, setFriendlyName] = useState(initial.friendlyName)
+  const [features, setFeatures] = useState(initial.features)
   const [savedDraft, setSavedDraft] = useState(() => JSON.stringify(initial))
   const lastServerDraft = useRef(JSON.stringify(initial))
   const serverDraft = JSON.stringify(initial)
-  const draftKey = JSON.stringify({ selection, detectFps, inferenceMode, maxWidth, snapshotMaxWidth, packageEnabled, lprProvider, friendlyName })
+  const draftKey = JSON.stringify({ selection, detectFps, inferenceMode, maxWidth, snapshotMaxWidth, packageEnabled, lprProvider, friendlyName, features })
   const dirty = draftKey !== savedDraft
   const operationPending = operation?.status === "waiting" || operation?.status === "unconfirmed"
   const pairedHighResolution = analysis?.activeAnalysisStream === "protect_paired"
@@ -254,6 +267,7 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
       setPackageEnabled(next.packageEnabled)
       setLprProvider(next.lprProvider)
       setFriendlyName(next.friendlyName)
+      setFeatures(next.features)
     }
     setSavedDraft(serverDraft)
   }, [serverDraft, draftKey, savedDraft])
@@ -284,6 +298,9 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
     if (packageEnabled !== saved.packageEnabled) request.packageEnabled = packageEnabled === "default" ? null : packageEnabled === "enabled"
     if (lprProvider !== saved.lprProvider) request.lprProvider = lprProvider === "default" ? null : lprProvider as "native" | "disabled"
     if (friendlyName !== saved.friendlyName) request.name = friendlyName.trim() || null
+    for (const key of advancedFeatureKeys) {
+      if (features[key] !== saved.features[key]) request[key] = features[key] === "default" ? null : features[key] === "enabled"
+    }
     await perform(async () => {
       const result = await updateProfile(request)
       if (result?.status === "queued" || result?.status === "unconfirmed") return
@@ -605,14 +622,27 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
                   <option value="default">{t("Follow global default")}</option>
                   <option value="native" disabled={analysis?.effectiveLprProvider === "unavailable"}>{t("Native LPR")}</option>
                   <option value="disabled">{t("Disabled")}</option>
-                  <option value="camera_osd" disabled>{t("Camera OSD OCR · experimental, unavailable")}</option>
                   <option value="external" disabled>{t("External Event · reserved")}</option>
                 </select>
+                <p className="text-[10px] text-muted-foreground">{t("Camera OSD OCR is configured separately.")}</p>
               </label>
               <label className="space-y-1 sm:col-span-2">
                 <span className="text-muted-foreground">{t("Friendly name override")}</span>
                 <Input maxLength={64} value={friendlyName} onChange={(event) => setFriendlyName(event.target.value)} disabled={!authenticated || busy} placeholder={camera.name} />
               </label>
+              {advancedFeatureKeys.map((key) => (
+                <label key={key} className="space-y-1">
+                  <span className="text-muted-foreground">{t(key === "hdSnapshotsEnabled" ? "HD snapshots" : key === "protectOverlayEnabled" ? "Protect overlay" : "Camera OSD OCR")}</span>
+                  <select className="h-8 w-full rounded-lg border border-input bg-background px-2"
+                    value={features[key]} disabled={!authenticated || busy}
+                    onChange={(event) => setFeatures({ ...features, [key]: event.target.value as FeatureChoices[typeof key] })}>
+                    <option value="default">{t("Follow global default")}</option>
+                    <option value="enabled" disabled={key === "plateOsdEnabled" && !analysis?.plateOsd?.regions}>{t("Enabled")}</option>
+                    <option value="disabled">{t("Disabled")}</option>
+                  </select>
+                  {key === "plateOsdEnabled" && <p className="text-[10px] text-muted-foreground">{t("Configure OSD regions in the configuration file first.")}</p>}
+                </label>
+              ))}
             </div>
           </div>
           <Button type="button" variant="outline" size="sm" disabled={!authenticated || !updateProfile || busy || operationPending || !dirty} onClick={() => void applySelection()}>
@@ -642,9 +672,10 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
   )
 }
 
-export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplete }: {
+export function Cameras({ cameras, aiportEnabled, authenticated, range, cameraCounts, incomplete }: {
   cameras: CameraView[]
   aiportEnabled: boolean
+  authenticated: boolean
   range: HistoryRange | null
   incomplete: boolean
   cameraCounts: Record<string, number> | null
@@ -652,6 +683,7 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
   const { t, locale } = useI18n()
   const totals = cameraTotals(cameras)
   const [expandedCamera, setExpandedCamera] = useState<string | null>(null)
+  const [previewCamera, setPreviewCamera] = useState<string | null>(null)
   return (
     <section id="cameras" className="scroll-mt-28">
       <SectionHead
@@ -747,6 +779,8 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
                 {expandedCamera === cam.id && (
                   <TableRow className="hover:bg-transparent">
                     <TableCell colSpan={6} className="bg-muted/20 px-4 py-3">
+                      {authenticated && <Button size="sm" variant="secondary" onClick={() => setPreviewCamera(previewCamera === cam.id ? null : cam.id)}>{t("Live preview")}</Button>}
+                      {authenticated && previewCamera === cam.id && <LivePreview id={cam.id} name={cam.name} close={() => setPreviewCamera(null)} />}
                       <div className="grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-4">
                         <div><p className="text-[10px] uppercase tracking-wide text-muted-foreground">{t("Protect declared")}</p><p>{cam.resolution}{cam.fps ? ` · ${cam.fps} fps` : ""}</p></div>
                         <div><p className="text-[10px] uppercase tracking-wide text-muted-foreground">{t("Last media observation")}</p><p>{videoParameters(cam.analysisStream?.observed, locale, t)}{cam.analysisStream?.observedSource ? ` · ${t(cam.analysisStream.observedSource.replaceAll("_", " "))}` : ""}</p></div>
@@ -756,6 +790,10 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
                         <div><p className="text-[10px] uppercase tracking-wide text-muted-foreground">{t("Consumer completed FPS")}</p><p>{cam.analysisStream?.analysisConsumerFpsObserved ?? "—"} · {cam.analysisStream?.analysisConsumerFpsWindowSampleCount ?? "—"} {t("samples in window")}</p></div>
                         <div><p className="text-[10px] uppercase tracking-wide text-muted-foreground">{t("YOLOX inference FPS")}</p><p>{cam.analysisStream?.inferenceFpsObserved ?? "—"} · {cam.analysisStream?.inferenceProvider ?? t("Unknown")} · {t(cam.analysisStream?.modelStatus?.state ?? "Unknown")}</p></div>
                         <div><p className="text-[10px] uppercase tracking-wide text-muted-foreground">{t("Reader restarts / failed switches")}</p><p>{cam.analysisStream?.readerRestarts ?? 0} / {cam.analysisStream?.fallbackCount ?? 0}</p></div>
+                        <div><p className="text-[10px] uppercase tracking-wide text-muted-foreground">{t("Live preview")}</p><p>{t("Viewers")}: {cam.livePreview?.viewers ?? 0} · {cam.livePreview?.actualFps ?? "—"} FPS</p><p>{t(cam.livePreview?.available ? "Available" : "Unavailable")} · {t(cam.livePreview?.decoderRunning ? "Running" : "Stopped")}</p>{cam.livePreview?.resourcesReleased && <p>{t("Resources released")}</p>}{cam.livePreview?.lastError && <p>{t("Last error")}: {t(({ decoder_timeout: "Decoder timed out", decoder_failed: "Decoder failed", decoder_eof: "Decoder ended", decoder_buffer_limit: "Decoder buffer limit reached" } as Record<string, string>)[cam.livePreview.lastError] ?? cam.livePreview.lastError)}</p>}</div>
+                        <div><p className="text-[10px] uppercase tracking-wide text-muted-foreground">{t("HD snapshots")}</p><p>{t("Matched / requested")}: {cam.hdSnapshots?.matched_requests ?? 0} / {cam.hdSnapshots?.requests ?? 0} · {cam.hdSnapshots?.matchRate ?? 0}%</p><p>{t("Fallback")}: {cam.hdSnapshots?.fallback ?? 0}</p><p>{t("Last decode / match error (ms)")}: {cam.hdSnapshots?.last_decode_ms ?? "—"} / {cam.hdSnapshots?.last_estimated_error_ms ?? "—"}</p><p>{t("Cache bytes")}: {cam.hdSnapshots?.cacheBytes ?? 0} · {t("Background tasks")}: {cam.hdSnapshots?.backgroundTasks ?? 0}</p></div>
+                        <div><p className="text-[10px] uppercase tracking-wide text-muted-foreground">{t("Protect overlay")}</p><p>{t(cam.protectOverlay?.running ? "Running" : cam.protectOverlay?.enabled ? "Enabled" : "Disabled")}{cam.protectOverlay?.width ? ` · ${cam.protectOverlay.width}×${cam.protectOverlay.height} · ${cam.protectOverlay.fps} FPS` : ""}</p><p>{cam.protectOverlay?.encoder ?? "—"} · {t("Overlay restarts")}: {cam.protectOverlay?.restarts ?? 0}</p>{cam.protectOverlay?.fallbackReason && <p>{t("Fallback")}: {t(cam.protectOverlay.fallbackReason === "source_unavailable" ? "Source unavailable" : "Overlay unavailable")}</p>}</div>
+                        <div><p className="text-[10px] uppercase tracking-wide text-muted-foreground">{t("Camera OSD OCR")}</p><p>{t(cam.analysisStream?.plateOsd?.enabled ? "Enabled" : "Disabled")} · {cam.analysisStream?.plateOsd?.provider ?? "—"} · {t("Regions")}: {cam.analysisStream?.plateOsd?.regions ?? 0}</p><p>{t("Language packs")}: {t(cam.analysisStream?.plateOsd?.languagesAvailable == null ? "Unknown" : cam.analysisStream.plateOsd.languagesAvailable ? "Available" : "Unavailable")}</p><p>{t("attempts / successful / failed")}: {cam.analysisStream?.plateOsd?.stats?.attempts ?? 0} / {cam.analysisStream?.plateOsd?.stats?.success ?? 0} / {cam.analysisStream?.plateOsd?.stats?.failed ?? 0}</p><p>{t("Confirmed / timeouts / cancelled")}: {cam.analysisStream?.plateOsd?.stats?.confirmed ?? 0} / {cam.analysisStream?.plateOsd?.stats?.timeout ?? 0} / {cam.analysisStream?.plateOsd?.stats?.cancelled ?? 0}</p><p>P50 / P95 / P99: {cam.analysisStream?.plateOsd?.p50Ms ?? "—"} / {cam.analysisStream?.plateOsd?.p95Ms ?? "—"} / {cam.analysisStream?.plateOsd?.p99Ms ?? "—"} ms</p></div>
                         {cam.analysisStream?.failure && <div className="text-destructive"><p className="text-[10px] uppercase tracking-wide">{t("Failure:")}</p><p>{t(cam.analysisStream.failure)}</p></div>}
                       </div>
                     </TableCell>

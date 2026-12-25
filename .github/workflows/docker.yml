@@ -54,6 +54,8 @@ jobs:
             runner: ubuntu-latest
           - arch: arm64
             runner: ubuntu-24.04-arm
+        exclude: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == '404404/keystone' && github.event.pull_request.head.ref == 'feature/r2.2-preview-ocr' && '[{"platform":{"arch":"arm64","runner":"ubuntu-24.04-arm"}}]' || '[]') }}
+
     env: &image-env
       IMAGE: ghcr.io/404404/${{ matrix.image.name }}
 
@@ -207,6 +209,7 @@ jobs:
           cache-to: ${{ github.event_name == 'workflow_dispatch' && format('type=gha,mode=max,scope={0}-amd64-intel', env.IMAGE) || '' }}
 
   cuda:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != '404404/keystone' || github.event.pull_request.head.ref != 'feature/r2.2-preview-ocr' }}
     needs: gate
     runs-on: ubuntu-latest
     permissions:

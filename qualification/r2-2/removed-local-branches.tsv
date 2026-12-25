@@ -1,0 +1,9 @@
+branch	recovery_sha
+codex/b2-r-reader-diagnostics	dddb55fec5416ec3dd265632b1f356d57d146343
+codex/c1-r-hevc-profile-activation	cb6a1468d9c50264002e0609103f24c91ce78ca0
+codex/c1-r2-profile-probe-reliability	b6beb6f300f1ff7ef41f17a1c7da347a33fbe4df
+codex/c1-r3-analyzer-activation	55eff9328c21ba642ff5bd31ac17adb305b2c52c
+codex/c1-r4-unified-analysis	ca6cd0822dd21f670659e0a455c1688a801b486b
+codex/independent-analysis-camera-management	cf4d5c2bf8af6198271c7adb90f1d3bd359af08f
+codex/onvif-independent-analysis-clean	5b3d7ee85614f75bd5829a60f23bf4a9f5f7c87b
+codex/r5-bounded-analyzer-pipeline	9a2c788eb8f2ef892c3ea763264abbc1743c8373
