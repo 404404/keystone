@@ -92,7 +92,7 @@ jobs:
               return 1
             fi
             python scripts/verify_preview_qualification.py require-job \
-              --jobs "$jobs_json" --required-job "$required_job" --run-id "$run_id" >&2 || return 1
+              --jobs "$jobs_json" --required-job "$required_job" --run-id "$run_id" --source-sha "$source_sha" >&2 || return 1
             printf '%s\t%s\n' "$workflow_id" "$run_id"
           }
 
@@ -123,13 +123,20 @@ jobs:
           for job in 'home-assistant-app (ubuntu-24.04)' 'compose-setup' \
             'lint-and-test (3.12)' 'lint-and-test (3.13)' 'dashboard' 'aio-image-qualification'; do
             python scripts/verify_preview_qualification.py require-job \
-              --jobs "$evidence/ci-jobs.json" --required-job "$job" --run-id "$ci_run_id"
+              --jobs "$evidence/ci-jobs.json" --required-job "$job" --run-id "$ci_run_id" --source-sha "$source_sha"
           done
 
-          if [[ "$selected_branch" == codex/r2-1-inference-policy || "$selected_branch" == feature/r2.2-preview-ocr ]]; then
+          if [[ "$selected_branch" == feature/r2.2-preview-ocr ]]; then
+            for job in 'docker-amd64'; do
+              python scripts/verify_preview_qualification.py require-job \
+                --jobs "$evidence/ci-jobs.json" --required-job "$job" --run-id "$ci_run_id" --source-sha "$source_sha"
+            done
+          fi
+
+          if [[ "$selected_branch" == codex/r2-1-inference-policy ]]; then
             for job in 'macos-test' 'generate' 'smoke-test (macos-latest)' 'smoke-test (macos-15-intel)'; do
               python scripts/verify_preview_qualification.py require-job \
-                --jobs "$evidence/ci-jobs.json" --required-job "$job" --run-id "$ci_run_id"
+                --jobs "$evidence/ci-jobs.json" --required-job "$job" --run-id "$ci_run_id" --source-sha "$source_sha"
             done
           fi
 
@@ -304,9 +311,15 @@ jobs:
 
       - name: Build and push the immutable linux/amd64 image
         id: build
+        env:
+          QUALIFIED_BRANCH: ${{ needs.validate-release-ref.outputs.qualified_branch }}
         run: |
           set -euo pipefail
-          docker buildx build --pull --platform linux/amd64 --target cpu \
+          provenance_args=()
+          if [[ "$QUALIFIED_BRANCH" == feature/r2.2-preview-ocr ]]; then
+            provenance_args=(--provenance=mode=min)
+          fi
+          docker buildx build --pull --platform linux/amd64 --target cpu "${provenance_args[@]}" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$SOURCE_SHA" \
             --label "org.opencontainers.image.version=preview-$SOURCE_SHA" \
@@ -355,6 +368,23 @@ jobs:
           print(f"linux_amd64_manifest_digest={platform_digest}")
           PY
 
+      - name: Verify the personal Preview SLSA provenance manifest
+        if: needs.validate-release-ref.outputs.qualified_branch == 'feature/r2.2-preview-ocr'
+        env:
+          INDEX_DIGEST: ${{ steps.manifest.outputs.index_digest }}
+          PLATFORM_DIGEST: ${{ steps.manifest.outputs.platform_digest }}
+        run: |
+          set -euo pipefail
+          attestation=$(python scripts/verify_preview_qualification.py attestation-digest \
+            --index "$RUNNER_TEMP/immutable-manifest.json" --platform-digest "$PLATFORM_DIGEST")
+          docker buildx imagetools inspect --raw "$IMAGE@$attestation" > "$RUNNER_TEMP/attestation-manifest.json"
+          python scripts/verify_preview_qualification.py verify-attestation \
+            --manifest "$RUNNER_TEMP/attestation-manifest.json" --digest "$attestation"
+          docker buildx imagetools inspect "$IMAGE@$INDEX_DIGEST" --format '{{json .Provenance.SLSA}}' \
+            > "$RUNNER_TEMP/slsa-predicate.json"
+          jq -e 'type == "object" and ((.buildType // .buildDefinition.buildType // "") | contains("buildkit"))' \
+            "$RUNNER_TEMP/slsa-predicate.json" > /dev/null
+
       - name: Pull by platform digest and verify actual AIO image, config, tools, security, and bundle
         id: verify-image
         env:
@@ -374,6 +404,8 @@ jobs:
           labels = image["Config"].get("Labels") or {}
           assert image["Os"] == "linux" and image["Architecture"] == "amd64"
           assert labels.get("org.opencontainers.image.revision") == sys.argv[2]
+          assert labels.get("org.opencontainers.image.version") == "preview-" + sys.argv[2]
+          assert labels.get("org.opencontainers.image.source") == "https://github.com/404404/keystone"
           assert image["Config"].get("Entrypoint") == ["tini", "--", "/app/docker/aio-entrypoint.sh"]
           assert "/data" in (image["Config"].get("Volumes") or {})
           print(f'architecture={image["Os"]}/{image["Architecture"]}')

@@ -27,12 +27,20 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       source_sha: ${{ github.sha }}
-      linux_amd64_preview: ${{ github.ref_name != 'codex/r2-1-inference-policy' && github.ref_name != 'feature/r2.2-preview-ocr' }}
+      linux_amd64_preview: ${{ github.ref_name != 'codex/r2-1-inference-policy' && (github.ref_name != 'feature/r2.2-preview-ocr' || github.repository == '404404/keystone') }}
+    permissions:
+      contents: read
+
+  docker-amd64:
+    if: ${{ github.repository == '404404/keystone' && github.ref_name == 'feature/r2.2-preview-ocr' }}
+    uses: ./.github/workflows/docker-amd64-qualification.yml
+    with:
+      source_sha: ${{ github.sha }}
     permissions:
       contents: read
 
   homebrew-qualification:
-    if: ${{ github.ref_name == 'codex/r2-1-inference-policy' || github.ref_name == 'feature/r2.2-preview-ocr' }}
+    if: ${{ github.ref_name == 'codex/r2-1-inference-policy' || (github.ref_name == 'feature/r2.2-preview-ocr' && github.repository != '404404/keystone') }}
     uses: ./.github/workflows/homebrew.yml
     with:
       source_sha: ${{ github.sha }}
