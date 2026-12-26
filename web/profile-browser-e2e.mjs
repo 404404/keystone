@@ -14,7 +14,7 @@ try {
   page.setDefaultTimeout(180_000)
   await page.goto(origin, { waitUntil: "domcontentloaded" })
   await page.getByRole("tab", { name: "Camera Settings" }).click()
-  await page.getByRole("button", { name: "Login" }).click()
+  await page.getByRole("button", { name: "Password Protected" }).click()
   await page.getByLabel("Management password").fill("synthetic-dashboard-password")
   await page.getByRole("button", { name: "Sign in", exact: true }).click()
   await page.getByRole("button", { name: "Management session", exact: true }).waitFor()
