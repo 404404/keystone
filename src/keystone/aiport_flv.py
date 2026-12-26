@@ -139,14 +139,16 @@ async def _finish_flv_process(proc: asyncio.subprocess.Process, stderr_task: asy
                 asyncio.gather(stdout_task, stderr_task, return_exceptions=True), timeout=2.0,
             )
     finally:
-        for task in (stdout_task, stderr_task):
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
-        # Process has no public close method for its pipe transport.
-        transport = getattr(proc, "_transport", None)
-        if transport is not None:
-            transport.close()
+        try:
+            for task in (stdout_task, stderr_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+        finally:
+            # Process has no public close method for its pipe transport.
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                transport.close()
 
 
 def _abort_writer(writer: asyncio.StreamWriter) -> None:
