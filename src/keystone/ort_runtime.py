@@ -323,10 +323,12 @@ class GuardedSession:
         requested_provider: str = "",
         fallback_reason: str | None = None,
         openvino_require_finite: bool = False,
+        openvino_retry_errors: bool = False,
         accelerated_factory: Callable[[], Any] | None = None,
     ) -> None:
         self._backend = (session, cpu_fallback)
         self._openvino_require_finite = openvino_require_finite
+        self._openvino_retry_errors = openvino_retry_errors
         # Rebuilds the accelerated session after an inference fallback (CUDA and
         # MIGraphX only). It raises unless the new session activates ``provider``.
         self._gpu_provider = provider
@@ -370,9 +372,12 @@ class GuardedSession:
                 try:
                     out = session.run(*args, **kwargs)
                 except Exception as exc:
-                    if cpu_fallback is None or not provider.startswith(OPENVINO_EP):
+                    if (not self._openvino_retry_errors or cpu_fallback is None
+                            or not provider.startswith(OPENVINO_EP)):
                         raise
-                    cpu = self._switch_to_cpu(session, f"{type(exc).__name__}: {exc}")
+                    error = f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
+                    GPU_WATCHDOG.report(self.label, provider, error)
+                    cpu = self._switch_to_cpu(session, error)
                     provider = CPU_EP
                     out = cpu.run(*args, **kwargs)
                 finally:
@@ -1125,6 +1130,7 @@ def create_onnx_session(
     allow_cuda: bool = False,
     allow_migraphx: bool = False,
     openvino_require_finite: bool = False,
+    openvino_retry_errors: bool = False,
     label: str = "",
     verify: Callable[[], None] | None = None,
     graph_cache_dir: Path | None = None,
@@ -1292,6 +1298,7 @@ def create_onnx_session(
                 session, label=tag, provider=active, requested_provider=requested_provider,
                 fallback_reason=fallback_reason, cpu_fallback=create_cpu if openvino_require_finite else None,
                 openvino_require_finite=openvino_require_finite,
+                openvino_retry_errors=openvino_retry_errors,
             ), active
         LOG.warning("%s for %s (device=%s): %s Using CPU.", OPENVINO_EP, tag, resolved_device, fallback_reason)
         return GuardedSession(
@@ -1350,6 +1357,7 @@ def create_onnx_session(
                 sess, label=tag, provider=active, requested_provider=requested_provider,
                 fallback_reason=fallback_reason, cpu_fallback=create_cpu if require_finite else None,
                 openvino_require_finite=require_finite,
+                openvino_retry_errors=openvino_retry_errors,
             )
             LOG.debug(
                 "Created ONNX session for %s using %s (threads=%d, cache=%s)",

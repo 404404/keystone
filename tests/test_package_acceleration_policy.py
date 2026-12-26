@@ -22,6 +22,7 @@ def test_package_cpu_override_uses_basic_optimization(monkeypatch, tmp_path):
     detector._create_session(tmp_path / "model.onnx")
     assert calls[0]["basic_optimization"] is True
     assert calls[0]["openvino_require_finite"] is True
+    assert calls[0]["openvino_retry_errors"] is True
     assert calls[0]["input_shapes"] == {"pixel_values": [1, 3, 640, 640]}
 
     accel.cpu_models = ["aiport:package"]
@@ -50,6 +51,7 @@ def test_package_openvino_failure_retries_on_cpu():
         provider="OpenVINOExecutionProvider(GPU)",
         cpu_fallback=lambda: cpu,
         openvino_require_finite=True,
+        openvino_retry_errors=True,
     )
     result = session.run(None, {"pixel_values": np.array([0.0])})
     np.testing.assert_array_equal(result[0], [1.0])

@@ -439,6 +439,7 @@ class DFinePackageDetector:
             session, _ = create_onnx_session(
                 path, threads=self.threads, acceleration=self.acceleration,
                 label="aiport:package", basic_optimization=True, openvino_require_finite=True,
+                openvino_retry_errors=True,
                 input_shapes={"pixel_values": [1, 3, DFINE_INPUT_SIZE, DFINE_INPUT_SIZE]},
             )
             return session
