@@ -2884,16 +2884,40 @@ class AiPortService:
     def _analysis_uses_relay(cam: PairedCameraState, relay: FlvStreamRelay) -> bool:
         return cam.analysis_relay is relay or cam.analysis_probe_relay is relay
 
+    @staticmethod
+    def _matching_analysis_relay(cam: PairedCameraState, url: str) -> FlvStreamRelay | None:
+        for relay in (cam.analysis_relay, cam.analysis_probe_relay):
+            if (relay is not None and relay is not cam.relay and not relay.stopped
+                    and not relay.avc_incompatible and not relay.unavailable
+                    and (relay.stream_established or relay is cam.analysis_probe_relay)
+                    and urlsplit(relay.rtsp_url).hostname == urlsplit(url).hostname
+                    and _same_stream_target(relay.rtsp_url, url)):
+                return relay
+        return None
+
     async def _ensure_substream_relay(self, cam: PairedCameraState) -> FlvStreamRelay | None:
-        if cam.substream_relay is not None and cam.substream_relay.rtsp_url != cam.substream_url:
-            await self._stop_substream_relay(cam, force=True)
-        if self._stopping:
+        # The ChangeVideoSettings dispatcher holds _cameras_lock. Reserve the
+        # relay before any await so concurrent discovery can see its ownership.
+        if self._stopping or cam.stopping_pipelines or not self._camera_active(cam):
             return None
-        if cam.substream_relay is None:
-            cam.substream_relay = self._create_substream_relay(cam, cam.substream_url)
+        old = None
+        relay = cam.substream_relay
+        if relay is not None and (relay.stopped or not _same_stream_target(relay.rtsp_url, cam.substream_url)
+                                  or urlsplit(relay.rtsp_url).hostname != urlsplit(cam.substream_url).hostname):
+            cam.substream_relay = None
+            if not self._analysis_uses_relay(cam, relay):
+                old = relay
+            relay = None
+        if relay is None:
+            relay = self._matching_analysis_relay(cam, cam.substream_url)
+            if relay is None:
+                relay = self._create_substream_relay(cam, cam.substream_url)
+            cam.substream_relay = relay
         if cam.audio:
-            cam.substream_relay.enable_audio()
-        return cam.substream_relay
+            relay.enable_audio()
+        if old is not None:
+            await old.stop()
+        return relay
 
     def _schedule_substream_fallback(
         self, cam: PairedCameraState, failed_relay: FlvStreamRelay
@@ -3058,13 +3082,7 @@ class AiPortService:
                 await self._stop_substream_relay(cam, force=True)
                 if self._stopping:
                     return False
-                analysis_relay = next((
-                    relay for relay in (cam.analysis_relay, cam.analysis_probe_relay)
-                    if relay is not None and relay is not cam.relay and not relay.stopped
-                    and _same_stream_target(relay.rtsp_url, sub.url)
-                    and not relay.avc_incompatible and not relay.unavailable
-                    and (relay.stream_established or relay is cam.analysis_probe_relay)
-                ), None)
+                analysis_relay = self._matching_analysis_relay(cam, sub.url)
                 probe_relay = analysis_relay or self._create_substream_relay(cam, sub.url)
                 cam.substream_relay = probe_relay
             if self._stopping:
