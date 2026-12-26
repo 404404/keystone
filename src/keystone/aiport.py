@@ -4890,7 +4890,8 @@ class AiPortService:
             if independent:
                 source = cam.analysis_relay
                 source_fps = source.observed_video_fps if source else None
-                if not source or not source.stream_established or not source_fps or not cam.relay or not cam.relay.stream_established:
+                if (not source or not source.stream_established or not source_fps or not cam.relay
+                        or cam.relay.fresh_video_clocks() is None):
                     await asyncio.sleep(1)
                     continue
                 detect_fps = min(self.config.aiport.detect_fps, source_fps)
@@ -5131,6 +5132,7 @@ class AiPortService:
                                 if (
                                     self._cameras.get(cam.device_id) is not cam or cam.stopping_pipelines
                                     or cam.relay is not recording_relay or not recording_relay.stream_established
+                                    or recording_relay.fresh_video_clocks() is None
                                     or recording_relay.restarts != recording_generation
                                     or cam.analysis_relay is not source or not source.stream_established
                                     or source.restarts != source_generation
@@ -5194,6 +5196,8 @@ class AiPortService:
                         timing = sample.relay_timing
                         current_lag_ms = 0
                         if independent:
+                            if recording_relay.fresh_video_clocks() is None:
+                                continue
                             frame_wall = local.frame_wall_ms(pts) if local is not None else None
                             clocks = _recording_frame_clocks(read_wall_ms, stream_ms, frame_wall)
                             if clocks is None:
@@ -5321,6 +5325,8 @@ class AiPortService:
                                     [], frame, wall_ms=wall_ms, stream_ms=stream_ms,
                                     clock_epoch=clock_epoch, frame_timeline_ms=round(cam.analyzer_timeline_ms), camera_source=True,
                                 ):
+                                    if check_frame:
+                                        check_frame()
                                     await self._emit_smart_event(cam, event)
                             if cam.package_state and cam.package_state.person_present:
                                 cam.package_state.note_person_state(cam.tracker.has_active_person(), now_mono)
@@ -5539,6 +5545,8 @@ class AiPortService:
                                         read_wall_ms - ev_payload["clockWall"], media_clock.samples,
                                         media_clock.calibrated and not (camera_clock is not None and camera_clock.failed),
                                     )
+                                if check_frame:
+                                    check_frame()
                                 await self._emit_smart_event(cam, ev_payload)
                             if check_frame:
                                 check_frame()

@@ -40,6 +40,7 @@ async def test_review_skipped_pts_with_live_reader(tmp_path, monkeypatch, fps, s
     )
     now = [100.0]
     cam.relay.current_video_clocks = lambda: (round(now[0] * 1000), round(now[0] * 1000) - 58_000)
+    cam.relay.fresh_video_clocks = cam.relay.current_video_clocks
     monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
     monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
     monkeypatch.setattr(aiport, "MotionGate", lambda **kw: SimpleNamespace(
@@ -124,6 +125,7 @@ async def test_slow_analysis_keeps_event_and_recording_epoch(tmp_path, monkeypat
     )
     now = [100.0]
     cam.relay.current_video_clocks = lambda: (round(now[0] * 1000), round(now[0] * 1000) - 58_000)
+    cam.relay.fresh_video_clocks = cam.relay.current_video_clocks
     monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
     monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
     monkeypatch.setattr(aiport, "MotionGate", lambda **kw: SimpleNamespace(
