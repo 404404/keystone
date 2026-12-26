@@ -182,6 +182,7 @@ Native Protect Package Detection (`package` and `packageMaincam`) via the Apache
 | `package_auto_download` | `true` | `KEYSTONE_AIPORT_PACKAGE_AUTO_DOWNLOAD` | Fetch the pinned, SHA-256-verified ONNX weights on first use |
 | `package_confidence_threshold` | `0.45` | `KEYSTONE_AIPORT_PACKAGE_CONFIDENCE_THRESHOLD` | Minimum D-FINE Objects365 Storage box score (`+0.10` without CLIP). Range `0.05`–`0.99`. |
 | `package_clip_verify` | `true` | `KEYSTONE_AIPORT_PACKAGE_CLIP_VERIFY` | Confirm candidate crops with the shared CLIP model (rejects bins, planters and chairs) |
+| `local_clip_enabled` | `false` | `KEYSTONE_AIPORT_LOCAL_CLIP_ENABLED` | Allow AI Port to use a local CLIP encoder without enabling the AI Key. Requires the `clip` embedding backend and locally provisioned model and tokenizer files. Downloads are disabled for standalone CLIP. |
 | `package_clip_min_margin` | `0.02` | `KEYSTONE_AIPORT_PACKAGE_CLIP_MIN_MARGIN` | Required CLIP positive-vs-negative cosine margin. Range `-1`–`1`. |
 | `package_scan_interval_seconds` | `2.0` | `KEYSTONE_AIPORT_PACKAGE_SCAN_INTERVAL_SECONDS` | Minimum seconds between scans per camera during motion or activity. Range `0.25`–`300`. |
 | `package_threads` | `2` | `KEYSTONE_AIPORT_PACKAGE_THREADS` | Shared ONNX CPU threads for D-FINE inference. Range `1`–`16`. |
