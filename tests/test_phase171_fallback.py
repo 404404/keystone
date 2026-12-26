@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-
 from test_aiport import _analyzer_camera
 
 from keystone import aiport
