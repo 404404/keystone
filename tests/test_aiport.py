@@ -2866,6 +2866,8 @@ async def test_shared_camera_clock_keeps_absolute_pts_after_analyzer_rejoin(tmp_
         assert cam.relay.restarts == int(restart_reader)
         await observe(False, None)
         publish_clip(26_000)
+        # Flush another GOP so decoder buffering cannot hide the OFF edge.
+        publish_clip(29_000)
         await until(lambda: cam.tracker.camera_motion is False)
         edges = [c.args[1]["edgeType"] for c in send.await_args_list if c.args[0] == "EventSmartMotion"]
         assert edges == ([] if restart_reader else ["start", "stop"])

@@ -6,7 +6,7 @@ import { useI18n } from "@/lib/i18n"
 type PreviewBox = [string, [number, number, number, number]]
 
 async function play(id: string, canvas: HTMLCanvasElement, signal: AbortSignal) {
-  const response = await fetch("api/live/" + encodeURIComponent(id), { signal, cache: "no-store" })
+  const response = await fetch("api/live/" + encodeURIComponent(id), { signal, cache: "no-store", headers: { "X-Keystone-Read": "1" } })
   if (!response.ok || !response.body) throw new Error("Live preview unavailable")
   const context = canvas.getContext("2d")
   if (!context) throw new Error("Live preview unavailable")

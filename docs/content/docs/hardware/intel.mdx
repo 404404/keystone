@@ -37,6 +37,8 @@ The Intel Compose override supplies `KEYSTONE_ACCEL_FFMPEG_HWACCEL=auto`. To use
 
 Inference and decoding can be selected independently. Set `acceleration.provider` to `openvino` and `acceleration.openvino_device` to `GPU` for an explicit GPU request. Set `acceleration.ffmpeg_hwaccel` to `vaapi` for video decoding. The camera status reports the actual provider and decoder, including fallback when available. GPU availability depends on the driver and container device permissions.
 
+Package detection uses CPU by default. An explicit `acceleration.provider: openvino` also enables the D-FINE OpenVINO path unless `aiport:package` is listed in `acceleration.cpu_models`. The INT8 model uses basic graph optimization. Failed or non-finite GPU inference can fall back to CPU. Verify the actual provider and output quality on the target GPU before enabling it.
+
 For local AMD64 AIO builds from a source checkout, `scripts/build-r21-variants.sh cpu` and `scripts/build-r21-variants.sh intel` build separate local images. These commands do not publish images or start containers. Hardware qualification requires an actual Intel device and measured inference and decoding.
 
 ## Native installs [#native-installs]

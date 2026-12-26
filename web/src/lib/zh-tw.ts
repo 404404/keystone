@@ -1,5 +1,18 @@
 /** Traditional Chinese translations for the Dashboard's user-facing copy. */
 export const zhTW: Record<string, string> = {
+  "This device has read-only access.": "此裝置僅有檢視權限。",
+  "Runtime model providers": "執行時模型裝置",
+  "Name source": "名稱來源",
+  "custom": "自訂",
+  "protect": "Protect",
+  "identifier": "設備識別碼",
+  "Trusted LAN": "信任的區域網路",
+  "Password Protected": "密碼保護",
+  "Read Only": "唯讀",
+  "Trusted LAN management requires an authorized direct connection and CSRF validation.": "信任的區域網路管理需要授權直連及 CSRF 驗證。",
+  "HTTP management sends session data without encryption.": "HTTP 管理會以明文傳輸工作階段資料。",
+  "Resume trusted session": "恢復信任工作階段",
+  "Trusted LAN access was denied.": "信任的區域網路存取遭拒。",
   "Viewers": "觀看人數", "HD snapshots": "高清快照", "Matched / requested": "配對 / 請求",
   "Protect overlay": "Protect 偵測框疊加", "Camera OSD OCR": "攝影機 OSD 文字辨識", "Regions": "區域數",
   "Configure OSD regions in the configuration file first.": "請先在設定檔中設定 OSD 區域。",

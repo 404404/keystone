@@ -477,6 +477,8 @@ export interface AnalysisStreamStatus {
   effectiveLprProvider?: string
   configuredLprProvider?: "native" | "disabled" | null
   friendlyNameOverride?: string | null
+  displayName?: string
+  nameSource?: string
   analysisFpsTarget?: number | null
   sourceFpsNominal?: number | null
   analysisSourceRateLimited?: boolean

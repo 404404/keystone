@@ -146,5 +146,7 @@ def test_personal_docker_pr_excludes_only_nonrequired_platforms():
     assert "github.event.pull_request.head.repo.full_name == '404404/keystone'" in matrix["exclude"]
     assert "github.event.pull_request.head.ref == 'feature/r2.2-preview-ocr'" in matrix["exclude"]
     assert '"arch":"arm64"' in matrix["exclude"]
+    assert "github.event.pull_request.head.ref == 'feature/r22-enhanced-preview'" in matrix["exclude"]
     assert "github.event_name != 'pull_request'" in docker["jobs"]["cuda"]["if"]
     assert "github.event.pull_request.head.ref != 'feature/r2.2-preview-ocr'" in docker["jobs"]["cuda"]["if"]
+    assert "github.event.pull_request.head.ref != 'feature/r22-enhanced-preview'" in docker["jobs"]["cuda"]["if"]

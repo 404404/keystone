@@ -69,7 +69,8 @@ export function useProfileOperations(authenticated: boolean, expireSession: () =
         let next: Operation
         try {
           const response = await fetch(`api/analysis/profile/operations/${op.id}`, {
-            cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+            cache: "no-store", headers: { "X-Keystone-Read": "1" },
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
           })
           if (response.status === 401) {
             next = { ...op, status: "unconfirmed", reason: "session" }

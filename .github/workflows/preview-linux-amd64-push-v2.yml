@@ -14,6 +14,7 @@ on:
       - codex/r2-upstream-integration
       - codex/r2-1-inference-policy
       - feature/r2.2-preview-ocr
+      - develop
 
 permissions:
   contents: read
@@ -24,6 +25,7 @@ concurrency:
 
 jobs:
   preview-qualification:
+    if: ${{ github.ref_name != 'develop' || github.repository == '404404/keystone' }}
     uses: ./.github/workflows/preview-linux-amd64.yml
     with:
       source_sha: ${{ github.sha }}

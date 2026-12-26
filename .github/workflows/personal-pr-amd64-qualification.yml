@@ -1,0 +1,99 @@
+name: Personal PR Linux AMD64 Qualification
+
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: personal-pr-amd64-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  qualification:
+    if: >-
+      github.repository == '404404/keystone' &&
+      github.event.pull_request.head.repo.full_name == '404404/keystone' &&
+      github.event.pull_request.head.ref == 'feature/r22-enhanced-preview'
+    uses: ./.github/workflows/preview-linux-amd64.yml
+    with:
+      source_sha: ${{ github.event.pull_request.head.sha }}
+    permissions:
+      contents: read
+
+  aio-variants:
+    if: >-
+      github.repository == '404404/keystone' &&
+      github.event.pull_request.head.repo.full_name == '404404/keystone' &&
+      github.event.pull_request.head.ref == 'feature/r22-enhanced-preview'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [cpu, intel]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify candidate revision
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build local image without publishing
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          docker buildx build --pull --load --platform linux/amd64 --target "$VARIANT" \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --tag "keystone-qualification:$VARIANT-$SOURCE_SHA" --file docker/Dockerfile.aio .
+      - name: Verify image identity and isolated runtime
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          image="keystone-qualification:$VARIANT-$SOURCE_SHA"
+          test "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
+          test "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$SOURCE_SHA"
+          bash scripts/qualify_r21_image.sh "$image" "$VARIANT"
+          docker run --rm --network none --entrypoint ffmpeg "$image" -hide_banner -version
+          docker run --rm --network none --entrypoint ffprobe "$image" -hide_banner -version
+          if [[ "$VARIANT" == intel ]]; then
+            docker run --rm --network none --entrypoint sh "$image" -ec \
+              'dpkg-query -W intel-media-va-driver intel-opencl-icd libze-intel-gpu1; ffmpeg -hide_banner -hwaccels | grep -Fxq vaapi; python -c "import openvino, onnxruntime; print(openvino.__version__, onnxruntime.__version__)"'
+          fi
+      - name: Verify real package CPU inference with pinned model
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          # Only this isolated process downloads the repository-pinned, SHA-256 checked model.
+          docker run --rm -i --entrypoint python "keystone-qualification:$VARIANT-$SOURCE_SHA" \
+            - "$VARIANT" < scripts/qualify_package_cpu.py
+      - name: Verify actual RTSP switching and restart recovery
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          image="keystone-qualification:$VARIANT-$SOURCE_SHA"
+          output=$(docker run --rm --network none --entrypoint python "$image" /app/scripts/rtsp_safety_smoke.py)
+          printf '%s\n' "$output"
+          grep -Fxq 'RTSP_SAFETY_REGRESSION_OK' <<< "$output"
+          for pair in H264_H264 H264_HEVC HEVC_H264 HEVC_HEVC; do
+            grep -Fxq "RTSP_${pair}_SWITCH_CYCLES_OK" <<< "$output"
+          done
+          bash scripts/qualify_profile_restart.sh "$image"

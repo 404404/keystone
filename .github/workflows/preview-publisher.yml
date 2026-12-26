@@ -48,6 +48,7 @@ jobs:
             codex/r2-upstream-integration
             codex/r2-1-inference-policy
             feature/r2.2-preview-ocr
+            develop
           EXPECTED_REPOSITORY: 404404/keystone
         run: |
           set -euo pipefail
@@ -126,7 +127,7 @@ jobs:
               --jobs "$evidence/ci-jobs.json" --required-job "$job" --run-id "$ci_run_id" --source-sha "$source_sha"
           done
 
-          if [[ "$selected_branch" == feature/r2.2-preview-ocr ]]; then
+          if [[ "$selected_branch" == feature/r2.2-preview-ocr || "$selected_branch" == develop ]]; then
             for job in 'docker-amd64'; do
               python scripts/verify_preview_qualification.py require-job \
                 --jobs "$evidence/ci-jobs.json" --required-job "$job" --run-id "$ci_run_id" --source-sha "$source_sha"
@@ -248,7 +249,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           IMMUTABLE_TAG: sha-${{ needs.validate-release-ref.outputs.source_sha }}
-          R2_PREVIEW_TAG: ${{ (needs.validate-release-ref.outputs.qualified_branch == 'codex/r2-upstream-integration' || needs.validate-release-ref.outputs.qualified_branch == 'codex/r2-1-inference-policy' || needs.validate-release-ref.outputs.qualified_branch == 'feature/r2.2-preview-ocr') && format('preview-{0}', needs.validate-release-ref.outputs.source_sha) || '' }}
+          R2_PREVIEW_TAG: ${{ (needs.validate-release-ref.outputs.qualified_branch == 'codex/r2-upstream-integration' || needs.validate-release-ref.outputs.qualified_branch == 'codex/r2-1-inference-policy' || needs.validate-release-ref.outputs.qualified_branch == 'feature/r2.2-preview-ocr' || needs.validate-release-ref.outputs.qualified_branch == 'develop') && format('preview-{0}', needs.validate-release-ref.outputs.source_sha) || '' }}
         run: |
           set -euo pipefail
           python - <<'PY'
@@ -316,7 +317,7 @@ jobs:
         run: |
           set -euo pipefail
           provenance_args=()
-          if [[ "$QUALIFIED_BRANCH" == feature/r2.2-preview-ocr ]]; then
+          if [[ "$QUALIFIED_BRANCH" == feature/r2.2-preview-ocr || "$QUALIFIED_BRANCH" == develop ]]; then
             provenance_args=(--provenance=mode=min)
           fi
           docker buildx build --pull --platform linux/amd64 --target cpu "${provenance_args[@]}" \
@@ -369,7 +370,7 @@ jobs:
           PY
 
       - name: Verify the personal Preview SLSA provenance manifest
-        if: needs.validate-release-ref.outputs.qualified_branch == 'feature/r2.2-preview-ocr'
+        if: needs.validate-release-ref.outputs.qualified_branch == 'feature/r2.2-preview-ocr' || needs.validate-release-ref.outputs.qualified_branch == 'develop'
         env:
           INDEX_DIGEST: ${{ steps.manifest.outputs.index_digest }}
           PLATFORM_DIGEST: ${{ steps.manifest.outputs.platform_digest }}
@@ -467,7 +468,7 @@ jobs:
           target_tag=preview
           if [[ "$QUALIFIED_BRANCH" == codex/r2-upstream-integration ]]; then
             target_tag="preview-$SOURCE_SHA"
-          elif [[ "$QUALIFIED_BRANCH" == codex/r2-1-inference-policy || "$QUALIFIED_BRANCH" == feature/r2.2-preview-ocr ]]; then
+          elif [[ "$QUALIFIED_BRANCH" == codex/r2-1-inference-policy || "$QUALIFIED_BRANCH" == feature/r2.2-preview-ocr || "$QUALIFIED_BRANCH" == develop ]]; then
             target_tag="preview-$SOURCE_SHA"
           fi
           docker buildx imagetools create --tag "$IMAGE:$target_tag" "$IMAGE@$INDEX_DIGEST"
@@ -549,7 +550,7 @@ jobs:
 
   publish-r21-intel:
     needs: [validate-release-ref, publish]
-    if: ${{ needs.validate-release-ref.outputs.qualified_branch == 'codex/r2-1-inference-policy' }}
+    if: ${{ needs.validate-release-ref.outputs.qualified_branch == 'codex/r2-1-inference-policy' || needs.validate-release-ref.outputs.qualified_branch == 'develop' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -559,6 +560,7 @@ jobs:
       SOURCE_SHA: ${{ needs.validate-release-ref.outputs.source_sha }}
       IMAGE: ghcr.io/404404/keystone
       GH_TOKEN: ${{ github.token }}
+      QUALIFIED_BRANCH: ${{ needs.validate-release-ref.outputs.qualified_branch }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -582,7 +584,9 @@ jobs:
         id: build
         run: |
           set -euo pipefail
-          docker buildx build --pull --platform linux/amd64 --target intel --provenance=false \
+          provenance=false
+          if [[ "$QUALIFIED_BRANCH" == develop ]]; then provenance=mode=min; fi
+          docker buildx build --pull --platform linux/amd64 --target intel --provenance="$provenance" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$SOURCE_SHA" \
             --label "org.opencontainers.image.version=preview-$SOURCE_SHA-intel" \
@@ -591,6 +595,19 @@ jobs:
           digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/intel-build.json")
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Verify Intel Preview provenance for develop
+        if: ${{ needs.validate-release-ref.outputs.qualified_branch == 'develop' }}
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" > "$RUNNER_TEMP/intel-index.json"
+          platform=$(jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")] | if length == 1 then .[0].digest else error("expected one platform") end' "$RUNNER_TEMP/intel-index.json")
+          attestation=$(python scripts/verify_preview_qualification.py attestation-digest --index "$RUNNER_TEMP/intel-index.json" --platform-digest "$platform")
+          docker buildx imagetools inspect --raw "$IMAGE@$attestation" > "$RUNNER_TEMP/intel-attestation.json"
+          python scripts/verify_preview_qualification.py verify-attestation --manifest "$RUNNER_TEMP/intel-attestation.json" --digest "$attestation"
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{json .Provenance.SLSA}}' | jq -e 'type == "object" and ((.buildType // .buildDefinition.buildType // "") | contains("buildkit"))' >/dev/null
 
       - name: Verify Intel image and runtime
         env:
@@ -607,9 +624,20 @@ jobs:
           docker cp "$name:/app/src/keystone/ui/index.html" "$RUNNER_TEMP/intel-index.html"
           cmp src/keystone/ui/index.html "$RUNNER_TEMP/intel-index.html"
           docker rm -v "$name" >/dev/null
+          if [[ "$QUALIFIED_BRANCH" == develop ]]; then
+            docker run --rm -i --network none --entrypoint python "$ref" - <<'PY_AIO'
+          from keystone.aio_qualification import verify_aio_image
+          print(verify_aio_image())
+          print("AIO_IMAGE_QUALIFICATION_OK")
+          PY_AIO
+          fi
           bash scripts/qualify_r21_image.sh "$ref" intel
           rtsp=$(docker run --rm --network none --entrypoint python "$ref" /app/scripts/rtsp_safety_smoke.py)
           grep -Fxq 'RTSP_SAFETY_REGRESSION_OK' <<<"$rtsp"
+          if [[ "$QUALIFIED_BRANCH" == develop ]]; then
+            grep -Fq 'RTSP_H264_PROFILE_ACTIVATION_OK ' <<<"$rtsp"
+            grep -Fq 'RTSP_HEVC_PROFILE_ACTIVATION_OK ' <<<"$rtsp"
+          fi
           for pair in H264_H264 H264_HEVC HEVC_H264 HEVC_HEVC; do
             grep -Fxq "RTSP_${pair}_SWITCH_CYCLES_OK" <<<"$rtsp"
           done

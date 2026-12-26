@@ -357,6 +357,9 @@ export function SiteHeader({
   theme,
   setTheme,
   managementConfigured,
+  managementMode,
+  httpManagement,
+  onTrustedLogin,
   managementAuthenticated,
   managementError,
   onLogin,
@@ -374,6 +377,9 @@ export function SiteHeader({
   theme: ThemePreference
   setTheme: (p: ThemePreference) => void
   managementConfigured: boolean
+  managementMode: "password" | "trusted_lan" | "readonly"
+  httpManagement: boolean
+  onTrustedLogin: () => Promise<void>
   managementAuthenticated: boolean
   managementError: string
   onLogin: (password: string) => Promise<void>
@@ -382,7 +388,8 @@ export function SiteHeader({
 }) {
   const { t } = useI18n()
   const [loginOpen, setLoginOpen] = useState(false)
-  const managementLabel = managementAuthenticated ? t("Management session") : t("Login")
+  const managementLabel = managementMode === "trusted_lan" && managementAuthenticated ? t("Trusted LAN")
+    : managementAuthenticated ? t("Management session") : managementMode === "password" ? t("Password Protected") : t("Read Only")
   return (
     <header className="sticky top-0 z-40 border-b bg-background/85 backdrop-blur-md backdrop-saturate-150">
       <div className="mx-auto flex h-14 max-w-[1200px] items-center gap-2 px-3 sm:gap-3 sm:px-6">
@@ -411,7 +418,7 @@ export function SiteHeader({
           <Button
             variant={managementAuthenticated ? "outline" : "default"}
             size="sm"
-            disabled={!managementConfigured}
+            disabled={!managementConfigured && managementMode !== "readonly"}
             aria-label={managementLabel}
             title={managementLabel}
             onClick={() => setLoginOpen(true)}
@@ -426,6 +433,9 @@ export function SiteHeader({
         open={loginOpen}
         onOpenChange={setLoginOpen}
         configured={managementConfigured}
+        mode={managementMode}
+        httpManagement={httpManagement}
+        onTrustedLogin={onTrustedLogin}
         authenticated={managementAuthenticated}
         onLogin={onLogin}
         onLogout={onLogout}

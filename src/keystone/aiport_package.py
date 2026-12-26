@@ -24,6 +24,7 @@ import asyncio
 import hashlib
 import logging
 import math
+import time
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -37,7 +38,13 @@ from PIL import Image
 from .aiport_detector import Detection, _iou_norm, _nms
 from .brand import USER_AGENT
 from .embedder import Embedder, OllamaTextEmbedder
-from .ort_runtime import guard_session, session_provider_label
+from .ort_runtime import (
+    create_onnx_session,
+    forces_cpu,
+    guard_session,
+    outputs_are_finite,
+    session_provider_label,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -357,6 +364,7 @@ class DFinePackageDetector:
         positive_prompts: Sequence[str] = PACKAGE_POSITIVE_PROMPTS,
         negative_prompts: Sequence[str] = PACKAGE_NEGATIVE_PROMPTS,
         session_factory: Callable[[Path], Any] | None = None,
+        acceleration: Any = None,
     ) -> None:
         self.model_dir = Path(model_dir)
         self.quantization = normalize_package_quantization(quantization)
@@ -371,6 +379,7 @@ class DFinePackageDetector:
         self.positive_prompts = tuple(positive_prompts)
         self.negative_prompts = tuple(negative_prompts)
         self._session_factory = session_factory
+        self.acceleration = acceleration
 
         self._session: Any = None
         self._load_state = "unloaded"
@@ -388,6 +397,8 @@ class DFinePackageDetector:
         self.clip_accepted = 0
         self.clip_rejected = 0
         self.clip_skipped = 0
+        self.clip_attempts = 0
+        self.clip_last_ms: float | None = None
 
     @property
     def model_path(self) -> Path:
@@ -421,6 +432,17 @@ class DFinePackageDetector:
     def _create_session(self, path: Path) -> Any:
         if self._session_factory is not None:
             return self._session_factory(path)
+        # Preserve the historical CPU default. Explicit OpenVINO selection and
+        # the existing per-model CPU overrides govern the optional provider.
+        if (getattr(self.acceleration, "provider", "") == "openvino"
+                and not forces_cpu(self.acceleration, "aiport:package")):
+            session, _ = create_onnx_session(
+                path, threads=self.threads, acceleration=self.acceleration,
+                label="aiport:package", basic_optimization=True, openvino_require_finite=True,
+                openvino_retry_errors=True,
+                input_shapes={"pixel_values": [1, 3, DFINE_INPUT_SIZE, DFINE_INPUT_SIZE]},
+            )
+            return session
         import onnxruntime as ort
 
         opts = ort.SessionOptions()
@@ -492,6 +514,8 @@ class DFinePackageDetector:
         if self._input_fp16:
             blob = blob.astype(np.float16)
         logits, pred_boxes = self._session.run(["logits", "pred_boxes"], {self._input_name: blob})
+        if not outputs_are_finite([logits, pred_boxes]):
+            raise RuntimeError("D-FINE produced non-finite output")
         return decode_dfine_packages(
             logits,
             pred_boxes,
@@ -534,6 +558,8 @@ class DFinePackageDetector:
             return [d for d in candidates if d.confidence >= self.strict_threshold]
 
         assert self.embedder is not None
+        self.clip_attempts += len(candidates)
+        started = time.monotonic()
         try:
             pos_vecs, neg_vecs = await self._ensure_prompt_embeddings()
             regions = [pad_box_norm(d.box_norm, CLIP_CROP_MARGIN) for d in candidates]
@@ -551,6 +577,8 @@ class DFinePackageDetector:
                 self.strict_threshold,
             )
             return [d for d in candidates if d.confidence >= self.strict_threshold]
+        finally:
+            self.clip_last_ms = round((time.monotonic() - started) * 1000, 2)
 
         if len(crop_vecs) != len(candidates):
             self.clip_skipped += len(candidates)
@@ -605,8 +633,14 @@ class DFinePackageDetector:
             "ready": self.ready,
             "state": "ready" if self.ready else self._load_state,
             "provider": session_provider_label(self._session) if self._session is not None else None,
+            "requestedProvider": getattr(self._session, "requested_provider", None),
+            "fallbackReason": getattr(self._session, "fallback_reason", None),
             "clipVerify": self.clip_verify,
             "clipAvailable": self.clip_available(),
+            "clipAttempts": self.clip_attempts,
+            "clipLastMs": self.clip_last_ms,
+            "clipProvider": getattr(self.embedder, "active_provider", None) if self.clip_available() else None,
+            "clipQuantization": getattr(self.embedder, "quantization", None),
             "scansRun": self.scans_run,
             "packagesVerified": self.packages_verified,
             "clipAccepted": self.clip_accepted,

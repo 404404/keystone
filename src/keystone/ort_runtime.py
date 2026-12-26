@@ -323,10 +323,12 @@ class GuardedSession:
         requested_provider: str = "",
         fallback_reason: str | None = None,
         openvino_require_finite: bool = False,
+        openvino_retry_errors: bool = False,
         accelerated_factory: Callable[[], Any] | None = None,
     ) -> None:
         self._backend = (session, cpu_fallback)
         self._openvino_require_finite = openvino_require_finite
+        self._openvino_retry_errors = openvino_retry_errors
         # Rebuilds the accelerated session after an inference fallback (CUDA and
         # MIGraphX only). It raises unless the new session activates ``provider``.
         self._gpu_provider = provider
@@ -369,6 +371,15 @@ class GuardedSession:
             else:
                 try:
                     out = session.run(*args, **kwargs)
+                except Exception as exc:
+                    if (not self._openvino_retry_errors or cpu_fallback is None
+                            or not provider.startswith(OPENVINO_EP)):
+                        raise
+                    error = f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
+                    GPU_WATCHDOG.report(self.label, provider, error)
+                    cpu = self._switch_to_cpu(session, error)
+                    provider = CPU_EP
+                    out = cpu.run(*args, **kwargs)
                 finally:
                     # ORT can replace OpenVINO with its own CPU session during run().
                     if provider.startswith(OPENVINO_EP) and _session_dropped_openvino(session):
@@ -997,7 +1008,10 @@ class _OpenVinoGpuSession:
     parallel. Callers run sessions from several threads, so each thread gets its own infer request.
     """
 
-    def __init__(self, path: str, device: str, *, cache_dir: str, precision: str, large_allocations: bool) -> None:
+    def __init__(
+        self, path: str, device: str, *, cache_dir: str, precision: str, large_allocations: bool,
+        input_shapes: dict[str, list[int]] | None = None,
+    ) -> None:
         import openvino as ov
 
         config: dict[str, str] = {}
@@ -1009,7 +1023,12 @@ class _OpenVinoGpuSession:
             config["INFERENCE_PRECISION_HINT"] = {"FP16": "f16", "FP32": "f32"}[precision]
         if large_allocations:
             config["GPU_ENABLE_LARGE_ALLOCATIONS"] = "YES"
-        self._compiled = ov.Core().compile_model(path, device, config)
+        core = ov.Core()
+        model = path
+        if input_shapes:
+            model = core.read_model(path)
+            model.reshape(input_shapes)
+        self._compiled = core.compile_model(model, device, config)
         self._inputs = [self._node_arg(port) for port in self._compiled.inputs]
         self._outputs = [self._node_arg(port) for port in self._compiled.outputs]
         self._output_index = {
@@ -1058,11 +1077,13 @@ def _onnx_gpu_through_openvino_package(acceleration: AccelerationConfig | None, 
 
 def _cached_session(
     ort: Any, path: Path, threads: int, cache_dir: Path | None, *, allow_spinning: bool = True,
-    **providers: Any,
+    basic_optimization: bool = False, **providers: Any,
 ) -> Any:
     """Keep optimized graphs specific to the source model, runtime, CPU and execution provider."""
     def load(source: Path, output: Path | None = None) -> Any:
         opts = _make_session_options(ort, threads, allow_spinning=allow_spinning)
+        if basic_optimization:
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
         if output:
             opts.optimized_model_filepath = str(output)
         return ort.InferenceSession(str(source), opts, **providers)
@@ -1071,7 +1092,7 @@ def _cached_session(
         return load(path)
     try:
         stat = path.stat()
-        key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, platform.machine(), _cpu_isa(), providers)
+        key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, platform.machine(), _cpu_isa(), basic_optimization, providers)
         suffix = hashlib.sha256(repr(key).encode()).hexdigest()[:16]
         graph = cache_dir / f"{path.stem}-{ort.__version__}-{suffix}.onnx"
         if graph.is_file():
@@ -1109,10 +1130,13 @@ def create_onnx_session(
     allow_cuda: bool = False,
     allow_migraphx: bool = False,
     openvino_require_finite: bool = False,
+    openvino_retry_errors: bool = False,
     label: str = "",
     verify: Callable[[], None] | None = None,
     graph_cache_dir: Path | None = None,
     allow_spinning: bool = True,
+    basic_optimization: bool = False,
+    input_shapes: dict[str, list[int]] | None = None,
 ) -> tuple[GuardedSession, str]:
     """Return a guarded ONNX session and its initial provider label.
 
@@ -1156,7 +1180,8 @@ def create_onnx_session(
 
     def create_cpu() -> Any:
         return _cached_session(
-            ort, Path(model_path), n_threads, graph_cache_dir, allow_spinning=allow_spinning, providers=[CPU_EP]
+            ort, Path(model_path), n_threads, graph_cache_dir, allow_spinning=allow_spinning,
+            basic_optimization=basic_optimization, providers=[CPU_EP]
         )
 
     def try_accelerated(
@@ -1173,7 +1198,7 @@ def create_onnx_session(
             def create(*, retry: bool = False) -> tuple[Any, str]:
                 session = _cached_session(
                     ort, Path(model_path), n_threads, graph_cache_dir, allow_spinning=allow_spinning,
-                    providers=[ep, CPU_EP],
+                    basic_optimization=basic_optimization, providers=[ep, CPU_EP],
                     provider_options=[options(), {}],
                 )
                 active = session_provider_label(session)
@@ -1257,7 +1282,7 @@ def create_onnx_session(
             try:
                 session = _OpenVinoGpuSession(
                     path_str, resolved_device, cache_dir=cache_dir, precision=precision,
-                    large_allocations=large_allocations,
+                    large_allocations=large_allocations, input_shapes=input_shapes,
                 )
             except Exception as exc:
                 if large_allocations and _is_load_config_rejection(exc):
@@ -1273,6 +1298,7 @@ def create_onnx_session(
                 session, label=tag, provider=active, requested_provider=requested_provider,
                 fallback_reason=fallback_reason, cpu_fallback=create_cpu if openvino_require_finite else None,
                 openvino_require_finite=openvino_require_finite,
+                openvino_retry_errors=openvino_retry_errors,
             ), active
         LOG.warning("%s for %s (device=%s): %s Using CPU.", OPENVINO_EP, tag, resolved_device, fallback_reason)
         return GuardedSession(
@@ -1298,7 +1324,7 @@ def create_onnx_session(
             try:
                 sess = _cached_session(
                     ort, Path(model_path), n_threads, graph_cache_dir, allow_spinning=allow_spinning,
-                    providers=[OPENVINO_EP, CPU_EP],
+                    basic_optimization=basic_optimization, providers=[OPENVINO_EP, CPU_EP],
                     provider_options=[options, {}],
                 )
             except Exception as exc:
@@ -1331,6 +1357,7 @@ def create_onnx_session(
                 sess, label=tag, provider=active, requested_provider=requested_provider,
                 fallback_reason=fallback_reason, cpu_fallback=create_cpu if require_finite else None,
                 openvino_require_finite=require_finite,
+                openvino_retry_errors=openvino_retry_errors,
             )
             LOG.debug(
                 "Created ONNX session for %s using %s (threads=%d, cache=%s)",

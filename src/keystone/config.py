@@ -503,6 +503,10 @@ class WebConfig:
     allowed_clients: list[str] = field(default_factory=list)  # Empty allows any client
     management_password: str = field(default="", repr=False)  # Configure via secret environment variable
     management_trusted_proxies: list[str] = field(default_factory=list)
+    management_auth_mode: str = "password"
+    management_trusted_clients: list[str] = field(default_factory=list)
+    management_allowed_hosts: list[str] = field(default_factory=list)
+    management_allow_http: bool = False
     external_origin: str = ""
 
 
@@ -650,6 +654,7 @@ class AiPortConfig:
     package_auto_download: bool = True
     package_confidence_threshold: float = 0.45
     package_clip_verify: bool = True
+    local_clip_enabled: bool = False  # Explicit AI Port-only CLIP; does not enable AI Key.
     package_clip_min_margin: float = 0.02
     package_scan_interval_seconds: float = 2.0
     package_threads: int = 2
@@ -793,6 +798,16 @@ class Config:
         """Validate dashboard origin and normalize trusted peers."""
         if self.web.management_password and len(self.web.management_password) < 16:
             raise ValueError("web.management_password must contain at least 16 characters")
+        from .management_lan import normalize_management_hosts, normalize_management_networks
+
+        if self.web.management_auth_mode not in {"password", "trusted_lan"}:
+            raise ValueError("web.management_auth_mode must be password or trusted_lan")
+        if isinstance(self.web.management_allow_http, str):
+            self.web.management_allow_http = _as_bool(self.web.management_allow_http)
+        if not isinstance(self.web.management_allow_http, bool):
+            raise ValueError("web.management_allow_http must be a boolean")
+        self.web.management_trusted_clients = normalize_management_networks(self.web.management_trusted_clients)
+        self.web.management_allowed_hosts = normalize_management_hosts(self.web.management_allowed_hosts)
         origin = self.web.external_origin
         if origin != "":
             try:
@@ -912,6 +927,8 @@ class Config:
 
         emb = self.embeddings
         emb.backend = str(emb.backend or "clip").strip().lower()
+        if self.aiport.local_clip_enabled and emb.backend != "clip":
+            raise ValueError("aiport.local_clip_enabled requires embeddings.backend=clip")
         emb.model = normalize_clip_model(emb.model, backend=emb.backend)
         emb.quantization = normalize_quantization(emb.quantization, model=emb.model)
         default_repo = CLIP_MODEL_SOURCES[emb.model][0]
@@ -1090,6 +1107,10 @@ class Config:
             ap.motion_crop_clip_animals = _as_bool(ap.motion_crop_clip_animals)
         if not isinstance(ap.motion_crop_clip_animals, bool):
             raise ValueError("aiport.motion_crop_clip_animals must be a boolean")
+        if isinstance(ap.local_clip_enabled, str):
+            ap.local_clip_enabled = _as_bool(ap.local_clip_enabled)
+        if not isinstance(ap.local_clip_enabled, bool):
+            raise ValueError("aiport.local_clip_enabled must be a boolean")
         if isinstance(ap.animal_clip_verify, str):
             ap.animal_clip_verify = _as_bool(ap.animal_clip_verify)
         if not isinstance(ap.animal_clip_verify, bool):
@@ -1651,6 +1672,7 @@ def load_config(
         ("AIPORT_PACKAGE_AUTO_DOWNLOAD", cfg.aiport, "package_auto_download", _as_bool),
         ("AIPORT_PACKAGE_CONFIDENCE_THRESHOLD", cfg.aiport, "package_confidence_threshold", float),
         ("AIPORT_PACKAGE_CLIP_VERIFY", cfg.aiport, "package_clip_verify", _as_bool),
+        ("AIPORT_LOCAL_CLIP_ENABLED", cfg.aiport, "local_clip_enabled", _as_bool),
         ("AIPORT_PACKAGE_CLIP_MIN_MARGIN", cfg.aiport, "package_clip_min_margin", float),
         ("AIPORT_PACKAGE_SCAN_INTERVAL_SECONDS", cfg.aiport, "package_scan_interval_seconds", float),
         ("AIPORT_PACKAGE_THREADS", cfg.aiport, "package_threads", int),
@@ -1816,6 +1838,10 @@ def load_config(
         ("WEB_PORT", cfg.web, "port", int),
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
         ("WEB_MANAGEMENT_PASSWORD", cfg.web, "management_password", str),
+        ("WEB_MANAGEMENT_AUTH_MODE", cfg.web, "management_auth_mode", str),
+        ("WEB_MANAGEMENT_TRUSTED_CLIENTS", cfg.web, "management_trusted_clients", str),
+        ("WEB_MANAGEMENT_ALLOWED_HOSTS", cfg.web, "management_allowed_hosts", str),
+        ("WEB_MANAGEMENT_ALLOW_HTTP", cfg.web, "management_allow_http", _as_bool),
         ("WEB_MANAGEMENT_TRUSTED_PROXIES", cfg.web, "management_trusted_proxies", str),
         ("WEB_EXTERNAL_ORIGIN", cfg.web, "external_origin", str),
     ]

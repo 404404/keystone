@@ -86,6 +86,10 @@ The local status dashboard, `/api/status` and Prometheus `/metrics`. See [Dashbo
 | `port` | `8088` | `KEYSTONE_WEB_PORT` | Dashboard port |
 | `external_origin` | `""` | `KEYSTONE_WEB_EXTERNAL_ORIGIN` | If a proxy terminates TLS, set the exact browser origin for Animals edits, e.g. `https://dashboard.example:8443`. Omit paths, trailing slashes and the default port. Empty uses the request scheme and host. Keystone ignores forwarded headers. |
 | `allowed_clients` | `[]` | `KEYSTONE_WEB_ALLOWED_CLIENTS` | Optional IPs/CIDRs allowed to open the dashboard; other clients get `403` everywhere except `/healthz`. Empty allows any client. Keystone checks the connecting address, so behind a reverse proxy list the proxy and restrict browsers at the proxy. Comma-separated in the variable. |
+| `management_auth_mode` | `password` | `KEYSTONE_WEB_MANAGEMENT_AUTH_MODE` | Set `trusted_lan` to allow explicitly trusted direct clients to establish a management session without entering a password. The password remains configured for switching back. |
+| `management_trusted_clients` | `[]` | `KEYSTONE_WEB_MANAGEMENT_TRUSTED_CLIENTS` | Separate private IPs or CIDRs for management. Clients must also satisfy `allowed_clients` when it is set. An empty management list denies trusted access. |
+| `management_allowed_hosts` | `[]` | `KEYSTONE_WEB_MANAGEMENT_ALLOWED_HOSTS` | Exact dashboard host authorities, including non-default ports, for trusted management. Empty denies access. |
+| `management_allow_http` | `false` | `KEYSTONE_WEB_MANAGEMENT_ALLOW_HTTP` | Explicitly permits direct HTTP in trusted LAN mode. HTTP exposes session traffic to the network; use a protected network or HTTPS. Forwarded requests cannot establish trusted LAN access. |
 
 ## cameras [#cameras]
 
