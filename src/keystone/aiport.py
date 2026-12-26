@@ -4573,7 +4573,8 @@ class AiPortService:
             retry_task.cancel()
             await join_cancelled_task(retry_task)
         await self._stop_substream_relay(cam, force=True)
-        await asyncio.gather(*tuple(cam.relay_release_tasks.values()), return_exceptions=True)
+        await asyncio.gather(*(asyncio.shield(task) for task in tuple(cam.relay_release_tasks.values())),
+                             return_exceptions=True)
         if cam.relay is not None:
             await cam.relay.stop()
             cam.relay = None

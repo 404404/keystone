@@ -55,3 +55,31 @@ async def test_failed_replacement_probe_keeps_preview_on_recording(tmp_path, mon
     finally:
         await svc._stop_camera_pipelines(cam)
         await old.stop()
+
+
+async def test_cancelled_teardown_does_not_cancel_shared_relay_stop(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    svc, cam = _analyzer_camera(tmp_path)
+    entered, release, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def stop():
+        entered.set()
+        await release.wait()
+        completed.set()
+
+    relay = SimpleNamespace(stopped=False, stop=stop)
+    owner = asyncio.create_task(svc._release_substream_relay(cam, relay))
+    await entered.wait()
+    monkeypatch.setattr(svc, "_stop_substream_relay", AsyncMock())
+    teardown = asyncio.create_task(svc._stop_camera_pipelines(cam))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    teardown.cancel()
+    await asyncio.gather(teardown, return_exceptions=True)
+    release.set()
+    await owner
+    assert completed.is_set()
+    assert not cam.relay_release_tasks
