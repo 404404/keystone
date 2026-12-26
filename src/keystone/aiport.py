@@ -290,6 +290,8 @@ class PairedCameraState:
     analysis_fps: float | None = None
     analysis_dimensions: tuple[int, int] | None = None
     analysis_revision: int = 0
+    analysis_decoder_failure: tuple[FlvStreamRelay, int, int, str] | None = None
+    analysis_decoder_retry_delay: float = 5.0
     latest_frame_identity: _AnalysisFrameIdentity | None = None
     analyzer_task: asyncio.Task[None] | None = None
     motion_listener: asyncio.Task[None] | None = None
@@ -2729,6 +2731,8 @@ class AiPortService:
             return
         cam.analysis_fps = None
         cam.analysis_revision += 1
+        if active == "profile":
+            cam.analysis_decoder_failure = None
         cam.analysis_dimensions = dimensions or getattr(relay, "video_dimensions", None)
         cam.latest_frame, cam.latest_frame_at, cam.latest_frame_identity = b"", 0.0, None
         task, cam.analyzer_task = cam.analyzer_task, None
@@ -2737,6 +2741,14 @@ class AiPortService:
             await join_cancelled_task(task)
         if not cam.stopping_pipelines and not self._stopping:
             self._ensure_analyzer(cam)
+
+    @staticmethod
+    def _current_decoder_failure(cam: PairedCameraState, relay: FlvStreamRelay | None) -> str | None:
+        failure = cam.analysis_decoder_failure
+        if (failure is not None and relay is not None and failure[0] is relay
+                and failure[1] == relay.restarts and failure[2] == cam.analysis_revision):
+            return failure[3]
+        return None
 
     async def _manage_analysis_stream(self, cam: PairedCameraState) -> None:
         """Keep the configured source alive and retry without changing recording routing."""
@@ -2811,6 +2823,7 @@ class AiPortService:
                     delay = 5.0
                     rate_changes = 0
                     while (not cam.stopping_pipelines and not self._stopping and cam.relay
+                           and not self._current_decoder_failure(cam, relay)
                            and cam.relay.stream_established and relay is not None and relay.stream_established
                            and (not shared or cam.substream_relay is relay)
                            and (not _same_stream_target(selected.url, cam.stream_url) or cam.relay is relay)
@@ -2828,9 +2841,15 @@ class AiPortService:
                                     dimensions=(selected.width, selected.height),
                                 )
                                 rate_changes = 0
-                    fallback = cam.relay if cam.analysis_fallback == "main" and cam.relay and cam.relay.stream_established else None
+                    decoder_reason = self._current_decoder_failure(cam, relay)
+                    if decoder_reason:
+                        delay = cam.analysis_decoder_retry_delay
+                        cam.analysis_decoder_retry_delay = min(60.0, delay * 2)
+                    fallback = cam.relay if (cam.analysis_fallback == "main" and cam.relay
+                                             and cam.relay.fresh_video_clocks() is not None) else None
                     await self._set_analysis_source(
-                        cam, fallback, active="main" if fallback else None, reason="source unavailable",
+                        cam, fallback, active="main" if fallback else None,
+                        reason=decoder_reason or "source unavailable",
                     )
                 else:
                     reason = "source unavailable" if selected is not None else next(
@@ -4906,6 +4925,8 @@ class AiPortService:
         backoff = 1.0
         motion_gate = MotionGate(threshold=self.config.aiport.motion_threshold)
         zero_frame_failures = 0
+        decoder_failure_key = None
+        decoder_failures = 0
         midstream_hw_failures: deque[float] = deque()
         next_exit_warning_at = float("-inf")
         baseline_seeded = False
@@ -5664,7 +5685,7 @@ class AiPortService:
                 # overrun during this attempt, so a cached GOP alone never disables hardware.
                 source_ended = decoder_input is not None and decoder_input.source_ended
                 decoder_stalled = bool(
-                    hwaccel and frames_this_run == 0 and decoder_input is not None
+                    (hwaccel or independent) and frames_this_run == 0 and decoder_input is not None
                     and (decoder_input.overflowed or (network_timeout and decoder_input.live))
                 )
                 if frames_this_run:
@@ -5737,11 +5758,25 @@ class AiPortService:
                 # An upstream restart, or a decoder that fell behind after producing frames, ends
                 # this decoder's input. Neither implies a fault with hardware decode or the clock.
                 zero_frame_failures = 0
+                decoder_failure_key, decoder_failures = None, 0
                 if direct_overflowed or (decoder_input is not None and decoder_input.overflowed):
                     self._warn_analyzer_overflow(cam)
                 continue
             if park:
                 continue
+            # A connected relay can still feed a decoder that never produces a
+            # picture. Report only failures belonging to this live source.
+            if independent:
+                key = (id(source), source_generation, frame_identity.revision)
+                if frames_this_run:
+                    decoder_failure_key, decoder_failures = None, 0
+                    if frames_this_run >= 3:
+                        cam.analysis_decoder_retry_delay = 5.0
+                elif (not stale_frame and not sample_timing_failed and frame_identity.valid(cam)
+                      and cam.analysis_active == "profile"):
+                    if key != decoder_failure_key:
+                        decoder_failure_key, decoder_failures = key, 0
+                    decoder_failures += 1
             # A stream URL (including a camera name or credentials) is not diagnostic text.
             redacted = redact_stream_urls(failure, stream_url=cam.stream_url)
             diagnostic = re.sub(r"\w+://\S+", "", redacted).strip()
@@ -5835,6 +5870,7 @@ class AiPortService:
                     else:
                         reason = f"ffmpeg failure (rc={rc})"
                     cam.hwaccel_disabled = True
+                    decoder_failure_key, decoder_failures = None, 0
                     midstream_hw_failures.clear()
                     camera_clock_retry_at = 0.0
                     camera_clock_backoff = 1.0
@@ -5846,6 +5882,17 @@ class AiPortService:
                         f" ({excerpt})" if excerpt else "",
                     )
                     continue
+            if independent and decoder_failures >= 3 and decoder_failure_key == (
+                id(source), source_generation, cam.analysis_revision
+            ):
+                if hwaccel and not cam.hwaccel_disabled:
+                    cam.hwaccel_disabled = True
+                    decoder_failure_key, decoder_failures = None, 0
+                    continue  # Try software decoding before changing media source.
+                cam.analysis_decoder_failure = (
+                    source, source_generation, cam.analysis_revision, "analysis decoder produced no frames",
+                )
+                return  # The source manager owns fallback and the next retry.
             # rc is set only when stdout reaches EOF and FFmpeg exits without a read exception.
             if frames_this_run == 0 and rc not in (None, 0):
                 now = time.monotonic()

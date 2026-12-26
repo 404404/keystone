@@ -1,0 +1,132 @@
+"""Phase 17.1 fallback regressions."""
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+from test_aiport import _analyzer_camera
+
+from keystone import aiport
+
+
+async def test_sustained_zero_frame_decoder_notifies_manager(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.analysis_stream = "substream"
+    cam.analysis_active = "profile"
+    cam.analysis_dimensions = (640, 360)
+    cam.relay = SimpleNamespace(stream_established=True, restarts=1, fresh_video_clocks=lambda: (100_000, 42_000))
+    local = SimpleNamespace(closed=False, overflowed=False, source_ended=False, feed=AsyncMock(), close=Mock())
+    source = cam.analysis_relay = SimpleNamespace(
+        stream_established=True, restarts=1, observed_video_fps=5, video_dimensions=(640, 360),
+        subscribe_local=lambda: local,
+    )
+    svc.config.aiport.snapshot_max_width = 0
+    svc.config.aiport.motion_crops = 0
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    proc = SimpleNamespace(
+        stdin=SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), is_closing=lambda: False),
+        stdout=SimpleNamespace(read=AsyncMock(return_value=b"")), stderr=None, returncode=0,
+        wait=AsyncMock(return_value=0),
+    )
+    launches = 0
+    async def launch(*args, **kwargs):
+        nonlocal launches
+        launches += 1
+        if launches > 4:
+            svc._cameras.clear()
+        return proc
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(aiport, "terminate_process", AsyncMock())
+    real_sleep = asyncio.sleep
+    class FastAsyncio:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+        async def sleep(self, _seconds):
+            await real_sleep(0)
+    monkeypatch.setattr(aiport, "asyncio", FastAsyncio())
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), 3)
+    assert getattr(cam, "analysis_decoder_failure", None) is not None
+    assert cam.analysis_decoder_failure[0] is source
+
+
+async def test_zero_frame_software_overflow_is_a_decoder_failure(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.analysis_stream = "substream"
+    cam.analysis_active = "profile"
+    cam.analysis_dimensions = (640, 360)
+    cam.relay = SimpleNamespace(stream_established=True, restarts=1, fresh_video_clocks=lambda: (100_000, 42_000))
+    local = SimpleNamespace(closed=False, overflowed=True, source_ended=True, live=True,
+                            feed=AsyncMock(), close=Mock())
+    source = cam.analysis_relay = SimpleNamespace(
+        stream_established=True, restarts=1, observed_video_fps=5, video_dimensions=(640, 360),
+        subscribe_local=lambda: local,
+    )
+    svc.config.aiport.snapshot_max_width = 0
+    svc.config.aiport.motion_crops = 0
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    proc = SimpleNamespace(
+        stdin=SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), is_closing=lambda: False),
+        stdout=SimpleNamespace(read=AsyncMock(return_value=b"")), stderr=None, returncode=0,
+        wait=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    monkeypatch.setattr(aiport, "terminate_process", AsyncMock())
+    real_sleep = asyncio.sleep
+
+    class FastAsyncio:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        async def sleep(self, _seconds):
+            await real_sleep(0)
+
+    monkeypatch.setattr(aiport, "asyncio", FastAsyncio())
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), 3)
+    assert cam.analysis_decoder_failure[0] is source
+
+
+async def test_manager_applies_configured_fallback_and_recovers(tmp_path, monkeypatch):
+    import contextlib
+
+    for fallback in ("main", "retry"):
+        svc, cam = _analyzer_camera(tmp_path)
+        cam.analysis_stream, cam.analysis_fallback = "substream", fallback
+        cam.relay = SimpleNamespace(stream_established=True, restarts=1,
+                                    fresh_video_clocks=lambda: (100_000, 42_000))
+        source = cam.substream_relay = SimpleNamespace(
+            stream_established=True, restarts=1, observed_video_fps=5, video_dimensions=(640, 360),
+            rtsp_url="rtsp://192.0.2.1/sub", hold_probe=contextlib.nullcontext, stopped=False,
+            wait_until_ready=AsyncMock(return_value=True), active_channels={"video2"}, has_local_consumers=True,
+        )
+        selected = SimpleNamespace(url=source.rtsp_url, profile_token="sub", width=640, height=360)
+        monkeypatch.setattr(aiport, "discover_onvif_substream", AsyncMock(return_value=selected))
+        monkeypatch.setattr(svc, "_ensure_analyzer", Mock())
+        sleeping, resume, retrying = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        class ControlledAsyncio:
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
+
+            async def sleep(self, delay):
+                if delay == 1:
+                    sleeping.set()
+                    await resume.wait()
+                else:
+                    retrying.set()
+                    await asyncio.Event().wait()
+
+        monkeypatch.setattr(aiport, "asyncio", ControlledAsyncio())
+        manager = asyncio.create_task(svc._manage_analysis_stream(cam))
+        try:
+            await asyncio.wait_for(sleeping.wait(), 2)
+            assert cam.analysis_active == "profile"
+            cam.analysis_decoder_failure = (source, source.restarts, cam.analysis_revision, "decoder failed")
+            resume.set()
+            await asyncio.wait_for(retrying.wait(), 2)
+            assert cam.analysis_active == ("main" if fallback == "main" else None)
+            assert cam.analysis_reason == "decoder failed"
+            assert cam.analysis_relay is (cam.relay if fallback == "main" else None)
+        finally:
+            manager.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await manager
