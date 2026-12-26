@@ -5,6 +5,7 @@ import os
 import shutil
 import signal
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -71,3 +72,41 @@ async def test_flv_process_cleanup_drains_pipes(already_exited):
     assert proc.returncode is not None
     assert proc.stdout.at_eof() and proc.stderr.at_eof()
     assert proc._transport.is_closing()
+
+
+async def test_flv_cleanup_propagates_cancellation_after_reaping():
+    waiting = asyncio.Event()
+    transport = SimpleNamespace(closed=False)
+
+    def close():
+        transport.closed = True
+
+    transport.close = close
+
+    class Process:
+        stdout = None
+        returncode = None
+        _transport = transport
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            self.returncode = -9
+
+        async def wait(self):
+            waiting.set()
+            if self.returncode is None:
+                await asyncio.Event().wait()
+            return self.returncode
+
+    proc = Process()
+    stderr = asyncio.create_task(asyncio.sleep(0))
+    cleanup = asyncio.create_task(_finish_flv_process(proc, stderr))
+    await asyncio.wait_for(waiting.wait(), 2)
+    cleanup.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cleanup
+    assert proc.returncode == -9
+    assert transport.closed
+    assert stderr.done()

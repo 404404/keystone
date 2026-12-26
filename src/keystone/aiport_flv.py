@@ -149,6 +149,11 @@ async def _finish_flv_process(proc: asyncio.subprocess.Process, stderr_task: asy
             transport = getattr(proc, "_transport", None)
             if transport is not None:
                 transport.close()
+    # terminate_process reaps even when cancelled. Propagate that cancellation
+    # after closing the pipes so the relay cannot resume its reconnect loop.
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        raise asyncio.CancelledError
 
 
 def _abort_writer(writer: asyncio.StreamWriter) -> None:
@@ -2383,9 +2388,11 @@ class FlvStreamRelay:
         finally:
             if self.motion_video is not None:
                 self.motion_video.reset(int(time.monotonic() * 1000))
-            await _finish_flv_process(proc, stderr_task)
-            self._proc = None
-            await self._reset_all_sinks()
+            try:
+                await _finish_flv_process(proc, stderr_task)
+            finally:
+                self._proc = None
+                await self._reset_all_sinks()
 
     async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
         if proc.stderr is None:
