@@ -232,7 +232,7 @@ def _parse_system_utc(xml_text: str) -> str | None:
     return None
 
 
-def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
+def _parse_profiles(xml_text: str, *, include_incomplete: bool = False) -> list[OnvifProfile]:
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
@@ -254,7 +254,7 @@ def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
             ),
             None,
         )
-        if vec is None:
+        if vec is None and not include_incomplete:
             continue
 
         source_token = ""
@@ -291,7 +291,7 @@ def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
 
         encoding = ""
         width = height = fps = bitrate = 0
-        for item in vec.iter():
+        for item in vec.iter() if vec is not None else ():
             name = _local_name(item.tag)
             text = (item.text or "").strip()
             if not text:
@@ -319,7 +319,7 @@ def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
                 except ValueError:
                     pass
 
-        if encoding and width > 0 and height > 0:
+        if (encoding and width > 0 and height > 0) or include_incomplete:
             profiles.append(
                 OnvifProfile(
                     token=token,
@@ -799,7 +799,7 @@ async def _discover_on_port(
         except (OSError, aiohttp.ClientError, TimeoutError):
             continue
         if p_status == 200:
-            found = _parse_profiles(p_xml)
+            found = _parse_profiles(p_xml, include_incomplete=analysis_stream is not None)
             if found:
                 profiles = found
                 media_url = endpoint
@@ -906,6 +906,11 @@ async def _discover_on_port(
                     password=password, timeout=timeout, nonce_counts=nonce_counts,
                     wsse_created=wsse_created, uri_cache=uri_cache,
                 )
+                if not other_url and not _same_profile_source(profile, other):
+                    conflict = True
+                    if diagnostics is not None:
+                        diagnostics.append("profile source identity unverified")
+                    break
                 if other_url and _same_stream_target(sub_url, other_url) and not _same_profile_source(profile, other):
                     conflict = True
                     break
