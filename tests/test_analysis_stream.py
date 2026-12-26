@@ -156,7 +156,8 @@ def test_invalid_camera_config(tmp_path, field, value):
 
 def make_relay(url):
     return SimpleNamespace(
-        rtsp_url=url, stream_established=True, observed_video_fps=5.0,
+        rtsp_url=url, stream_established=True, observed_video_fps=5.0, restarts=0,
+        fresh_video_clocks=lambda: (100_000, 42_000),
         stopped=False, avc_incompatible=False, unavailable=False,
         video_dimensions=(640, 360), hold_probe=contextlib.nullcontext,
         wait_until_ready=AsyncMock(return_value=True), stop=AsyncMock(),

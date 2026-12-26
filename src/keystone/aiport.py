@@ -306,6 +306,7 @@ class PairedCameraState:
     motion_video: MotionVideoBuffer | None = None
     motion_not_before_ms: int | None = None
     basic_motion_events: int = 0
+    relay_release_tasks: dict[int, asyncio.Task[None]] = field(default_factory=dict)
     motion_delivery_tasks: set[asyncio.Task[bool]] = field(default_factory=set)
     motion_delivery_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     motion_shutdown_draining: bool = False
@@ -2861,8 +2862,8 @@ class AiPortService:
                         reason=decoder_reason or "source unavailable",
                     )
                     if (shared and relay is not None and relay is not cam.substream_relay
-                            and relay is not cam.analysis_probe_relay and not relay.stopped):
-                        await relay.stop()
+                            and relay is not cam.analysis_probe_relay):
+                        await self._release_substream_relay(cam, relay)
                     shared = False
                 else:
                     reason = "source unavailable" if selected is not None else next(
@@ -2874,8 +2875,8 @@ class AiPortService:
                     )
                 if owned is not None:
                     # A recovered preview may have taken ownership of this relay.
-                    if owned is not cam.substream_relay and not owned.stopped:
-                        await owned.stop()
+                    if owned is not cam.substream_relay:
+                        await self._release_substream_relay(cam, owned)
                     owned = None
                 if (cam.substream_relay is not None and not cam.substream_relay.active_channels
                         and not cam.substream_relay.has_local_consumers):
@@ -2885,11 +2886,11 @@ class AiPortService:
         finally:
             cam.analysis_relay = None
             cam.analysis_active = cam.analysis_profile = cam.analysis_fps = None
-            if owned is not None and owned is not cam.substream_relay and not owned.stopped:
-                await owned.stop()
+            if owned is not None and owned is not cam.substream_relay:
+                await self._release_substream_relay(cam, owned)
             if (shared and relay is not None and relay is not cam.substream_relay
-                    and relay is not cam.analysis_probe_relay and not relay.stopped):
-                await relay.stop()
+                    and relay is not cam.analysis_probe_relay):
+                await self._release_substream_relay(cam, relay)
 
     def _create_camera_relay(self, cam: PairedCameraState) -> FlvStreamRelay:
         def local_consumers_wanted() -> bool:
@@ -2953,6 +2954,25 @@ class AiPortService:
         relay_box.append(relay)
         return relay
 
+    async def _release_substream_relay(self, cam: PairedCameraState, relay: FlvStreamRelay) -> None:
+        """Join the single owner of a relay stop, including during concurrent recovery."""
+        key = id(relay)
+        task = cam.relay_release_tasks.get(key)
+        if task is None:
+            if relay.stopped:
+                return
+            task = asyncio.create_task(relay.stop())
+            cam.relay_release_tasks[key] = task
+
+            def finished(done: asyncio.Task[None]) -> None:
+                if cam.relay_release_tasks.get(key) is done:
+                    cam.relay_release_tasks.pop(key, None)
+                if not done.cancelled() and (error := done.exception()) is not None:
+                    LOG.warning("Could not stop analysis relay for %s (%s)", cam.device_id, type(error).__name__)
+
+            task.add_done_callback(finished)
+        await asyncio.shield(task)
+
     async def _stop_substream_relay(self, cam: PairedCameraState, *, force: bool = False) -> None:
         relay = cam.substream_relay
         if relay is not None and self._analysis_uses_relay(cam, relay) and not force:
@@ -2960,7 +2980,7 @@ class AiPortService:
         if relay is not None:
             cam.substream_relay = None
             cam.substream_bytes_sent += relay.bytes_sent
-            await relay.stop()
+            await self._release_substream_relay(cam, relay)
 
     @staticmethod
     def _analysis_uses_relay(cam: PairedCameraState, relay: FlvStreamRelay) -> bool:
@@ -2998,7 +3018,7 @@ class AiPortService:
         if cam.audio:
             relay.enable_audio()
         if old is not None:
-            await old.stop()
+            await self._release_substream_relay(cam, old)
         return relay
 
     def _schedule_substream_fallback(
@@ -3205,7 +3225,7 @@ class AiPortService:
                             else:
                                 await self._stop_substream_relay(cam, force=True)
                         elif not self._analysis_uses_relay(cam, probe_relay) and not probe_relay.stopped:
-                            await probe_relay.stop()
+                            await self._release_substream_relay(cam, probe_relay)
                         return False
 
                     if not ready or probe_relay.avc_incompatible or probe_relay.unavailable:
@@ -3260,7 +3280,7 @@ class AiPortService:
                     else:
                         await self._stop_substream_relay(cam)
                 elif not self._analysis_uses_relay(cam, probe_relay) and not probe_relay.stopped:
-                    await probe_relay.stop()
+                    await self._release_substream_relay(cam, probe_relay)
                 raise
 
     def _relay_vaapi_transcode(self) -> VaapiTranscode | None:
@@ -4553,6 +4573,7 @@ class AiPortService:
             retry_task.cancel()
             await join_cancelled_task(retry_task)
         await self._stop_substream_relay(cam, force=True)
+        await asyncio.gather(*tuple(cam.relay_release_tasks.values()), return_exceptions=True)
         if cam.relay is not None:
             await cam.relay.stop()
             cam.relay = None
