@@ -30,3 +30,32 @@ async def test_snapshot_rejects_cached_frame_after_relay_restart(tmp_path, monke
         upload.assert_not_awaited()
     finally:
         await svc._stop_camera_pipelines(cam)
+
+
+async def test_max_snapshot_rejects_analysis_replaced_during_decode(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.analysis_stream = "substream"
+    entered, release = asyncio.Event(), asyncio.Event()
+    cam.relay = svc._create_camera_relay(cam)
+    cam.relay._stream_established = True
+    monkeypatch.setattr(cam.relay, "snapshot_keyframe_flv", AsyncMock(return_value=b"keyframe"))
+    cam.analysis_relay = SimpleNamespace(stream_established=True, restarts=1, media_generation=0,
+                                         video_dimensions=(640, 360))
+    cam.analysis_dimensions = (640, 360)
+
+    async def communicate(_data):
+        entered.set()
+        await release.wait()
+        return b"\xff\xd8image\xff\xd9", b""
+
+    proc = SimpleNamespace(returncode=0, communicate=communicate)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    monkeypatch.setattr(aiport, "terminate_process", AsyncMock())
+    task = asyncio.create_task(svc._capture_source_snapshot(cam))
+    await asyncio.wait_for(entered.wait(), 2)
+    cam.analysis_relay.restarts += 1
+    release.set()
+    assert await task is None

@@ -3674,6 +3674,11 @@ class AiPortService:
         proc = None
         relay = self._local_flv_relay(cam)
         generation = (relay.restarts, getattr(relay, "media_generation", 0)) if relay is not None else None
+        identity = None
+        if cam.analysis_stream != "follow":
+            if cam.relay is None or cam.analysis_relay is None or cam.analysis_dimensions is None:
+                return None
+            identity = _AnalysisFrameIdentity.capture(cam, cam.analysis_dimensions)
         try:
             keyframe = (
                 await relay.snapshot_keyframe_flv(max_age=LIVE_FRAME_MAX_AGE_S)
@@ -3695,11 +3700,13 @@ class AiPortService:
             )
             async with asyncio.timeout(SOURCE_SNAPSHOT_TIMEOUT_S):
                 data, err = await proc.communicate(keyframe)
+            if identity is not None and (
+                not self._camera_active(cam) or not identity.valid(cam) or cam.analysis_stream == "follow"
+            ):
+                return None
             if (proc.returncode == 0 and data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")
-                    and (cam.analysis_stream == "follow" or (
-                        cam.relay is relay and relay is not None
-                        and (relay.restarts, getattr(relay, "media_generation", 0)) == generation
-                    ))):
+                    and (identity is None or (cam.relay is relay and relay is not None
+                         and (relay.restarts, getattr(relay, "media_generation", 0)) == generation))):
                 return data
             tail = " | ".join(err.decode(errors="replace").strip().splitlines()[-3:])
             failure = f"ffmpeg exit {proc.returncode}: {tail or 'no JPEG'}"
