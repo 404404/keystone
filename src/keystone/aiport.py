@@ -290,7 +290,7 @@ class PairedCameraState:
     analysis_fps: float | None = None
     analysis_dimensions: tuple[int, int] | None = None
     analysis_revision: int = 0
-    analysis_decoder_failure: tuple[FlvStreamRelay, int, int, str] | None = None
+    analysis_decoder_failure: tuple[_AnalysisFrameIdentity, str] | None = None
     analysis_decoder_retry_delay: float = 5.0
     latest_frame_identity: _AnalysisFrameIdentity | None = None
     analyzer_task: asyncio.Task[None] | None = None
@@ -2753,9 +2753,9 @@ class AiPortService:
     @staticmethod
     def _current_decoder_failure(cam: PairedCameraState, relay: FlvStreamRelay | None) -> str | None:
         failure = cam.analysis_decoder_failure
-        if (failure is not None and relay is not None and failure[0] is relay
-                and failure[1] == relay.restarts and failure[2] == cam.analysis_revision):
-            return failure[3]
+        if (failure is not None and relay is not None and failure[0].source is relay
+                and failure[0].valid(cam)):
+            return failure[1]
         return None
 
     async def _manage_analysis_stream(self, cam: PairedCameraState) -> None:
@@ -5889,7 +5889,7 @@ class AiPortService:
             # A connected relay can still feed a decoder that never produces a
             # picture. Report only failures belonging to this live source.
             if independent:
-                key = (id(source), source_generation, frame_identity.revision)
+                key = frame_identity
                 if frames_this_run:
                     decoder_failure_key, decoder_failures = None, 0
                     if frames_this_run >= 3:
@@ -6004,16 +6004,13 @@ class AiPortService:
                         f" ({excerpt})" if excerpt else "",
                     )
                     continue
-            if independent and decoder_failures >= 3 and decoder_failure_key == (
-                id(source), source_generation, cam.analysis_revision
-            ):
+            if (independent and decoder_failures >= 3 and decoder_failure_key == frame_identity
+                    and frame_identity.valid(cam)):
                 if hwaccel and not cam.hwaccel_disabled:
                     cam.hwaccel_disabled = True
                     decoder_failure_key, decoder_failures = None, 0
                     continue  # Try software decoding before changing media source.
-                cam.analysis_decoder_failure = (
-                    source, source_generation, cam.analysis_revision, "analysis decoder produced no frames",
-                )
+                cam.analysis_decoder_failure = (frame_identity, "analysis decoder produced no frames")
                 return  # The source manager owns fallback and the next retry.
             # rc is set only when stdout reaches EOF and FFmpeg exits without a read exception.
             if frames_this_run == 0 and rc not in (None, 0):

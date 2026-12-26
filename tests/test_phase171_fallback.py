@@ -4,6 +4,8 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import pytest
+
 from test_aiport import _analyzer_camera
 
 from keystone import aiport
@@ -46,7 +48,7 @@ async def test_sustained_zero_frame_decoder_notifies_manager(tmp_path, monkeypat
     monkeypatch.setattr(aiport, "asyncio", FastAsyncio())
     await asyncio.wait_for(svc._analyze_camera_loop(cam), 3)
     assert getattr(cam, "analysis_decoder_failure", None) is not None
-    assert cam.analysis_decoder_failure[0] is source
+    assert cam.analysis_decoder_failure[0].source is source
 
 
 async def test_zero_frame_software_overflow_is_a_decoder_failure(tmp_path, monkeypatch):
@@ -82,7 +84,7 @@ async def test_zero_frame_software_overflow_is_a_decoder_failure(tmp_path, monke
 
     monkeypatch.setattr(aiport, "asyncio", FastAsyncio())
     await asyncio.wait_for(svc._analyze_camera_loop(cam), 3)
-    assert cam.analysis_decoder_failure[0] is source
+    assert cam.analysis_decoder_failure[0].source is source
 
 
 async def test_manager_applies_configured_fallback_and_recovers(tmp_path, monkeypatch):
@@ -120,7 +122,7 @@ async def test_manager_applies_configured_fallback_and_recovers(tmp_path, monkey
         try:
             await asyncio.wait_for(sleeping.wait(), 2)
             assert cam.analysis_active == "profile"
-            cam.analysis_decoder_failure = (source, source.restarts, cam.analysis_revision, "decoder failed")
+            cam.analysis_decoder_failure = (aiport._AnalysisFrameIdentity.capture(cam, (640, 360)), "decoder failed")
             resume.set()
             await asyncio.wait_for(retrying.wait(), 2)
             assert cam.analysis_active == ("main" if fallback == "main" else None)
@@ -130,3 +132,76 @@ async def test_manager_applies_configured_fallback_and_recovers(tmp_path, monkey
             manager.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await manager
+
+
+@pytest.mark.parametrize("changed", ["recording", "source", "revision", "replacement"])
+async def test_decoder_failure_does_not_cross_media_generation(tmp_path, changed):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.analysis_stream, cam.analysis_active = "substream", "profile"
+    cam.analysis_dimensions = (640, 360)
+    cam.relay = SimpleNamespace(stream_established=True, restarts=1, media_generation=1)
+    source = cam.analysis_relay = SimpleNamespace(
+        stream_established=True, restarts=1, media_generation=1, video_dimensions=(640, 360),
+    )
+    cam.analysis_decoder_failure = (aiport._AnalysisFrameIdentity.capture(cam, (640, 360)), "decoder failed")
+    assert svc._current_decoder_failure(cam, source) == "decoder failed"
+    if changed == "recording":
+        cam.relay.media_generation += 1
+    elif changed == "source":
+        source.media_generation += 1
+    elif changed == "revision":
+        cam.analysis_revision += 1
+    else:
+        cam.analysis_relay = SimpleNamespace(**vars(source))
+    assert svc._current_decoder_failure(cam, source) is None
+
+
+
+async def test_manager_ignores_failure_after_relay_media_recovers(tmp_path, monkeypatch):
+    import contextlib
+
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.analysis_stream, cam.analysis_fallback = "substream", "main"
+    cam.relay = SimpleNamespace(stream_established=True, restarts=1, media_generation=1,
+                                fresh_video_clocks=lambda: (100_000, 42_000))
+    source = cam.substream_relay = SimpleNamespace(
+        stream_established=True, restarts=1, media_generation=1, observed_video_fps=5,
+        video_dimensions=(640, 360), rtsp_url="rtsp://192.0.2.1/sub",
+        hold_probe=contextlib.nullcontext, stopped=False, wait_until_ready=AsyncMock(return_value=True),
+        active_channels={"video2"}, has_local_consumers=True,
+    )
+    selected = SimpleNamespace(url=source.rtsp_url, profile_token="sub", width=640, height=360)
+    monkeypatch.setattr(aiport, "discover_onvif_substream", AsyncMock(return_value=selected))
+    monkeypatch.setattr(svc, "_ensure_analyzer", Mock())
+    first, resume, second = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    class ControlledAsyncio:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        async def sleep(self, _delay):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                first.set()
+                await resume.wait()
+            else:
+                second.set()
+                await asyncio.Event().wait()
+
+    monkeypatch.setattr(aiport, "asyncio", ControlledAsyncio())
+    manager = asyncio.create_task(svc._manage_analysis_stream(cam))
+    try:
+        await asyncio.wait_for(first.wait(), 2)
+        cam.analysis_decoder_failure = (aiport._AnalysisFrameIdentity.capture(cam, (640, 360)), "decoder failed")
+        source.media_generation += 1
+        resume.set()
+        await asyncio.wait_for(second.wait(), 2)
+        assert cam.analysis_active == "profile"
+        assert cam.analysis_relay is source
+        assert cam.analysis_reason is None
+    finally:
+        manager.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await manager
