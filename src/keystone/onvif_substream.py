@@ -46,6 +46,7 @@ class OnvifProfile:
     bounds: tuple[int, int, int, int] | None = None
     rotation: tuple[str, str] | None = None
     source_verified: bool = True
+    source_config_token: str = ""
 
 
 @dataclass(frozen=True)
@@ -331,6 +332,7 @@ def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
                     bounds=bounds,
                     rotation=rotation,
                     source_verified=source_verified,
+                    source_config_token=vsc.attrib.get("token", "").strip() if vsc is not None else "",
                 )
             )
     return profiles
@@ -388,6 +390,18 @@ def _analysis_profile_rejection(profile: OnvifProfile, paired: OnvifProfile) -> 
     if profile.encoding.upper() not in {"H264", "H.264"}:
         return "unsupported encoding"
     return None
+
+
+def _same_profile_source(left: OnvifProfile, right: OnvifProfile) -> bool:
+    """Compare source identity and view for profiles advertising the same URI."""
+    return bool(
+        left.source_verified and right.source_verified and left.source_token and right.source_token
+        and left.bounds is not None and right.bounds is not None
+        and (left.source_token, left.source_config_token, left.bounds, left.rotation)
+        == (right.source_token, right.source_config_token, right.bounds, right.rotation)
+        and (left.encoding.upper(), left.width, left.height)
+        == (right.encoding.upper(), right.width, right.height)
+    )
 
 
 def select_analysis_profiles(
@@ -843,7 +857,8 @@ async def _discover_on_port(
             )
             if prof_url and _same_stream_target(prof_url, stream_url):
                 paired.append(profile)
-        if len(paired) != 1 or not paired[0].source_token:
+        if (not paired or not paired[0].source_token
+                or any(not _same_profile_source(paired[0], other) for other in paired[1:])):
             if diagnostics is not None:
                 diagnostics.append("paired profile not uniquely determined")
             return True, None
@@ -862,6 +877,7 @@ async def _discover_on_port(
             ))
     else:
         candidates = select_substream_profiles(profiles, main_width=main_width)
+    identity_conflict = False
     for profile in candidates:
         sub_url, wsse_created = await _fetch_profile_uri(
             session,
@@ -879,6 +895,25 @@ async def _discover_on_port(
         )
         if not sub_url or (analysis_stream is None and _same_stream_target(sub_url, stream_url)):
             continue
+        if analysis_stream is not None:
+            conflict = False
+            for other in all_profiles:
+                if other.token == profile.token:
+                    continue
+                other_url, wsse_created = await _fetch_profile_uri(
+                    session, media_url=media_url, media_ns=media_ns, profile_token=other.token,
+                    main_parsed=main_parsed, device_url=device_url, username=username,
+                    password=password, timeout=timeout, nonce_counts=nonce_counts,
+                    wsse_created=wsse_created, uri_cache=uri_cache,
+                )
+                if other_url and _same_stream_target(sub_url, other_url) and not _same_profile_source(profile, other):
+                    conflict = True
+                    break
+            if conflict:
+                identity_conflict = True
+                if diagnostics is not None:
+                    diagnostics.append("conflicting profile source identity")
+                continue
         return True, OnvifSubstream(
             url=sub_url,
             profile_token=profile.token,
@@ -888,7 +923,7 @@ async def _discover_on_port(
             bitrate_kbps=profile.bitrate_kbps,
             encoding=profile.encoding,
         )
-    if candidates and diagnostics is not None:
+    if candidates and not identity_conflict and diagnostics is not None:
         diagnostics.append("profile URI unavailable")
     return True, None
 
