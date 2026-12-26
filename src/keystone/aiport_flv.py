@@ -124,6 +124,31 @@ async def terminate_process(
             await asyncio.wait_for(proc.wait(), timeout=2.0)
 
 
+async def _finish_flv_process(proc: asyncio.subprocess.Process, stderr_task: asyncio.Task[None]) -> None:
+    """Drain both pipes while reaping FFmpeg, including when the reader was stopped."""
+    async def discard_stdout() -> None:
+        if proc.stdout is not None:
+            while await proc.stdout.read(65536):
+                pass
+
+    stdout_task = asyncio.create_task(discard_stdout())
+    try:
+        await terminate_process(proc)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(
+                asyncio.gather(stdout_task, stderr_task, return_exceptions=True), timeout=2.0,
+            )
+    finally:
+        for task in (stdout_task, stderr_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+        # Process has no public close method for its pipe transport.
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            transport.close()
+
+
 def _abort_writer(writer: asyncio.StreamWriter) -> None:
     if writer.transport is not None:
         writer.transport.abort()
@@ -2356,15 +2381,8 @@ class FlvStreamRelay:
         finally:
             if self.motion_video is not None:
                 self.motion_video.reset(int(time.monotonic() * 1000))
-            await terminate_process(proc)
+            await _finish_flv_process(proc, stderr_task)
             self._proc = None
-            if self._stopped:
-                stderr_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await stderr_task
-            else:
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(stderr_task, timeout=_STDERR_DRAIN_TIMEOUT)
             await self._reset_all_sinks()
 
     async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:

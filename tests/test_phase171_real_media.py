@@ -4,10 +4,11 @@ import asyncio
 import os
 import shutil
 import signal
+import sys
 
 import pytest
 
-from keystone.aiport_flv import FlvStreamRelay
+from keystone.aiport_flv import FlvStreamRelay, _finish_flv_process
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not hasattr(signal, "SIGSTOP"), reason="requires FFmpeg and POSIX")
@@ -52,3 +53,21 @@ async def test_real_ffmpeg_pause_and_resume_invalidates_clock(monkeypatch):
             os.kill(processes[0].pid, signal.SIGCONT)
         await relay.stop()
         assert all(proc.returncode is not None for proc in processes)
+
+
+@pytest.mark.parametrize("already_exited", [False, True])
+async def test_flv_process_cleanup_drains_pipes(already_exited):
+    size = 4096 if already_exited else 4 * 1024 * 1024
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c",
+        f"import os; os.write(1, b'x' * {size}); os.write(2, b'finished')",
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    assert await proc.stdout.read(1) == b"x"
+    if already_exited:
+        await asyncio.wait_for(proc.wait(), 5)
+    stderr_task = asyncio.create_task(proc.stderr.read())
+    await asyncio.wait_for(_finish_flv_process(proc, stderr_task), 6)
+    assert proc.returncode is not None
+    assert proc.stdout.at_eof() and proc.stderr.at_eof()
+    assert proc._transport.is_closing()
