@@ -2769,6 +2769,14 @@ class SmartDetectTracker:
                 tr.best_stream_ms = stream_ms
                 tr.best_frame_bytes = b""
 
+    def discard_unpublished_event(self) -> None:
+        """Discard an enter prepared from a frame that expired before publication."""
+        self._event_open = False
+        self._held_until_ms = None
+        self._event_tracks.clear()
+        self._published_boxes.clear()
+        self._published_face_ids.clear()
+
     def _close_event(
         self, *, wall_ms: int, stream_ms: int, observed_durations: bool = False
     ) -> dict[str, Any]:

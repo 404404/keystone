@@ -3,11 +3,20 @@
 import asyncio
 from types import SimpleNamespace
 
+import test_aiport_flv_timing
 from test_aiport_flv_timing import (
-    _AUDIO, _AVC_SEQUENCE, _FLV_HEADER, _INTERFRAME, _KEYFRAME, _VIDEO, ffmpeg_launches, make_relay,
+    _AUDIO,
+    _AVC_SEQUENCE,
+    _FLV_HEADER,
+    _INTERFRAME,
+    _KEYFRAME,
+    _VIDEO,
+    make_relay,
 )
 
 from keystone import aiport_flv
+
+ffmpeg_launches = test_aiport_flv_timing.ffmpeg_launches
 
 
 async def test_recording_anchor_requires_fresh_picture(monkeypatch, ffmpeg_launches):
@@ -16,7 +25,7 @@ async def test_recording_anchor_requires_fresh_picture(monkeypatch, ffmpeg_launc
     relay = make_relay()
     video = relay.subscribe_local()
     audio = relay.subscribe_local(video=False, audio=True)
-    fresh = lambda: getattr(relay, "fresh_video_clocks", relay.current_video_clocks)()
+    fresh = relay.fresh_video_clocks
     try:
         async with asyncio.timeout(3):
             proc = await ffmpeg_launches.get()
@@ -83,3 +92,15 @@ async def test_inband_format_changes_invalidate_even_during_restart_cooldown(mon
             assert relay.media_generation > generation
     finally:
         await relay.stop()
+
+
+def test_consistent_slow_video_cadence_is_learned(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(aiport_flv, "time", SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0]))
+    relay = make_relay()
+    relay._stream_established = True
+    for index in range(5):
+        relay._record_video_timestamp(index * 4000, now[0])
+        now[0] += 4
+    assert relay.observed_video_fps == .25
+    assert len(relay._video_timestamps) >= 2

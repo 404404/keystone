@@ -810,6 +810,16 @@ async def _discover_on_port(
         return False, None
 
     all_profiles = profiles
+    if analysis_stream is not None:
+        by_token: dict[str, OnvifProfile] = {}
+        for profile in all_profiles:
+            previous = by_token.get(profile.token)
+            if previous is not None and not _same_profile_source(previous, profile):
+                if diagnostics is not None:
+                    diagnostics.append("conflicting duplicate profile token")
+                return True, None
+            by_token[profile.token] = profile
+        all_profiles = profiles = list(by_token.values())
     uri_cache: dict[str, str | None] = {}
 
     # On multi-source devices (dual-lens cameras, ONVIF NVRs/bridges), match the paired

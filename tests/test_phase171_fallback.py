@@ -107,7 +107,7 @@ async def test_manager_applies_configured_fallback_and_recovers(tmp_path, monkey
             def __getattr__(self, name):
                 return getattr(asyncio, name)
 
-            async def sleep(self, delay):
+            async def sleep(self, delay, sleeping=sleeping, resume=resume, retrying=retrying):
                 if delay == 1:
                     sleeping.set()
                     await resume.wait()

@@ -1094,6 +1094,7 @@ class FlvStreamRelay:
         self.video_dimensions: tuple[int, int] | None = None
         self._video_timestamps: deque[int] = deque(maxlen=256)
         self._last_video_timestamp_mono: float | None = None
+        self._video_gap_candidate_ms: float | None = None
         self.media_generation = 0
         self.bytes_sent = 0
         self.restarts = 0
@@ -1224,6 +1225,7 @@ class FlvStreamRelay:
         self.video_dimensions = None
         self._video_timestamps.clear()
         self._last_video_timestamp_mono = None
+        self._video_gap_candidate_ms = None
         for subscription in tuple(self._local_subscribers):
             subscription.close(source_ended=True, audio_upgraded=audio_upgraded)
         self._avc_sequence = self._aac_sequence = None
@@ -1543,10 +1545,22 @@ class FlvStreamRelay:
         if stamps:
             elapsed_ms = (now_mono - self._last_video_timestamp_mono) * 1000
             interval = (stamps[-1] - stamps[0]) / (len(stamps) - 1) if len(stamps) > 1 else 0
-            if (elapsed_ms > max(3000, 3 * interval) or ts_ms < stamps[-1]
-                    or ts_ms - stamps[-1] > max(2000, elapsed_ms + 2000)):
+            gap = ts_ms - stamps[-1]
+            if (elapsed_ms > max(3000, 3 * interval) or gap < 0 or gap > max(2000, elapsed_ms + 2000)):
+                previous = stamps[-1]
+                candidate = self._video_gap_candidate_ms
+                consistent = (
+                    elapsed_ms > 3000 and gap > 0 and candidate is not None
+                    and abs(elapsed_ms - candidate) <= max(250, elapsed_ms * .2)
+                    and abs(gap - elapsed_ms) <= max(500, elapsed_ms * .25)
+                )
                 self.media_generation += 1
                 stamps.clear()
+                self._video_gap_candidate_ms = elapsed_ms if gap > 0 and abs(gap - elapsed_ms) <= max(500, elapsed_ms * .25) else None
+                if consistent:
+                    stamps.append(previous)  # Two consistent intervals establish a slow source cadence.
+            else:
+                self._video_gap_candidate_ms = None
         if not stamps or ts_ms > stamps[-1]:
             stamps.append(ts_ms)
             self._last_video_timestamp_mono = now_mono

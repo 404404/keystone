@@ -311,6 +311,7 @@ class PairedCameraState:
     motion_shutdown_draining: bool = False
     basic_motion: BasicMotionDelivery = field(default_factory=BasicMotionDelivery)
     basic_policy_since_ms: int = 0
+    basic_policy_revision: int = 0
     tracker: SmartDetectTracker | None = None
     stream_requested_at: float = field(default_factory=time.monotonic)
     latest_frame: bytes = b""
@@ -2328,6 +2329,7 @@ class AiPortService:
                     for cam in self._cameras.values():
                         if normalize_camera_id(cam.device_id) == key:
                             cam.basic_motion.clear()
+                            cam.basic_policy_revision += 1
                             cam.basic_policy_since_ms = int(time.monotonic() * 1000)
                     LOG.info("ONVIF ordinary motion policy cam=%s policy=%s", key, policy)
             return payload
@@ -2758,6 +2760,8 @@ class AiPortService:
     async def _manage_analysis_stream(self, cam: PairedCameraState) -> None:
         """Keep the configured source alive and retry without changing recording routing."""
         owned: FlvStreamRelay | None = None
+        relay: FlvStreamRelay | None = None
+        shared = False
         delay = 5.0
         try:
             while not cam.stopping_pipelines and not self._stopping:
@@ -2856,6 +2860,10 @@ class AiPortService:
                         cam, fallback, active="main" if fallback else None,
                         reason=decoder_reason or "source unavailable",
                     )
+                    if (shared and relay is not None and relay is not cam.substream_relay
+                            and relay is not cam.analysis_probe_relay and not relay.stopped):
+                        await relay.stop()
+                    shared = False
                 else:
                     reason = "source unavailable" if selected is not None else next(
                         iter(diagnostics), "profile validation failed"
@@ -2879,6 +2887,9 @@ class AiPortService:
             cam.analysis_active = cam.analysis_profile = cam.analysis_fps = None
             if owned is not None and owned is not cam.substream_relay and not owned.stopped:
                 await owned.stop()
+            if (shared and relay is not None and relay is not cam.substream_relay
+                    and relay is not cam.analysis_probe_relay and not relay.stopped):
+                await relay.stop()
 
     def _create_camera_relay(self, cam: PairedCameraState) -> FlvStreamRelay:
         def local_consumers_wanted() -> bool:
@@ -3150,7 +3161,12 @@ class AiPortService:
             if existing is not None and _same_stream_target(existing.rtsp_url, sub.url):
                 probe_relay = existing
             else:
-                await self._stop_substream_relay(cam, force=True)
+                if existing is not None and self._analysis_uses_relay(cam, existing):
+                    cam.substream_relay = None
+                    for channel in _SUBSTREAM_CHANNELS:
+                        existing.remove_channel(channel)
+                else:
+                    await self._stop_substream_relay(cam, force=True)
                 if self._stopping:
                     return False
                 analysis_relay = self._matching_analysis_relay(cam, sub.url)
@@ -3529,6 +3545,7 @@ class AiPortService:
                 exclusions = parse_protect_zones(payload["excludeZones"])
                 if bool(exclusions) != bool(cam.exclude_zones):
                     cam.basic_motion.clear()
+                    cam.basic_policy_revision += 1
                     cam.basic_policy_since_ms = int(time.monotonic() * 1000)
                 cam.exclude_zones = exclusions
                 if cam.tracker is not None:
@@ -3676,7 +3693,8 @@ class AiPortService:
         generation = (relay.restarts, getattr(relay, "media_generation", 0)) if relay is not None else None
         identity = None
         if cam.analysis_stream != "follow":
-            if cam.relay is None or cam.analysis_relay is None or cam.analysis_dimensions is None:
+            if (cam.relay is None or cam.analysis_relay is None or cam.analysis_dimensions is None
+                    or cam.relay.fresh_video_clocks() is None):
                 return None
             identity = _AnalysisFrameIdentity.capture(cam, cam.analysis_dimensions)
         try:
@@ -3702,6 +3720,7 @@ class AiPortService:
                 data, err = await proc.communicate(keyframe)
             if identity is not None and (
                 not self._camera_active(cam) or not identity.valid(cam) or cam.analysis_stream == "follow"
+                or cam.relay is None or cam.relay.fresh_video_clocks() is None
             ):
                 return None
             if (proc.returncode == 0 and data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")
@@ -3914,7 +3933,9 @@ class AiPortService:
         for start, stop in cam.basic_motion.ready(wall_ms, stream_ms, self.snapshots.put):
             # Once a send begins, replacement of the analyzer must not interrupt
             # the pair. The task is owned by the camera and has bounded sends.
-            task = asyncio.create_task(self._deliver_motion_pair(cam, self._ws, start, stop, check_frame))
+            task = asyncio.create_task(self._deliver_motion_pair(
+                cam, self._ws, start, stop, check_frame, cam.basic_policy_revision,
+            ))
             cam.motion_delivery_tasks.add(task)
             task.add_done_callback(cam.motion_delivery_tasks.discard)
             try:
@@ -3936,13 +3957,14 @@ class AiPortService:
 
     async def _deliver_motion_pair(
         self, cam: PairedCameraState, ws: Any, start: dict[str, Any], stop: dict[str, Any],
-        check_frame: Callable[[], None] | None,
+        check_frame: Callable[[], None] | None, policy_revision: int | None = None,
     ) -> bool:
         """Finish a submitted pair only on its original live pairing and socket."""
         try:
             await asyncio.wait_for(cam.motion_delivery_lock.acquire(), timeout=10.0)
             try:
-                if ws is None or ws is not self._ws or not self._camera_active(cam):
+                if (ws is None or ws is not self._ws or not self._camera_active(cam)
+                        or (policy_revision is not None and policy_revision != cam.basic_policy_revision)):
                     return False
                 if check_frame:
                     check_frame()
@@ -4809,6 +4831,18 @@ class AiPortService:
             )
         return arrivals
 
+    @staticmethod
+    def _check_new_detection(
+        cam: PairedCameraState, payload: dict[str, Any], check_frame: Callable[[], None] | None,
+    ) -> None:
+        if check_frame and payload.get("edgeType") == "enter":
+            try:
+                check_frame()
+            except (_StaleAnalysisFrame, asyncio.CancelledError):
+                if cam.tracker is not None:
+                    cam.tracker.discard_unpublished_event()
+                raise
+
     async def _emit_smart_event(self, cam: PairedCameraState, payload: dict[str, Any]) -> None:
         if not await self._send_msg("EventSmartDetect", payload):
             return
@@ -5489,6 +5523,7 @@ class AiPortService:
                                     [], frame, wall_ms=wall_ms, stream_ms=stream_ms,
                                     clock_epoch=clock_epoch, frame_timeline_ms=round(cam.analyzer_timeline_ms), camera_source=True,
                                 ):
+                                    self._check_new_detection(cam, event, check_frame)
                                     await self._emit_smart_event(cam, event)
                             if cam.package_state and cam.package_state.person_present:
                                 cam.package_state.note_person_state(cam.tracker.has_active_person(), now_mono)
@@ -5699,6 +5734,7 @@ class AiPortService:
                                 schedule.checked(now_mono, camera_active=camera_motion is True, tracking=cam.tracker.needs_inference)
                                 self._update_package_person_state(cam, dets, now_mono)
                             for ev_payload in events:
+                                self._check_new_detection(cam, ev_payload, check_frame)
                                 if media_clock is not None and ev_payload.get("edgeType") in {"enter", "leave"}:
                                     LOG.info(
                                         "AI Port camera clock event cam=%s edge=%s readWallMs=%d "

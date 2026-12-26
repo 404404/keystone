@@ -42,6 +42,7 @@ async def test_max_snapshot_rejects_analysis_replaced_during_decode(tmp_path, mo
     cam.relay = svc._create_camera_relay(cam)
     cam.relay._stream_established = True
     monkeypatch.setattr(cam.relay, "snapshot_keyframe_flv", AsyncMock(return_value=b"keyframe"))
+    monkeypatch.setattr(cam.relay, "fresh_video_clocks", lambda: (100_000, 42_000))
     cam.analysis_relay = SimpleNamespace(stream_established=True, restarts=1, media_generation=0,
                                          video_dimensions=(640, 360))
     cam.analysis_dimensions = (640, 360)
