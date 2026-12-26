@@ -306,6 +306,9 @@ class PairedCameraState:
     motion_video: MotionVideoBuffer | None = None
     motion_not_before_ms: int | None = None
     basic_motion_events: int = 0
+    motion_delivery_tasks: set[asyncio.Task[bool]] = field(default_factory=set)
+    motion_delivery_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    motion_shutdown_draining: bool = False
     basic_motion: BasicMotionDelivery = field(default_factory=BasicMotionDelivery)
     basic_policy_since_ms: int = 0
     tracker: SmartDetectTracker | None = None
@@ -2509,6 +2512,8 @@ class AiPortService:
             if epoch is not None and not self._is_current(epoch):
                 return None
             for cam in self._cameras.values():
+                if self._stopping:
+                    cam.motion_shutdown_draining = True
                 self._retiring_cameras[id(cam)] = cam
             self._cameras.clear()
             self._motion_policies.clear()
@@ -3900,19 +3905,57 @@ class AiPortService:
                 and (cam.tracker.camera_motion is not None or cam.motion_subscription == "subscribed")):
             cam.basic_motion.observe(sample)
         for start, stop in cam.basic_motion.ready(wall_ms, stream_ms, self.snapshots.put):
-            ws = self._ws
-            if not self._camera_active(cam) or not await self._send_msg("EventSmartMotion", start):
+            # Once a send begins, replacement of the analyzer must not interrupt
+            # the pair. The task is owned by the camera and has bounded sends.
+            task = asyncio.create_task(self._deliver_motion_pair(cam, self._ws, start, stop, check_frame))
+            cam.motion_delivery_tasks.add(task)
+            task.add_done_callback(cam.motion_delivery_tasks.discard)
+            try:
+                delivered = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # Repeated cancellation must not propagate into the committed send.
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        continue
+                raise
+            if not delivered:
                 cam.basic_motion.clear()
                 break
-            # A dispatched start needs its stop on the same pairing and connection even
-            # if Protect changes the policy during the send. Never replay a partial pair.
-            if ws is not self._ws or not self._camera_active(cam) or not await self._send_msg("EventSmartMotion", stop):
-                cam.basic_motion.clear()
-                break
-            cam.basic_motion_events += 1
             if check_frame:
                 check_frame()
         return False
+
+    async def _deliver_motion_pair(
+        self, cam: PairedCameraState, ws: Any, start: dict[str, Any], stop: dict[str, Any],
+        check_frame: Callable[[], None] | None,
+    ) -> bool:
+        """Finish a submitted pair only on its original live pairing and socket."""
+        try:
+            await asyncio.wait_for(cam.motion_delivery_lock.acquire(), timeout=10.0)
+            try:
+                if ws is None or ws is not self._ws or not self._camera_active(cam):
+                    return False
+                if check_frame:
+                    check_frame()
+                async with asyncio.timeout(5.0):
+                    if not await self._send_msg("EventSmartMotion", start):
+                        return False
+                if ws is not self._ws or not (self._camera_active(cam) or (
+                    self._stopping and cam.motion_shutdown_draining
+                )):
+                    return False
+                async with asyncio.timeout(5.0):
+                    if not await self._send_msg("EventSmartMotion", stop):
+                        return False
+                cam.basic_motion_events += 1
+                return True
+            finally:
+                cam.motion_delivery_lock.release()
+        except TimeoutError:
+            LOG.warning("Timed out delivering camera motion pair for %s", cam.device_id)
+            return False
 
     def _ensure_analyzer(self, cam: PairedCameraState) -> None:
         if cam.tracker is None:
@@ -4447,6 +4490,11 @@ class AiPortService:
         if task is not None:
             task.cancel()
             await join_cancelled_task(task)
+        deliveries = tuple(cam.motion_delivery_tasks)
+        if not self._camera_active(cam) and not (self._stopping and cam.motion_shutdown_draining):
+            for delivery in deliveries:
+                delivery.cancel()
+        await asyncio.gather(*deliveries, return_exceptions=True)
         snapshots = tuple(cam.snapshot_tasks)
         for snapshot in snapshots:
             snapshot.cancel()
