@@ -311,7 +311,7 @@ try {
   assert((await analysisMetrics.textContent())?.includes("YOLOX inference FPS: 0.13"))
   assert.equal(await page.getByLabel("Analysis Profile").isDisabled(), true)
 
-  await page.getByRole("button", { name: "Login" }).click()
+  await page.getByRole("button", { name: "Password Protected" }).click()
   await page.getByLabel("Management password").fill("synthetic-rejected-password")
   await page.getByRole("button", { name: "Sign in", exact: true }).click()
   await page.getByRole("alert").getByText("Sign in failed. Confirm HTTPS access and the management password.").waitFor()
@@ -401,7 +401,7 @@ try {
   await page.getByRole("button", { name: "Apply settings" }).click()
   await expiredProfileUpdate
   await expiredOperationPoll
-  await page.getByRole("button", { name: "Login" }).click()
+  await page.getByRole("button", { name: "Password Protected" }).click()
   await page.getByRole("alert").getByText("Session expired. Sign in again to continue.").waitFor()
   await page.getByLabel("Management password").fill("synthetic-correct-password")
   await page.getByRole("button", { name: "Sign in", exact: true }).click()
@@ -426,9 +426,9 @@ try {
   await page.getByRole("alert").getByText("Sign out failed. Check the secure connection and retry.").waitFor()
   await page.getByRole("button", { name: "Sign out", exact: true }).waitFor()
   await page.getByRole("button", { name: "Sign out", exact: true }).click()
-  await page.getByRole("button", { name: "Login", exact: true }).waitFor()
+  await page.getByRole("button", { name: "Password Protected", exact: true }).waitFor()
   assert.equal(logoutCsrfToken, "fixture-csrf-token")
-  await page.getByRole("button", { name: "Login", exact: true }).click()
+  await page.getByRole("button", { name: "Password Protected", exact: true }).click()
   await page.getByLabel("Management password").fill("synthetic-correct-password")
   await page.getByRole("button", { name: "Sign in", exact: true }).click()
   await page.getByRole("button", { name: "Management session", exact: true }).waitFor()
@@ -446,7 +446,7 @@ try {
   assert.equal(defaultsUpdateCsrf, "fixture-csrf-token")
 
   await page.getByRole("tab", { name: "Models / Runtime" }).click()
-  await page.getByText("Object detector").waitFor()
+  await page.getByRole("heading", { name: "Object detector", exact: true }).waitFor()
   await page.getByRole("tab", { name: "Diagnostics" }).click()
   await page.getByText("Reader generation", { exact: true }).waitFor()
   await page.getByRole("tab", { name: "Camera Settings" }).click()
@@ -512,9 +512,9 @@ try {
   }
   if (screenshotDir) {
     for (const [locale, tab, login, password] of [
-      ["en-US", "Camera Settings", "Login", "Management password"],
-      ["zh-CN", "摄像头设置", "登录", "管理密码"],
-      ["zh-TW", "攝影機設定", "登入", "管理密碼"],
+      ["en-US", "Camera Settings", "Password Protected", "Management password"],
+      ["zh-CN", "摄像头设置", "密码保护", "管理密码"],
+      ["zh-TW", "攝影機設定", "密碼保護", "管理密碼"],
     ]) {
       const localized = await browser.newContext({ viewport: { width: 1280, height: 900 } })
       await localized.addInitScript((value) => localStorage.setItem("keystone.dashboard.locale", value), locale)
