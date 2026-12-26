@@ -8859,7 +8859,9 @@ async def test_independent_analysis_records_lag_and_rejects_old_relay_frames(tmp
     svc.config.aiport.snapshot_max_width = 0
     cam.width, cam.height = 2560, 1440
     cam.analysis_stream = "substream"
-    recording = cam.relay = SimpleNamespace(stream_established=True, restarts=1)
+    cam.analysis_dimensions = (640, 360)
+    svc.config.aiport.analyze_max_width = 320
+    recording = cam.relay = SimpleNamespace(stream_established=True, restarts=1, fresh_video_clocks=lambda: (100_000, 42_000))
     local = SimpleNamespace(
         closed=False, overflowed=False, source_ended=True, feed=AsyncMock(), close=Mock(),
         frame_wall_ms=lambda pts: {9000: 99_750, 9500: 100_250}[pts],
@@ -8919,7 +8921,7 @@ async def test_independent_analysis_records_lag_and_rejects_old_relay_frames(tmp
 
 @pytest.mark.parametrize("fault", [
     "recording_restart", "analysis_restart", "recording_replace", "analysis_replace",
-    "video_epoch", "source_unavailable", "wall_step", "cancel",
+    "video_epoch", "source_unavailable", "format_change", "format_roundtrip", "wall_step", "cancel",
 ])
 @pytest.mark.parametrize("boundary", ["pts", "detect", "snapshot"])
 async def test_independent_frame_revalidated_after_await(tmp_path, monkeypatch, fault, boundary):
@@ -8931,7 +8933,9 @@ async def test_independent_frame_revalidated_after_await(tmp_path, monkeypatch, 
     svc.animal_spotter = SimpleNamespace(enabled=True)
     cam.enabled_types = {"animal"}
     cam.analysis_stream = "substream"
-    recording = cam.relay = SimpleNamespace(stream_established=True, restarts=1)
+    cam.analysis_dimensions = (640, 360)
+    svc.config.aiport.analyze_max_width = 320
+    recording = cam.relay = SimpleNamespace(stream_established=True, restarts=1, fresh_video_clocks=lambda: (100_000, 42_000))
     video = SimpleNamespace(epoch=object())
     # The loop only consults the video buffer when camera motion is selected.
     cam.motion_video = video
@@ -9007,13 +9011,18 @@ async def test_independent_frame_revalidated_after_await(tmp_path, monkeypatch, 
     elif fault == "analysis_restart":
         source.restarts += 1
     elif fault == "recording_replace":
-        cam.relay = SimpleNamespace(stream_established=True, restarts=1)
+        cam.relay = SimpleNamespace(stream_established=True, restarts=1, fresh_video_clocks=lambda: (100_000, 42_000))
     elif fault == "analysis_replace":
         cam.analysis_relay = SimpleNamespace(stream_established=True, restarts=3)
     elif fault == "video_epoch":
         video.epoch = object()
     elif fault == "source_unavailable":
         source.stream_established = False
+    elif fault == "format_change":
+        source.video_dimensions = (1280, 720)
+        source.media_generation = 1
+    elif fault == "format_roundtrip":
+        source.media_generation = 2
     elif fault == "wall_step":
         wall[0] += 5
     elif fault == "cancel":
@@ -9084,6 +9093,8 @@ async def test_substream_probe_survives_channel_changes_and_recovers(tmp_path, m
     cam.substream_ready = True
     sub = cam.substream_relay = svc._create_substream_relay(cam, cam.substream_url)
     cam.analysis_stream = "substream"
+    cam.analysis_dimensions = (640, 360)
+    svc.config.aiport.analyze_max_width = 320
     cam.analysis_relay = sub
     sink = {"avSerializer": {"destinations": ["tcp://192.0.2.2:7550"]}}
     close = {"avSerializer": {"destinations": ["file:///dev/null"]}}
@@ -9239,7 +9250,9 @@ async def test_independent_pts_discontinuity_releases_decoder(tmp_path, monkeypa
     svc.config.aiport.detect_fps = 2
     svc.config.aiport.snapshot_max_width = 0
     cam.analysis_stream = "substream"
-    cam.relay = SimpleNamespace(stream_established=True, restarts=1)
+    cam.analysis_dimensions = (640, 360)
+    svc.config.aiport.analyze_max_width = 320
+    cam.relay = SimpleNamespace(stream_established=True, restarts=1, fresh_video_clocks=lambda: (100_000, 42_000))
     local = SimpleNamespace(
         closed=False, overflowed=False, source_ended=True, camera_clock=None,
         feed=AsyncMock(), close=Mock(), frame_wall_ms=lambda pts: 100_000,
@@ -9291,7 +9304,9 @@ async def test_committed_event_batch_finishes_before_stale_frame_is_discarded(tm
     svc.config.aiport.snapshot_max_width = 0
     svc.config.aiport.motion_crops = 0
     cam.analysis_stream = "substream"
-    cam.relay = SimpleNamespace(stream_established=True, restarts=1)
+    cam.analysis_dimensions = (640, 360)
+    svc.config.aiport.analyze_max_width = 320
+    cam.relay = SimpleNamespace(stream_established=True, restarts=1, fresh_video_clocks=lambda: (100_000, 42_000))
     local = SimpleNamespace(
         closed=False, overflowed=False, source_ended=True, camera_clock=None,
         feed=AsyncMock(), close=Mock(), frame_wall_ms=lambda pts: 100_000 + pts - 9000,

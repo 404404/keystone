@@ -28,6 +28,8 @@ async def test_review_skipped_pts_with_live_reader(tmp_path, monkeypatch, fps, s
     svc.config.aiport.snapshot_max_width = 0
     svc.config.aiport.motion_crops = 0
     cam.analysis_stream = "substream"
+    cam.analysis_dimensions = (640, 360)
+    svc.config.aiport.analyze_max_width = 320
     cam.relay = SimpleNamespace(stream_established=True, restarts=1)
     local = SimpleNamespace(
         closed=False, overflowed=False, source_ended=True, camera_clock=None,
@@ -113,6 +115,8 @@ async def test_slow_analysis_keeps_event_and_recording_epoch(tmp_path, monkeypat
     svc.config.aiport.snapshot_max_width = 0
     svc.config.aiport.motion_crops = 0
     cam.analysis_stream = "substream"
+    cam.analysis_dimensions = (640, 360)
+    svc.config.aiport.analyze_max_width = 320
     cam.relay = SimpleNamespace(stream_established=True, restarts=1)
     local = SimpleNamespace(
         closed=False, overflowed=False, source_ended=True, camera_clock=None,

@@ -18,6 +18,7 @@ from PIL import Image
 from keystone.aiport import (
     AiPortService,
     PairedCameraState,
+    _AnalysisFrameIdentity,
     _recording_frame_clocks,
     analyzer_video_filter,
     build_analyzer_ffmpeg_args,
@@ -322,6 +323,13 @@ async def test_max_snapshot_uses_recording_when_needed(analysis_size, recording_
     live = jpeg(*analysis_size)
     cam = PairedCameraState("CAM", main.rtsp_url, relay=main, analysis_stream="substream",
                             latest_frame=live, latest_frame_at=time.monotonic())
+    main._stream_established = True
+    main.fresh_video_clocks = lambda: (100_000, 42_000)
+    source = make_relay("rtsp://192.0.2.1/sub")
+    source._stream_established = True
+    source.video_dimensions = cam.analysis_dimensions = analysis_size
+    cam.analysis_relay = source
+    cam.latest_frame_identity = _AnalysisFrameIdentity.capture(cam, analysis_size)
     svc._source_snapshot = AsyncMock(return_value=b"recording" if recording_available else None)
     result = await svc._max_snapshot(cam)
     if analysis_size == (1280, 720):
