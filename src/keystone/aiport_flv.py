@@ -1542,7 +1542,9 @@ class FlvStreamRelay:
         stamps = self._video_timestamps
         if stamps:
             elapsed_ms = (now_mono - self._last_video_timestamp_mono) * 1000
-            if ts_ms < stamps[-1] or ts_ms - stamps[-1] > max(2000, elapsed_ms + 2000):
+            interval = (stamps[-1] - stamps[0]) / (len(stamps) - 1) if len(stamps) > 1 else 0
+            if (elapsed_ms > max(3000, 3 * interval) or ts_ms < stamps[-1]
+                    or ts_ms - stamps[-1] > max(2000, elapsed_ms + 2000)):
                 self.media_generation += 1
                 stamps.clear()
         if not stamps or ts_ms > stamps[-1]:
@@ -2225,12 +2227,17 @@ class FlvStreamRelay:
                     self._use_audio = True
                     self._audio_upgrade_pending = True
                     break
-                if is_keyframe and sequence_dims is not None:
+                if picture and sequence_dims is not None:
                     # Protect initializes live view from the sequence header sent at connect and
                     # ignores later in-band SPS changes. Sources that ramp resolution at startup
                     # (e.g. Nest WebRTC through Scrypted, 640x360 -> 1920x1080) would otherwise
                     # leave live view failing until the next reconnect, while recording continues.
                     inband_dims = inband_sps_dimensions(data, nal_length_size=avc_nal_length_size)
+                    if inband_dims is not None and inband_dims != self.video_dimensions:
+                        self.video_dimensions = inband_dims
+                        self.media_generation += 1
+                        self._video_timestamps.clear()
+                        self._last_video_timestamp_mono = None
                     if inband_dims is not None and inband_dims != sequence_dims:
                         last = self._last_format_restart_mono
                         if last is None or now_mono - last >= _FORMAT_RESTART_MIN_INTERVAL_SECONDS:

@@ -1,0 +1,54 @@
+"""Local FFmpeg integration for video clock freshness and recovery."""
+
+import asyncio
+import os
+import shutil
+import signal
+
+import pytest
+
+from keystone.aiport_flv import FlvStreamRelay
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not hasattr(signal, "SIGSTOP"), reason="requires FFmpeg and POSIX")
+async def test_real_ffmpeg_pause_and_resume_invalidates_clock(monkeypatch):
+    launch = asyncio.create_subprocess_exec
+    processes = []
+
+    async def synthetic(*_args, **kwargs):
+        proc = await launch(
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-re", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=5",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "libx264", "-threads", "1",
+            "-preset", "ultrafast", "-tune", "zerolatency", "-g", "5",
+            "-c:a", "aac", "-f", "flv", "pipe:1", **kwargs,
+        )
+        processes.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", synthetic)
+    relay = FlvStreamRelay(ffmpeg_path="ffmpeg", device_id="SYNTHETIC", rtsp_url="rtsp://127.0.0.1/test")
+    relay.subscribe_local()
+    stopped = False
+    try:
+        async with asyncio.timeout(15):
+            while relay.fresh_video_clocks() is None:
+                await asyncio.sleep(.05)
+        proc = processes[0]
+        generation = relay.media_generation
+        os.kill(proc.pid, signal.SIGSTOP)
+        stopped = True
+        await asyncio.sleep(4.0)
+        assert relay.fresh_video_clocks() is None
+        os.kill(proc.pid, signal.SIGCONT)
+        stopped = False
+        async with asyncio.timeout(10):
+            while relay.fresh_video_clocks() is None:
+                await asyncio.sleep(.05)
+        assert relay.media_generation > generation
+    finally:
+        if stopped and processes and processes[0].returncode is None:
+            os.kill(processes[0].pid, signal.SIGCONT)
+        await relay.stop()
+        assert all(proc.returncode is not None for proc in processes)
