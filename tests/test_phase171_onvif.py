@@ -94,3 +94,39 @@ async def test_unknown_other_profile_uri_is_not_assumed_safe(monkeypatch, incomp
     )
     assert found and sub is None
     assert "profile source identity unverified" in diagnostics
+
+
+@pytest.mark.parametrize("same", [False, True])
+async def test_duplicate_profile_tokens_require_equivalent_identity(monkeypatch, same):
+    xml = "<GetProfilesResponse>" + "".join(
+        f'<Profiles token="{token}"><VideoSourceConfiguration token="{source}">'
+        f'<SourceToken>{source}</SourceToken><Bounds x="0" y="0" width="2560" height="1440"/>'
+        f'</VideoSourceConfiguration><VideoEncoderConfiguration><Encoding>H264</Encoding>'
+        f'<Resolution><Width>{width}</Width><Height>{1440 if token == "main" else 360}</Height>'
+        f'</Resolution></VideoEncoderConfiguration></Profiles>'
+        for token, source, width in [
+            ("main", "source1", 2560), ("sub", "source1", 640),
+            ("sub", "source1" if same else "source2", 640),
+        ]
+    ) + "</GetProfilesResponse>"
+    monkeypatch.setattr(onvif_substream, "_post_soap", AsyncMock(return_value=(
+        200, '<GetServicesResponse><Service><Namespace>http://www.onvif.org/ver10/media/wsdl</Namespace>'
+        '<XAddr>http://192.0.2.1/media</XAddr></Service></GetServicesResponse>',
+    )))
+    monkeypatch.setattr(onvif_substream, "_authenticated_soap", AsyncMock(return_value=(200, xml, None)))
+
+    async def uri(_session, *, profile_token, wsse_created, **kwargs):
+        return "rtsp://192.0.2.1/" + profile_token, wsse_created
+
+    monkeypatch.setattr(onvif_substream, "_fetch_profile_uri", uri)
+    diagnostics = []
+    found, sub = await onvif_substream._discover_on_port(
+        None, scheme="http", host="192.0.2.1", host_fmt="192.0.2.1", port=80,
+        stream_url="rtsp://192.0.2.1/main", main_parsed=urlparse("rtsp://192.0.2.1/main"),
+        main_width=2560, username="", password="", timeout=1, nonce_counts={},
+        analysis_stream="substream", diagnostics=diagnostics,
+    )
+    assert found
+    assert (sub is not None) is same
+    if not same:
+        assert "conflicting duplicate profile token" in diagnostics

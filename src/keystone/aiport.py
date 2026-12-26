@@ -3165,6 +3165,12 @@ class AiPortService:
                     cam.substream_relay = None
                     for channel in _SUBSTREAM_CHANNELS:
                         existing.remove_channel(channel)
+                        target = cam.channels.get(channel)
+                        if target and cam.relay is not None:
+                            # Keep preview routed while the replacement is being probed.
+                            cam.relay.set_channel(channel, *target)
+                    if cam.relay is not None:
+                        cam.relay.start()
                 else:
                     await self._stop_substream_relay(cam, force=True)
                 if self._stopping:
@@ -3622,7 +3628,10 @@ class AiPortService:
                     if not jpeg_bytes:
                         jpeg_bytes = await self._source_snapshot(cam)
                 else:
-                    _, jpeg_bytes = self._live_analyzer_frames(cam)
+                    if cam.analysis_stream == "follow":
+                        jpeg_bytes = cam.latest_frame
+                    else:
+                        _, jpeg_bytes = self._live_analyzer_frames(cam)
 
         if not jpeg_bytes:
             LOG.warning(
@@ -3963,7 +3972,7 @@ class AiPortService:
         try:
             await asyncio.wait_for(cam.motion_delivery_lock.acquire(), timeout=10.0)
             try:
-                if (ws is None or ws is not self._ws or not self._camera_active(cam)
+                if (ws is not self._ws or not self._camera_active(cam)
                         or (policy_revision is not None and policy_revision != cam.basic_policy_revision)):
                     return False
                 if check_frame:
