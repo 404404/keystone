@@ -64,6 +64,7 @@ from .aiport_detector import (
     SnapshotRingBuffer,
     YoloxDetector,
     _iou_norm,
+    _SmartDetectPayload,
     build_motion_zone_mask,
     center_crop_box,
     jpeg_dimensions,
@@ -314,6 +315,7 @@ class PairedCameraState:
     basic_policy_since_ms: int = 0
     basic_policy_revision: int = 0
     tracker: SmartDetectTracker | None = None
+    smart_event_sockets: dict[object, object | None] = field(default_factory=dict)
     stream_requested_at: float = field(default_factory=time.monotonic)
     latest_frame: bytes = b""
     latest_frame_at: float = 0.0  # monotonic seconds when the analyzer stored latest_frame
@@ -2129,6 +2131,7 @@ class AiPortService:
                     self._motion_policies.clear()
                     for cam in self._cameras.values():
                         cam.basic_motion.clear()
+                        cam.smart_event_sockets.clear()
 
     async def _time_sync_loop(self) -> None:
         while True:
@@ -4875,7 +4878,31 @@ class AiPortService:
                 raise
 
     async def _emit_smart_event(self, cam: PairedCameraState, payload: dict[str, Any]) -> None:
-        if not await self._send_msg("EventSmartDetect", payload):
+        # A tracker can outlive a WebSocket reconnect or a camera pairing.
+        # Keep each published episode on the connection that received its enter.
+        if isinstance(payload, _SmartDetectPayload) and payload["edgeType"] == "enter":
+            payload.episode.fenced = cam.analysis_stream != "follow"
+        if isinstance(payload, _SmartDetectPayload) and payload.episode.fenced:
+            if not self._camera_active(cam) or payload["deviceID"] != cam.device_id:
+                return
+            episode, ws, edge = payload.episode, self._ws, payload["edgeType"]
+            if edge == "enter":
+                cam.smart_event_sockets = {
+                    key: socket for key, socket in cam.smart_event_sockets.items() if socket is ws
+                }
+                cam.smart_event_sockets[episode] = ws
+            elif episode not in cam.smart_event_sockets or cam.smart_event_sockets[episode] is not ws:
+                cam.smart_event_sockets.pop(episode, None)
+                return
+            sent = False
+            try:
+                sent = bool(await self._send_msg("EventSmartDetect", payload))
+            finally:
+                if not sent or edge == "leave" or ws is not self._ws:
+                    cam.smart_event_sockets.pop(episode, None)
+            if not sent:
+                return
+        elif not await self._send_msg("EventSmartDetect", payload):
             return
         cam.events_emitted += 1
         self.total_smart_events += 1
