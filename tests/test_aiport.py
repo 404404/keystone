@@ -2967,6 +2967,8 @@ async def test_saved_camera_uses_frame_detection_until_subscription_recovers(tmp
 
 
 async def _published_person_events(svc, cam, monkeypatch, next_sighting):
+    # The fake decoder supplies only the analysis output.
+    svc.config.aiport.snapshot_max_width = 0
     empty, occupied = _person_entry_frames()
     person = Detection("person", .99, (100, 200, 200, 600), (.1, .2, .3, .8))
     send = AsyncMock(return_value=True)
