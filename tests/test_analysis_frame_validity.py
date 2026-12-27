@@ -1,4 +1,4 @@
-"""Phase 17.1 frames regressions."""
+"""Analysis frames regressions."""
 
 from unittest.mock import AsyncMock
 

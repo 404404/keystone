@@ -1,4 +1,4 @@
-"""Phase 17.1 fallback regressions."""
+"""Analysis fallback regressions."""
 
 import asyncio
 from types import SimpleNamespace

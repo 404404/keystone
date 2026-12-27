@@ -1,4 +1,4 @@
-"""Phase 17.1 preview regressions."""
+"""Analysis preview regressions."""
 
 import pytest
 from test_aiport import _analyzer_camera

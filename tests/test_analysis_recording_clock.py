@@ -1,4 +1,4 @@
-"""Phase 17.1 clock regressions."""
+"""Analysis clock regressions."""
 
 import asyncio
 from types import SimpleNamespace
