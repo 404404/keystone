@@ -2735,7 +2735,8 @@ class AiPortService:
         active: str | None, profile: str | None = None, reason: str | None = None, restart: bool = False,
         dimensions: tuple[int, int] | None = None,
     ) -> None:
-        changed = cam.analysis_relay is not relay or restart
+        dimensions = dimensions or getattr(relay, "video_dimensions", None)
+        changed = cam.analysis_relay is not relay or cam.analysis_dimensions != dimensions or restart
         cam.analysis_relay = relay
         cam.analysis_active, cam.analysis_profile, cam.analysis_reason = active, profile, reason
         if not changed:
@@ -2744,7 +2745,7 @@ class AiPortService:
         cam.analysis_revision += 1
         if active == "profile":
             cam.analysis_decoder_failure = None
-        cam.analysis_dimensions = dimensions or getattr(relay, "video_dimensions", None)
+        cam.analysis_dimensions = dimensions
         cam.latest_frame, cam.latest_frame_at, cam.latest_frame_identity = b"", 0.0, None
         task, cam.analyzer_task = cam.analyzer_task, None
         if task is not None:

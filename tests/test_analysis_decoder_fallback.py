@@ -204,3 +204,65 @@ async def test_manager_ignores_failure_after_relay_media_recovers(tmp_path, monk
         manager.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await manager
+
+
+async def test_main_fallback_refreshes_dimensions_on_same_relay(tmp_path, monkeypatch):
+    import contextlib
+
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.analysis_stream, cam.analysis_fallback = "substream", "main"
+    cam.relay = SimpleNamespace(stream_established=True, video_dimensions=(2560, 1440))
+    monkeypatch.setattr(aiport, "discover_onvif_substream", AsyncMock(return_value=None))
+    ensure = Mock()
+    monkeypatch.setattr(svc, "_ensure_analyzer", ensure)
+    first, resume, second = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    sleeps = 0
+
+    class ControlledAsyncio:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        async def sleep(self, _delay):
+            nonlocal sleeps
+            sleeps += 1
+            if sleeps == 1:
+                first.set()
+                await resume.wait()
+            else:
+                second.set()
+                await asyncio.Event().wait()
+
+    monkeypatch.setattr(aiport, "asyncio", ControlledAsyncio())
+    manager = asyncio.create_task(svc._manage_analysis_stream(cam))
+    analyzer = None
+    try:
+        await asyncio.wait_for(first.wait(), 2)
+        assert cam.analysis_active == "main"
+        assert cam.analysis_dimensions == (2560, 1440)
+        revision = cam.analysis_revision
+        started = asyncio.Event()
+
+        async def running_analyzer():
+            started.set()
+            await asyncio.Event().wait()
+
+        analyzer = cam.analyzer_task = asyncio.create_task(running_analyzer())
+        await started.wait()
+        cam.latest_frame = b"stale"
+        cam.relay.video_dimensions = (1920, 1080)
+        resume.set()
+        await asyncio.wait_for(second.wait(), 2)
+        assert cam.analysis_relay is cam.relay
+        assert cam.analysis_dimensions == (1920, 1080)
+        assert cam.analysis_revision == revision + 1
+        assert analyzer.cancelled()
+        assert cam.latest_frame == b""
+        assert ensure.call_count == 2
+    finally:
+        manager.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await manager
+        if analyzer is not None:
+            analyzer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await analyzer
