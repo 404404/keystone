@@ -12,6 +12,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -37,7 +38,13 @@ from .config import DEFAULT_THUMBNAIL_PRIORITY, AccelerationConfig
 from .face import DetectedFace, crop_square_jpeg
 from .lpr import PlateDetection, plate_recognition_attrs
 from .native_face import build_face_track_attributes, face_mask, link_person_tracker
-from .ort_runtime import create_onnx_session, session_provider_label
+from .ort_runtime import (
+    GuardedSession,
+    InvalidInferenceOutput,
+    StaleInferenceResult,
+    create_onnx_session,
+    session_provider_label,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -284,6 +291,7 @@ class YoloxDetector:
                 "precision": getattr(self.acceleration, "openvino_precision", None),
                 "actualProvider": self.active_provider,
                 "fallbackReason": fallback,
+                **(self._session.reliability_status() if isinstance(self._session, GuardedSession) else {}),
             },
         }
 
@@ -315,6 +323,9 @@ class YoloxDetector:
             acceleration=self.acceleration,
             graph_cache_dir=self.cache_dir,
             allow_openvino=True,
+            openvino_require_finite=True,
+            openvino_retry_errors=True,
+            output_validator=partial(self._validate_outputs, predictions=self._grids.shape[1]),
             allow_cuda=True,
             allow_migraphx=True,
             # The CoreML speedup for YOLOX required the ALL compute-unit setting.
@@ -340,13 +351,17 @@ class YoloxDetector:
         image_bytes: bytes,
         *,
         confidence_threshold: float | Mapping[str, float] | None = None,
+        result_is_current: Callable[[], bool] | None = None,
     ) -> list[Detection]:
         await self.prepare()
         started = time.perf_counter()
         try:
             detections = await asyncio.to_thread(
-                self._detect_sync, image_bytes, confidence_threshold=confidence_threshold
+                self._detect_sync, image_bytes, confidence_threshold=confidence_threshold,
+                result_is_current=result_is_current,
             )
+        except StaleInferenceResult:
+            raise
         except Exception:
             self._inference_failures += 1
             self._last_infer_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -361,6 +376,7 @@ class YoloxDetector:
         crops: Sequence[tuple[float, float, float, float]],
         *,
         confidence_threshold: float | Mapping[str, float] | None = None,
+        result_is_current: Callable[[], bool] | None = None,
     ) -> list[Detection]:
         """Detect inside normalized [x1, y1, x2, y2] crops, with boxes on the whole image.
 
@@ -372,6 +388,7 @@ class YoloxDetector:
             image_bytes,
             crops,
             confidence_threshold=confidence_threshold,
+            result_is_current=result_is_current,
         )
 
     def crop_size_for_dimensions(self, width: int, height: int) -> tuple[float, float] | None:
@@ -394,11 +411,13 @@ class YoloxDetector:
         image_bytes: bytes,
         *,
         confidence_threshold: float | Mapping[str, float] | None = None,
+        result_is_current: Callable[[], bool] | None = None,
     ) -> list[Detection]:
         with Image.open(BytesIO(image_bytes)) as img:
             rgb = img.convert("RGB")
         return self._detections(
-            rgb, (0, 0, *rgb.size), rgb.size, confidence_threshold=confidence_threshold
+            rgb, (0, 0, *rgb.size), rgb.size, confidence_threshold=confidence_threshold,
+            result_is_current=result_is_current,
         )
 
     def _detect_crops_sync(
@@ -407,6 +426,7 @@ class YoloxDetector:
         crops: Sequence[tuple[float, float, float, float]],
         *,
         confidence_threshold: float | Mapping[str, float] | None = None,
+        result_is_current: Callable[[], bool] | None = None,
     ) -> list[Detection]:
         with Image.open(BytesIO(image_bytes)) as img:
             rgb = img.convert("RGB")
@@ -427,6 +447,7 @@ class YoloxDetector:
                     (w, h),
                     from_crop=True,
                     confidence_threshold=confidence_threshold,
+                    result_is_current=result_is_current,
                 )
             )
         # Crops can overlap, so an object inside two of them is found twice.
@@ -438,6 +459,17 @@ class YoloxDetector:
             out.extend(group[i] for i in _nms(boxes, scores, self.nms_threshold))
         return out
 
+    @staticmethod
+    def _validate_outputs(outputs: Any, *, predictions: int) -> None:
+        if not isinstance(outputs, (list, tuple)) or len(outputs) != 1:
+            raise InvalidInferenceOutput("invalid inference output count")
+        raw = outputs[0]
+        if (not isinstance(raw, np.ndarray) or raw.shape != (1, predictions, 85)
+                or not np.issubdtype(raw.dtype, np.floating)):
+            raise InvalidInferenceOutput("invalid inference output shape or dtype")
+        if not np.isfinite(raw).all():
+            raise InvalidInferenceOutput("non-finite inference output")
+
     def _detections(
         self,
         image: Image.Image,
@@ -446,6 +478,7 @@ class YoloxDetector:
         *,
         from_crop: bool = False,
         confidence_threshold: float | Mapping[str, float] | None = None,
+        result_is_current: Callable[[], bool] | None = None,
     ) -> list[Detection]:
         """Run YOLOX on ``image``, which covers pixel ``bounds`` of a frame of ``size``."""
         crop_w, crop_h = image.size
@@ -463,7 +496,8 @@ class YoloxDetector:
         canvas[:new_h, :new_w, :] = arr_rgb[:, :, ::-1]  # RGB -> BGR
         blob = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None, ...])
 
-        raw = self._session.run(None, {self._input_name: blob})[0]
+        options = {"result_is_current": result_is_current} if result_is_current is not None else {}
+        raw = self._session.run(None, {self._input_name: blob}, **options)[0]
         preds = raw.copy()
         preds[..., :2] = (preds[..., :2] + self._grids) * self._strides
         preds[..., 2:4] = np.exp(np.clip(preds[..., 2:4], -10.0, 10.0)) * self._strides

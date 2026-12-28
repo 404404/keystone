@@ -276,6 +276,28 @@ def outputs_are_finite(outputs: list[Any]) -> bool:
     )
 
 
+class InvalidInferenceOutput(ValueError):
+    """The model returned an unusable result, including non-finite values."""
+
+
+class StaleInferenceResult(Exception):
+    """The frame was invalidated before an inference could be retried or used."""
+
+
+def _retryable_accelerator_error(exc: Exception) -> bool:
+    # Invalid inputs are programming/configuration errors and must not switch backends.
+    if isinstance(exc, InvalidInferenceOutput):
+        return True
+    if isinstance(exc, (ValueError, TypeError, KeyError, IndexError)):
+        return False
+    message = str(exc).lower()
+    if any(text in message for text in ("invalid input", "input shape", "input tensor", "invalid argument")):
+        return False
+    return isinstance(exc, RuntimeError) or type(exc).__name__ in {
+        "EPFail", "RuntimeException", "Fail", "EngineError",
+    }
+
+
 # ---------------------------------------------------------------------------
 # Inference health: every session records the outcome of each run().
 # ---------------------------------------------------------------------------
@@ -325,10 +347,20 @@ class GuardedSession:
         openvino_require_finite: bool = False,
         openvino_retry_errors: bool = False,
         accelerated_factory: Callable[[], Any] | None = None,
+        output_validator: Callable[[Any], None] | None = None,
     ) -> None:
         self._backend = (session, cpu_fallback)
         self._openvino_require_finite = openvino_require_finite
         self._openvino_retry_errors = openvino_retry_errors
+        self._output_validator = output_validator
+        self._fallback_lock = threading.Lock()
+        self._fallback_init_error: str | None = None
+        self._backend_generation = 0
+        self._fallback_count = 0
+        self._nonfinite_count = 0
+        self._cpu_retry_success = 0
+        self._cpu_retry_failure = 0
+        self._transition_at: int | None = None
         # Rebuilds the accelerated session after an inference fallback (CUDA and
         # MIGraphX only). It raises unless the new session activates ``provider``.
         self._gpu_provider = provider
@@ -354,7 +386,10 @@ class GuardedSession:
         with _REGISTRY_LOCK:
             _REGISTRY.setdefault(label, weakref.WeakSet()).add(self)
 
-    def run(self, *args: Any, check_openvino_outputs: bool = True, **kwargs: Any) -> Any:
+    def run(
+        self, *args: Any, check_openvino_outputs: bool = True,
+        result_is_current: Callable[[], bool] | None = None, **kwargs: Any,
+    ) -> Any:
         if self._gpu_factory is not None:
             self._maybe_return_to_gpu()
         # Snapshot the provider with the backend so a concurrent fallback does
@@ -362,8 +397,13 @@ class GuardedSession:
         with self._lock:
             session, cpu_fallback = self._backend
             provider = self.provider
+            generation = self._backend_generation
         try:
-            if cpu_fallback is not None and not self._openvino_require_finite:
+            if self._output_validator is not None:
+                out, provider = self._run_validated(
+                    session, cpu_fallback, provider, generation, args, kwargs, result_is_current,
+                )
+            elif cpu_fallback is not None and not self._openvino_require_finite:
                 try:
                     out = self._run_with_fallback(session, *args, **kwargs)
                 finally:
@@ -395,9 +435,13 @@ class GuardedSession:
                     out = cpu.run(*args, **kwargs)
                     if not outputs_are_finite(out):
                         raise ValueError("non-finite inference output on CPU")
+        except StaleInferenceResult:
+            raise
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
             with self._lock:
+                if self._output_validator is not None:
+                    provider = self.provider
                 self.runs += 1
                 self.failures += 1
                 self.consecutive_failures += 1
@@ -412,6 +456,107 @@ class GuardedSession:
         if provider_uses_gpu(provider):
             GPU_WATCHDOG.report_success()
         return out
+
+    def _run_validated(
+        self, session: Any, cpu_fallback: Callable[[], Any] | None, provider: str, generation: int,
+        args: tuple[Any, ...], kwargs: dict[str, Any], result_is_current: Callable[[], bool] | None,
+    ) -> tuple[Any, str]:
+        def require_current() -> None:
+            if result_is_current is not None and not result_is_current():
+                raise StaleInferenceResult("stale inference frame")
+
+        require_current()
+        try:
+            out = session.run(*args, **kwargs)
+            self._output_validator(out)
+        except Exception as exc:
+            if isinstance(exc, InvalidInferenceOutput) and "non-finite" in str(exc):
+                with self._lock:
+                    self._nonfinite_count += 1
+            accelerated = provider_uses_gpu(provider) or provider in {CUDA_EP, MIGRAPHX_EP, COREML_EP}
+            if cpu_fallback is None or not accelerated or not _retryable_accelerator_error(exc):
+                raise
+            reason = (str(exc) if isinstance(exc, InvalidInferenceOutput)
+                      else f"GPU inference failure ({type(exc).__name__})")
+            session = self._validated_switch_to_cpu(session, cpu_fallback, reason, exc)
+            provider = CPU_EP
+            require_current()
+            out = self._validated_cpu_retry(session, args, kwargs)
+            require_current()
+            return out, provider
+
+        if provider.startswith(OPENVINO_EP) and _session_dropped_openvino(session):
+            self._record_ort_cpu_switch(session)
+        # A concurrent call may have switched the shared session while this GPU
+        # request was in flight. Never publish that old backend's result.
+        with self._lock:
+            current, _ = self._backend
+            current_provider = self.provider
+            current_generation = self._backend_generation
+        require_current()
+        if current is not session or current_generation != generation:
+            out = self._validated_cpu_retry(current, args, kwargs)
+            require_current()
+            return out, current_provider
+        return out, provider
+
+    def _validated_switch_to_cpu(
+        self, failed: Any, factory: Callable[[], Any], reason: str, error: Exception,
+    ) -> Any:
+        # Serialize construction without holding the state lock during model loading.
+        with self._fallback_lock:
+            with self._lock:
+                current, _ = self._backend
+                if current is not failed:
+                    return current
+                if self._fallback_init_error is not None:
+                    raise RuntimeError(self._fallback_init_error)
+            if not isinstance(error, InvalidInferenceOutput):
+                GPU_WATCHDOG.report(self.label, self.provider, f"{type(error).__name__}: {error}")
+            try:
+                cpu = factory()
+            except Exception as exc:
+                with self._lock:
+                    self._fallback_init_error = f"CPU fallback initialization failed ({type(exc).__name__})"
+                raise RuntimeError(self._fallback_init_error) from exc
+            with self._lock:
+                self._cpu_session = cpu
+                self._backend = (cpu, None)
+                self.provider = CPU_EP
+                self.fallback_reason = f"Inference failed: {reason}"[:_MAX_ERROR_CHARS]
+                self._backend_generation += 1
+                self._fallback_count += 1
+                self._transition_at = _now_ms()
+                if self._gpu_factory is not None:
+                    self._retry_at = _monotonic() + self._retry_delay
+            LOG.warning("%s switched to CPU after %s", self.label, reason)
+            return cpu
+
+    def _validated_cpu_retry(self, session: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        try:
+            out = session.run(*args, **kwargs)
+            self._output_validator(out)
+        except Exception:
+            with self._lock:
+                self._cpu_retry_failure += 1
+            raise
+        with self._lock:
+            self._cpu_retry_success += 1
+        return out
+
+    def reliability_status(self) -> dict[str, Any]:
+        with self._lock:
+            session = self._backend[0]
+            return {
+                "requestedExecutionProvider": self.requested_provider, "effectiveProvider": self.provider,
+                "executionDevices": (["CPU"] if self.provider == CPU_EP
+                                     else getattr(session, "execution_devices", None)),
+                "executionPrecision": getattr(session, "inference_precision", None),
+                "fallbackCount": self._fallback_count, "nonFiniteOutputCount": self._nonfinite_count,
+                "cpuRetrySuccess": self._cpu_retry_success, "cpuRetryFailure": self._cpu_retry_failure,
+                "backendGeneration": self._backend_generation, "lastTransitionTime": self._transition_at,
+                "recoveryState": "cpu_fallback" if self._fallback_count else "not_requested",
+            }
 
     def _run_with_fallback(self, session: Any, *args: Any, **kwargs: Any) -> Any:
         try:
@@ -486,6 +631,8 @@ class GuardedSession:
             else:
                 self._backend = (session, self._cpu_fallback)
                 self.provider = self._gpu_provider
+                self._backend_generation += 1
+                self._transition_at = _now_ms()
                 self.fallback_reason = None
                 self._retry_at = None
                 self._recovered_at = now
@@ -497,9 +644,13 @@ class GuardedSession:
 
     def _record_ort_cpu_switch(self, session: Any) -> None:
         with self._lock:
-            if self.wrapped is session:
+            if self.wrapped is session and self.provider != CPU_EP:
                 self._backend = (session, None)
                 self.provider = CPU_EP
+                if self._output_validator is not None:
+                    self._backend_generation += 1
+                    self._fallback_count += 1
+                    self._transition_at = _now_ms()
                 self.fallback_reason = (
                     self.fallback_reason or "ONNX Runtime switched to CPU during inference."
                 )
@@ -1029,6 +1180,13 @@ class _OpenVinoGpuSession:
             model = core.read_model(path)
             model.reshape(input_shapes)
         self._compiled = core.compile_model(model, device, config)
+        self.execution_devices = None
+        self.inference_precision = None
+        try:
+            self.execution_devices = list(self._compiled.get_property("EXECUTION_DEVICES"))
+            self.inference_precision = str(self._compiled.get_property("INFERENCE_PRECISION_HINT"))
+        except (AttributeError, RuntimeError):
+            pass
         self._inputs = [self._node_arg(port) for port in self._compiled.inputs]
         self._outputs = [self._node_arg(port) for port in self._compiled.outputs]
         self._output_index = {
@@ -1131,6 +1289,7 @@ def create_onnx_session(
     allow_migraphx: bool = False,
     openvino_require_finite: bool = False,
     openvino_retry_errors: bool = False,
+    output_validator: Callable[[Any], None] | None = None,
     label: str = "",
     verify: Callable[[], None] | None = None,
     graph_cache_dir: Path | None = None,
@@ -1223,12 +1382,14 @@ def create_onnx_session(
                     return GuardedSession(
                         session, label=tag, provider=active, cpu_fallback=create_cpu,
                         accelerated_factory=rebuild if ep in {CUDA_EP, MIGRAPHX_EP} else None,
+                        output_validator=output_validator,
                     ), active
                 fallback_reason = f"ONNX Runtime did not activate {ep}." if active == CPU_EP else None
                 LOG.warning("%s session for %s initialized on %s", ep, tag, active)
                 return GuardedSession(
                     session, label=tag, provider=active, requested_provider=ep,
                     fallback_reason=fallback_reason,
+                    output_validator=output_validator,
                 ), active
             except Exception as exc:
                 fallback_reason = f"Session initialization failed: {exc}"
@@ -1299,11 +1460,13 @@ def create_onnx_session(
                 fallback_reason=fallback_reason, cpu_fallback=create_cpu if openvino_require_finite else None,
                 openvino_require_finite=openvino_require_finite,
                 openvino_retry_errors=openvino_retry_errors,
+                output_validator=output_validator,
             ), active
         LOG.warning("%s for %s (device=%s): %s Using CPU.", OPENVINO_EP, tag, resolved_device, fallback_reason)
         return GuardedSession(
             create_cpu(), label=tag, provider=CPU_EP, requested_provider=requested_provider,
             fallback_reason=fallback_reason,
+            output_validator=output_validator,
         ), CPU_EP
 
     if resolved_device is not None:
@@ -1358,6 +1521,7 @@ def create_onnx_session(
                 fallback_reason=fallback_reason, cpu_fallback=create_cpu if require_finite else None,
                 openvino_require_finite=require_finite,
                 openvino_retry_errors=openvino_retry_errors,
+                output_validator=output_validator,
             )
             LOG.debug(
                 "Created ONNX session for %s using %s (threads=%d, cache=%s)",
@@ -1371,4 +1535,5 @@ def create_onnx_session(
     return GuardedSession(
         create_cpu(), label=tag, provider=CPU_EP, requested_provider=requested_provider,
         fallback_reason=fallback_reason,
+        output_validator=output_validator,
     ), CPU_EP
