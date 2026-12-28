@@ -238,8 +238,11 @@ def test_cpu_initialization_failure_retries_after_cooldown(monkeypatch):
         raise RuntimeError("GPU execution failed")
 
     session = GuardedSession(
-        Session(fail_gpu), label="test:retry", provider=OPENVINO_EP + "(GPU)",
-        cpu_fallback=make_cpu, output_validator=lambda _: None,
+        Session(fail_gpu),
+        label="test:retry",
+        provider=OPENVINO_EP + "(GPU)",
+        cpu_fallback=make_cpu,
+        output_validator=lambda _: None,
     )
     for _ in range(2):
         with pytest.raises(RuntimeError, match="CPU fallback initialization failed"):
@@ -263,8 +266,11 @@ def test_cpu_retry_result_is_discarded_if_backend_changes():
         return prediction()
 
     session = GuardedSession(
-        Session(fail_gpu), label="test:transition", provider=OPENVINO_EP + "(GPU)",
-        cpu_fallback=lambda: Session(slow_cpu), output_validator=lambda _: None,
+        Session(fail_gpu),
+        label="test:transition",
+        provider=OPENVINO_EP + "(GPU)",
+        cpu_fallback=lambda: Session(slow_cpu),
+        output_validator=lambda _: None,
     )
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(session.run, None, {})
@@ -287,8 +293,11 @@ def test_runtime_failure_does_not_expose_exception_text(monkeypatch):
         raise RuntimeError("sensitive-test-marker")
 
     session = GuardedSession(
-        Session(fail), label="test:redaction", provider=OPENVINO_EP + "(GPU)",
-        cpu_fallback=lambda: Session(fail), output_validator=lambda _: None,
+        Session(fail),
+        label="test:redaction",
+        provider=OPENVINO_EP + "(GPU)",
+        cpu_fallback=lambda: Session(fail),
+        output_validator=lambda _: None,
     )
     with pytest.raises(RuntimeError):
         session.run(None, {})

@@ -195,9 +195,14 @@ def test_person_walk_keeps_event_order_across_gpu_fallback():
         if not limiter.admit(ms, 2.0, ms >= 10_000):
             continue
         detections = samples.get(ms, [])
-        events.extend(tracker.update(
-            detections, _painted_person_jpeg(detections), wall_ms=100_000 + ms, stream_ms=ms,
-        ))
+        events.extend(
+            tracker.update(
+                detections,
+                _painted_person_jpeg(detections),
+                wall_ms=100_000 + ms,
+                stream_ms=ms,
+            )
+        )
     visits = _visits(events)
     assert len(visits) == 3
     assert all(enter["clockStream"] <= leave["clockStream"] for enter, leave in visits)

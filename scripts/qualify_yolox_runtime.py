@@ -219,10 +219,17 @@ def qualify(model_dir):
         blob = input_blob(sample, cpu.input_size)
         outputs = [obj._session.run(None, {obj._input_name: blob})[0] for obj in (cpu, gpu)]
         difference = np.abs(outputs[0].astype(np.float64) - outputs[1].astype(np.float64))
-        emit(kind="numeric_comparison", width=width, height=height, shape=list(outputs[0].shape),
-             max_abs=float(difference.max()), mean_abs=float(difference.mean()),
-             cpu_detections=len(cpu._detect_sync(sample)), gpu_detections=len(gpu._detect_sync(sample)),
-             real_target_accuracy="INSUFFICIENT")
+        emit(
+            kind="numeric_comparison",
+            width=width,
+            height=height,
+            shape=list(outputs[0].shape),
+            max_abs=float(difference.max()),
+            mean_abs=float(difference.mean()),
+            cpu_detections=len(cpu._detect_sync(sample)),
+            gpu_detections=len(gpu._detect_sync(sample)),
+            real_target_accuracy="INSUFFICIENT",
+        )
     for fault in ("exception", "nan", "inf", "negative_inf", "shape", "dtype"):
         for workers in (1, 2, 3, 4):
             obj, count = injected_detector(gpu, fault, workers)
