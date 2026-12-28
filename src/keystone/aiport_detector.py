@@ -39,10 +39,14 @@ from .face import DetectedFace, crop_square_jpeg
 from .lpr import PlateDetection, plate_recognition_attrs
 from .native_face import build_face_track_attributes, face_mask, link_person_tracker
 from .ort_runtime import (
+    CPU_EP,
+    OPENVINO_EP,
     GuardedSession,
     InvalidInferenceOutput,
     StaleInferenceResult,
     create_onnx_session,
+    forces_cpu,
+    openvino_targets_gpu,
     session_provider_label,
 )
 
@@ -257,6 +261,21 @@ class YoloxDetector:
     @property
     def active_provider(self) -> str:
         return session_provider_label(self._session) if self._session is not None else "unloaded"
+
+    @property
+    def gpu_fallback_active(self) -> bool:
+        """True only for an accelerated session that actually fell back to CPU."""
+        session = self._session
+        if not isinstance(session, GuardedSession) or session.provider != CPU_EP:
+            return False
+        if session.reliability_status()["fallbackCount"]:
+            return True
+        label = f"aiport:{self.variant}"
+        return bool(
+            session.fallback_reason and session.requested_provider.startswith(OPENVINO_EP)
+            and self.acceleration is not None and not forces_cpu(self.acceleration, label)
+            and openvino_targets_gpu(self.acceleration.openvino_device)
+        )
 
     @property
     def ready(self) -> bool:

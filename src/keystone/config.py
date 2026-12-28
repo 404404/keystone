@@ -571,6 +571,7 @@ class AiPortConfig:
     detector_auto_download: bool = True
     detector_threads: int = 2
     detect_fps: float = 1.0
+    gpu_fallback_limit_fps: bool = False  # Limit YOLOX frame inference to 1 FPS after GPU fallback.
     inference_mode: str = "adaptive"  # "adaptive" | "fixed"
     inference_concurrency: int | None = None  # None preserves the existing thread-derived limit
     camera_clock: str = ""  # Experimental: ALL or one Protect camera device ID
@@ -1618,6 +1619,7 @@ def load_config(
         ("AIPORT_REENTRY_SECONDS", cfg.aiport, "reentry_seconds", float),
         ("AIPORT_THUMBNAIL_PRIORITY", cfg.aiport, "thumbnail_priority", _as_str_list),
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
+        ("AIPORT_GPU_FALLBACK_LIMIT_FPS", cfg.aiport, "gpu_fallback_limit_fps", _as_bool),
         ("AIPORT_INFERENCE_MODE", cfg.aiport, "inference_mode", str),
         ("AIPORT_INFERENCE_CONCURRENCY", cfg.aiport, "inference_concurrency", int),
         ("AIPORT_CAMERA_CLOCK", cfg.aiport, "camera_clock", str),

@@ -135,7 +135,12 @@ from .hd_snapshot import HdSnapshots
 from .history import HistoryStore
 from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_video_decode
-from .inference_policy import BASIC_TYPES, detection_coverage, inference_trigger
+from .inference_policy import (
+    BASIC_TYPES,
+    FallbackInferenceLimiter,
+    detection_coverage,
+    inference_trigger,
+)
 from .launchd import AIPORT_SOCKET, activated_sockets
 from .live_preview import LivePreviews, boxes_at
 from .lpr import (
@@ -6580,6 +6585,15 @@ class AiPortService:
             "analysisResolutionMeasuredAt": cam.analysis_output_measured_at,
             "analysisMaxWidth": self._effective_analysis_width(cam),
             "analysisFpsTarget": target_fps,
+            "configuredInferenceFps": target_fps,
+            "effectiveInferenceFps": (
+                min(target_fps, 1.0) if self.config.aiport.gpu_fallback_limit_fps
+                and isinstance(self.detector, YoloxDetector) and self.detector.gpu_fallback_active else target_fps
+            ),
+            "gpuFallbackFpsLimitActive": (
+                self.config.aiport.gpu_fallback_limit_fps and target_fps > 1
+                and isinstance(self.detector, YoloxDetector) and self.detector.gpu_fallback_active
+            ),
             "sourceFpsNominal": nominal_fps,
             "analysisSourceRateLimited": source_limited,
             "configuredAnalysisFps": cam.analysis_detect_fps,
@@ -8955,6 +8969,7 @@ class AiPortService:
                     )
                 buf = bytearray()
                 last_forced_infer = 0.0
+                fallback_limiter = FallbackInferenceLimiter()
                 read_wait_ms = 0.0
                 run_timeline_start_ms = cam.analyzer_timeline_ms
                 frame_buffer = cam.analysis_frame_buffer = BoundedAnalysisFrameBuffer()
@@ -9054,6 +9069,7 @@ class AiPortService:
                     snapshots=snapshot_frames,
                     state=run_state,
                     replay_video=video,
+                    limiter=fallback_limiter,
                 ) -> str:
                     nonlocal baseline_seeded, last_forced_infer, read_clock_epoch
                     nonlocal read_clock_offset_ms
@@ -9063,6 +9079,18 @@ class AiPortService:
                         return frame_is_current(frame) and analysis_result_expiry_reason(
                             frame, processing_started_mono, time.monotonic(),
                         ) is None
+
+                    def admit_inference() -> bool:
+                        if not self.config.aiport.gpu_fallback_limit_fps:
+                            return True
+                        timestamp_ms = (
+                            frame.frame_mono_ms if frame.frame_mono_ms is not None
+                            else frame.received_mono * 1000
+                        )
+                        return limiter.admit(
+                            timestamp_ms, detect_fps,
+                            isinstance(self.detector, YoloxDetector) and self.detector.gpu_fallback_active,
+                        )
 
                     if not frame_is_current(frame):
                         return FRAME_PROCESS_GENERATION_INVALIDATED
@@ -9173,6 +9201,9 @@ class AiPortService:
                     has_motion = motion_gate.has_motion(frame_bytes) or cam.tracker.camera_motion is True
                     last_idle_ref = None
                     if inference_needed and not baseline_seeded and cam.tracker.camera_motion is not True and not motion_clock_changed:
+                        if not admit_inference():
+                            cam.inference_schedule_counts["skip_gpu_fallback_limit"] += 1
+                            return FRAME_PROCESS_COMPLETED
                         cam.inference_schedule_counts["baseline"] += 1
                         last_forced_infer = now_mono
                         with self._live_detection(), _inference_frame_scope(current_inference_frame):
@@ -9231,6 +9262,11 @@ class AiPortService:
                         forced=now_mono - last_forced_infer >= FORCED_INFERENCE_INTERVAL_S,
                     ) if inference_needed else ""
                     should_infer = bool(trigger)
+                    if should_infer and not admit_inference():
+                        cam.inference_schedule_counts["skip_gpu_fallback_limit"] += 1
+                        # A deliberately unsampled frame is not an empty detection.
+                        # Keep the tracker state until the next admitted observation.
+                        return FRAME_PROCESS_COMPLETED
                     if trigger:
                         cam.inference_schedule_counts[trigger] += 1
                     else:

@@ -1,10 +1,25 @@
 """Per-camera inference scheduling and detection-zone diagnostics."""
 
 from collections.abc import Collection, Sequence
+from dataclasses import dataclass
 from typing import Protocol
 
 BASIC_TYPES = ("person", "vehicle", "animal")
 INFERENCE_MODES = ("adaptive", "fixed")
+
+
+@dataclass
+class FallbackInferenceLimiter:
+    """Limit frame inference after a GPU fallback without changing the reader."""
+
+    last_admitted_ms: float | None = None
+
+    def admit(self, timestamp_ms: float, configured_fps: float, fallback_active: bool) -> bool:
+        if (fallback_active and configured_fps > 1 and self.last_admitted_ms is not None
+                and timestamp_ms - self.last_admitted_ms < 1000):
+            return False
+        self.last_admitted_ms = timestamp_ms
+        return True
 
 
 class Zone(Protocol):
