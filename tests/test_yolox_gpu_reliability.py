@@ -221,3 +221,76 @@ def test_invalid_cpu_output_is_not_an_empty_detection(tmp_path, monkeypatch):
     detector, _ = make_detector(tmp_path, monkeypatch, fail, lambda *_: prediction(np.nan))
     with pytest.raises(ort_runtime.InvalidInferenceOutput, match="non-finite"):
         detector._detect_sync(image_bytes())
+
+
+def test_cpu_initialization_failure_retries_after_cooldown(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(ort_runtime, "_monotonic", lambda: clock[0])
+    attempts = []
+
+    def make_cpu():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("temporary allocation failure")
+        return Session(lambda *_: prediction())
+
+    def fail_gpu(*_):
+        raise RuntimeError("GPU execution failed")
+
+    session = GuardedSession(
+        Session(fail_gpu), label="test:retry", provider=OPENVINO_EP + "(GPU)",
+        cpu_fallback=make_cpu, output_validator=lambda _: None,
+    )
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="CPU fallback initialization failed"):
+            session.run(None, {})
+    assert len(attempts) == 1
+    clock[0] += 61
+    assert session.run(None, {})[0].shape == (1, 3549, 85)
+    assert len(attempts) == 2
+    assert session.provider == CPU_EP
+
+
+def test_cpu_retry_result_is_discarded_if_backend_changes():
+    entered, release = Event(), Event()
+
+    def fail_gpu(*_):
+        raise RuntimeError("GPU execution failed")
+
+    def slow_cpu(*_):
+        entered.set()
+        assert release.wait(5)
+        return prediction()
+
+    session = GuardedSession(
+        Session(fail_gpu), label="test:transition", provider=OPENVINO_EP + "(GPU)",
+        cpu_fallback=lambda: Session(slow_cpu), output_validator=lambda _: None,
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(session.run, None, {})
+        assert entered.wait(5)
+        try:
+            with session._lock:
+                session._backend = (Session(lambda *_: prediction()), None)
+                session.provider = OPENVINO_EP + "(GPU)"
+                session._backend_generation += 1
+        finally:
+            release.set()
+        with pytest.raises(ort_runtime.StaleInferenceResult):
+            pending.result(timeout=5)
+
+
+def test_runtime_failure_does_not_expose_exception_text(monkeypatch):
+    monkeypatch.setattr(ort_runtime.GPU_WATCHDOG, "report", lambda *_: None)
+
+    def fail(*_):
+        raise RuntimeError("sensitive-test-marker")
+
+    session = GuardedSession(
+        Session(fail), label="test:redaction", provider=OPENVINO_EP + "(GPU)",
+        cpu_fallback=lambda: Session(fail), output_validator=lambda _: None,
+    )
+    with pytest.raises(RuntimeError):
+        session.run(None, {})
+    assert "sensitive-test-marker" not in (session.last_error or "")
+    assert "sensitive-test-marker" not in (session.fallback_reason or "")

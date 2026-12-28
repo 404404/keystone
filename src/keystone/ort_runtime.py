@@ -355,6 +355,8 @@ class GuardedSession:
         self._output_validator = output_validator
         self._fallback_lock = threading.Lock()
         self._fallback_init_error: str | None = None
+        self._fallback_retry_at = 0.0
+        self._fallback_retry_delay = 5.0
         self._backend_generation = 0
         self._fallback_count = 0
         self._nonfinite_count = 0
@@ -438,7 +440,10 @@ class GuardedSession:
         except StaleInferenceResult:
             raise
         except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
+            if self._output_validator is not None:
+                error = "DEVICE_LOST" if is_device_lost_error(str(exc)) else f"{type(exc).__name__}: inference failed"
+            else:
+                error = f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
             with self._lock:
                 if self._output_validator is not None:
                     provider = self.provider
@@ -476,8 +481,11 @@ class GuardedSession:
             accelerated = provider_uses_gpu(provider) or provider in {CUDA_EP, MIGRAPHX_EP, COREML_EP}
             if cpu_fallback is None or not accelerated or not _retryable_accelerator_error(exc):
                 raise
-            reason = (str(exc) if isinstance(exc, InvalidInferenceOutput)
-                      else f"GPU inference failure ({type(exc).__name__})")
+            if isinstance(exc, InvalidInferenceOutput):
+                reason = ("non-finite inference output" if "non-finite" in str(exc)
+                          else "invalid inference output")
+            else:
+                reason = f"GPU inference failure ({type(exc).__name__})"
             session = self._validated_switch_to_cpu(session, cpu_fallback, reason, exc)
             provider = CPU_EP
             require_current()
@@ -495,6 +503,8 @@ class GuardedSession:
             current_generation = self._backend_generation
         require_current()
         if current is not session or current_generation != generation:
+            if current_provider != CPU_EP:
+                raise StaleInferenceResult("superseded inference backend")
             out = self._validated_cpu_retry(current, args, kwargs)
             require_current()
             return out, current_provider
@@ -508,18 +518,25 @@ class GuardedSession:
             with self._lock:
                 current, _ = self._backend
                 if current is not failed:
+                    if self.provider != CPU_EP:
+                        raise StaleInferenceResult("superseded inference backend")
                     return current
-                if self._fallback_init_error is not None:
+                if self._fallback_init_error is not None and _monotonic() < self._fallback_retry_at:
                     raise RuntimeError(self._fallback_init_error)
             if not isinstance(error, InvalidInferenceOutput):
-                GPU_WATCHDOG.report(self.label, self.provider, f"{type(error).__name__}: {error}")
+                safe_error = "DEVICE_LOST" if is_device_lost_error(str(error)) else type(error).__name__
+                GPU_WATCHDOG.report(self.label, self.provider, safe_error)
             try:
                 cpu = factory()
             except Exception as exc:
                 with self._lock:
                     self._fallback_init_error = f"CPU fallback initialization failed ({type(exc).__name__})"
+                    self._fallback_retry_at = _monotonic() + self._fallback_retry_delay
+                    self._fallback_retry_delay = min(self._fallback_retry_delay * 2, 60.0)
                 raise RuntimeError(self._fallback_init_error) from exc
             with self._lock:
+                self._fallback_init_error = None
+                self._fallback_retry_at = 0.0
                 self._cpu_session = cpu
                 self._backend = (cpu, None)
                 self.provider = CPU_EP
@@ -542,6 +559,8 @@ class GuardedSession:
             raise
         with self._lock:
             self._cpu_retry_success += 1
+            if self._backend[0] is not session:
+                raise StaleInferenceResult("superseded inference backend")
         return out
 
     def reliability_status(self) -> dict[str, Any]:
