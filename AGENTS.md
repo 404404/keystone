@@ -40,3 +40,15 @@ Always deploy strictly through GitHub `origin/main`:
    - enforces monotonic fast-forward ordering (so a stale workstation can never overwrite a newer deploy),
    - extracts into an immutable release directory, syncs dependencies when `pyproject.toml` changes (preserving `onnxruntime-openvino`), swaps the `current` symlink atomically, restarts the service, and auto-rolls back if health checks fail.
 3. For target-host SSH/container coordinates and rollback commands, consult your infrastructure guide (e.g. a sibling `homeserver/AGENTS.md` or a gitignored `AGENTS.local.md` if present).
+
+
+## Diagnostic output safety
+
+- Use structured field allowlists for process, container and service diagnostics.
+- Never print raw process arguments, environments, complete container inspection data,
+  authentication headers, cookies, credential-bearing URLs or unfiltered media errors.
+- Parse sensitive material only in local memory. Return fixed classifications, counts
+  and explicitly approved metrics. Fail closed on unknown formats and exceptions.
+- Use synthetic credentials for tests. Keep sensitive diagnostic directories at 0700
+  and reports at 0600. Never commit credentials or host-specific operational details.
+- Follow the user's authorization boundaries for production changes and credential rotation.
