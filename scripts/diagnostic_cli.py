@@ -34,9 +34,12 @@ def safe_tags(tags):
 
 
 def run_safely(main):
+    previous_disable = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
         main()
     except Exception:
         print("DIAGNOSTIC_FAILED", file=sys.stderr)
         raise SystemExit(1) from None
+    finally:
+        logging.disable(previous_disable)

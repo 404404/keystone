@@ -1,6 +1,7 @@
 """Synthetic checks for diagnostic output boundaries."""
 
 import importlib.util
+import logging
 import subprocess
 import sys
 from pathlib import Path
@@ -30,8 +31,10 @@ def test_exceptions_are_not_echoed(capsys):
     def fail():
         raise ValueError("SYNTHETIC_SECRET")
 
+    previous_disable = logging.root.manager.disable
     try:
         cli.run_safely(fail)
     except SystemExit as exc:
         assert exc.code == 1
+    assert logging.root.manager.disable == previous_disable
     assert capsys.readouterr().err == "DIAGNOSTIC_FAILED\n"
