@@ -6,11 +6,11 @@ authorized image. No downloads, camera access or image copies are performed.
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 from pathlib import Path
 
+from diagnostic_cli import SafeArgumentParser, run_safely, safe_tags
 from keystone_perception.model_assets import YOLOX_SHA256
 
 from keystone.aiport_detector import YoloxDetector
@@ -85,7 +85,7 @@ def compare(cpu, gpu, threshold):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = SafeArgumentParser(description=__doc__)
     parser.add_argument("--samples", type=Path, required=True)
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--threshold", type=float, default=0.55)
@@ -125,11 +125,11 @@ def main():
         cpu, gpu = (obj._detect_sync(data) for obj in detectors)
         if "GPU" not in detectors[1].active_provider:
             raise RuntimeError("GPU fell back during comparison")
-        results.append(dict(index=index, tags=tags, **compare(cpu, gpu, args.threshold)))
+        results.append(dict(index=index, tags=safe_tags(tags), **compare(cpu, gpu, args.threshold)))
     print(
         json.dumps(dict(status="MEASURED", samples=len(results), results=results), allow_nan=False)
     )
 
 
 if __name__ == "__main__":
-    main()
+    run_safely(main)

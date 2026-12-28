@@ -6,7 +6,6 @@ It never reads application configuration or opens a camera connection.
 
 from __future__ import annotations
 
-import argparse
 import copy
 import hashlib
 import json
@@ -20,6 +19,7 @@ from pathlib import Path
 from threading import Barrier, Lock
 
 import numpy as np
+from diagnostic_cli import SafeArgumentParser, run_safely
 from keystone_perception.model_assets import YOLOX_SHA256
 from PIL import Image
 
@@ -411,7 +411,7 @@ def sustained(model_dir, mode, seconds):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = SafeArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument(
         "--mode", choices=("qualify", "steady", "fallback", "media"), default="qualify"
@@ -436,4 +436,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_safely(main)
