@@ -28,6 +28,7 @@ The UniFi Protect console Keystone connects to.
 | `control_port` | `7442` | `KEYSTONE_CONTROLLER_CONTROL_PORT` | UCP4 control WebSocket (`ds`) and AI Port avclient WSS |
 | `search_port` | `7443` | `KEYSTONE_CONTROLLER_SEARCH_PORT` | Find Anything NL Search WebSocket |
 | `media_port` | `7444` | `KEYSTONE_CONTROLLER_MEDIA_PORT` | Media export downloads and RAM callbacks |
+| `media_max_bytes` | `268435456` (256 MiB) | `KEYSTONE_CONTROLLER_MEDIA_MAX_BYTES` | Positive integer in bytes per worker media download. The worker rejects a declared `Content-Length` or decoded body larger than this limit. For larger exports, raise it to a value such as `536870912` (512 MiB). Find Anything search images keep their separate 6 MiB limit. |
 | `control_profile` | `device-service` | `KEYSTONE_CONTROLLER_PROFILE` | `device-service` for Protect 7.3+, `ucp4` for the strict subprotocol |
 | `auto_pin_tls` | `true` | `KEYSTONE_CONTROLLER_AUTO_PIN_TLS` | Pins Protect's TLS SHA-256 certificates on first connect when no fingerprint is pinned yet. With `false`, run [`keystone trust --pin`](/docs/reference/cli/#trust) before starting. |
 | `control_fingerprint` | empty | `KEYSTONE_CONTROLLER_FINGERPRINT` | Expected SHA-256 of the control/media certificate (`7442`/`7444`) |
@@ -84,12 +85,17 @@ The local status dashboard, `/api/status` and Prometheus `/metrics`. See [Dashbo
 | `enabled` | `true` | `KEYSTONE_WEB_ENABLED` | Serve the dashboard. Disable it, or give each instance a distinct `port`, when several Keystone processes share a host. |
 | `bind_host` | `127.0.0.1` | `KEYSTONE_WEB_BIND_HOST` | Localhost by default, so captions and metadata are not exposed unauthenticated on the LAN. Set `0.0.0.0` only on a trusted management network or behind an authenticating reverse proxy. |
 | `port` | `8088` | `KEYSTONE_WEB_PORT` | Dashboard port |
-| `external_origin` | `""` | `KEYSTONE_WEB_EXTERNAL_ORIGIN` | If a proxy terminates TLS, set the exact browser origin for Animals edits, e.g. `https://dashboard.example:8443`. Omit paths, trailing slashes and the default port. Empty uses the request scheme and host. Keystone ignores forwarded headers. |
+| `external_origin` | `""` | `KEYSTONE_WEB_EXTERNAL_ORIGIN` | One exact HTTPS origin for a dashboard behind a proxy that terminates TLS, e.g. `https://dashboard.example:8443`. Keystone uses the request scheme and host only when both origin settings are empty. |
+| `external_origins` | `[]` | `KEYSTONE_WEB_EXTERNAL_ORIGINS` | Exact HTTP or HTTPS origins for a dashboard reached through multiple URLs, e.g. `[https://dashboard.example, http://192.0.2.10:8088]`. Separate entries with commas in the environment variable. |
 | `allowed_clients` | `[]` | `KEYSTONE_WEB_ALLOWED_CLIENTS` | Optional IPs/CIDRs allowed to open the dashboard; other clients get `403` everywhere except `/healthz`. Empty allows any client. Keystone checks the connecting address, so behind a reverse proxy list the proxy and restrict browsers at the proxy. Comma-separated in the variable. |
 | `management_auth_mode` | `password` | `KEYSTONE_WEB_MANAGEMENT_AUTH_MODE` | Set `trusted_lan` to allow explicitly trusted direct clients to establish a management session without entering a password. The password remains configured for switching back. |
 | `management_trusted_clients` | `[]` | `KEYSTONE_WEB_MANAGEMENT_TRUSTED_CLIENTS` | Separate private IPs or CIDRs for management. Clients must also satisfy `allowed_clients` when it is set. An empty management list denies trusted access. |
 | `management_allowed_hosts` | `[]` | `KEYSTONE_WEB_MANAGEMENT_ALLOWED_HOSTS` | Exact dashboard host authorities, including non-default ports, for trusted management. Empty denies access. |
 | `management_allow_http` | `false` | `KEYSTONE_WEB_MANAGEMENT_ALLOW_HTTP` | Explicitly permits direct HTTP in trusted LAN mode. HTTP exposes session traffic to the network; use a protected network or HTTPS. Forwarded requests cannot establish trusted LAN access. |
+
+For Animals edits, photo uploads and threshold previews, Keystone accepts a browser's `Origin` if it matches either setting. The same check applies to dashboard perception requests when no bearer token is configured. If you set either origin option, include every origin you use, including your local URL. Keystone ignores forwarded headers.
+
+Use lowercase hostnames and write IPv4 addresses in full dotted decimal form. Omit paths (including Home Assistant Ingress prefixes), trailing slashes, default ports and wildcards.
 
 ## cameras [#cameras]
 

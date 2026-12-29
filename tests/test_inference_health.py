@@ -59,7 +59,7 @@ def test_guarded_session_counts_runs_and_marks_failing_after_consecutive_errors(
     assert health["consecutiveFailures"] == FAILING_AFTER
     assert health["failing"] is True
     assert health["provider"] == "OpenVINOExecutionProvider(GPU)"
-    assert health["lastError"].startswith("RuntimeError: [ONNXRuntimeError]")
+    assert health["lastError"] == "RuntimeError: GPU device lost"
     assert health["lastErrorAt"] >= health["lastSuccessAt"]
 
     # One success clears the streak.

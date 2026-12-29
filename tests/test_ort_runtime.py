@@ -1649,7 +1649,8 @@ def test_direct_analysis_profile_reader_uses_tcp_only_without_changing_default_a
     default_args = build_analyzer_ffmpeg_args(**common)
     profile_args = build_analyzer_ffmpeg_args(**common, restrict_rtsp_input=True)
 
-    assert "-protocol_whitelist" not in default_args
+    # Upstream now validates all RTSP inputs by default.
+    assert default_args[default_args.index("-protocol_whitelist") + 1]
     assert profile_args[profile_args.index("-rtsp_transport") + 1] == "tcp"
     whitelist = profile_args.index("-protocol_whitelist")
     assert profile_args[whitelist + 1] == "rtsp,tcp,tls"

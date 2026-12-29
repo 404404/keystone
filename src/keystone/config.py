@@ -12,6 +12,7 @@ import shlex
 import socket
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -19,6 +20,7 @@ from urllib.parse import urlsplit
 import yaml
 from keystone_perception.config import (
     DEFAULT_VISION_MODEL,
+    camera_allowed,
     normalize_camera_id,
 )
 from keystone_perception.config import VisionConfig as PerceptionVisionConfig
@@ -30,6 +32,21 @@ from .hw_probe import DEFAULT_VAAPI_DEVICE
 from .peer_networks import normalize_trusted_peers
 
 LOG = logging.getLogger(__name__)
+
+
+def _normalize_allowed_cameras(raw: Any, key: str) -> list[str]:
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    if not isinstance(raw, list):
+        raise ValueError(f"{key} must be a list or comma-separated string (got {raw!r})")
+    cameras_by_id: dict[str, str] = {}
+    for value in raw:
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            raise ValueError(f"{key} has invalid camera ID {value!r}")
+        camera_id = str(value).strip()
+        if camera_id:
+            cameras_by_id.setdefault(normalize_camera_id(camera_id), camera_id)
+    return list(cameras_by_id.values())
 
 
 def detect_local_ip(target_host: str = "192.168.1.1") -> str:
@@ -124,6 +141,7 @@ class ControllerConfig:
     trusted_peers: list[str] = field(default_factory=list)
     api_key: str = field(default="", repr=False)  # Optional Protect integration API key for camera names
     api_fingerprint: str = ""  # UniFi OS HTTPS (443) can use a different cert from Protect
+    media_max_bytes: int = 256 * 1024 * 1024
 
 
 @dataclass
@@ -434,6 +452,10 @@ class EnhanceConfig:
     max_output_side: int = 512  # Long side of the JPEG stored in Protect's enhancedImages
     jpeg_quality: int = 92
     idle_unload_seconds: int = 300  # 0 keeps the model resident once loaded
+    allowed_cameras: list[str] = field(default_factory=list)
+
+    def allows_camera(self, camera_id: str | None) -> bool:
+        return camera_allowed(self.allowed_cameras, camera_id)
 
 
 @dataclass
@@ -454,6 +476,10 @@ class SttConfig:
     max_audio_seconds: float = 120.0
     cuda_encoder: bool = False  # Requires fp32 and acceleration.provider: cuda
     window_seconds: float = 0.0  # openai only: JSON text with approximate window timestamps
+    allowed_cameras: list[str] = field(default_factory=list)
+
+    def allows_camera(self, camera_id: str | None) -> bool:
+        return camera_allowed(self.allowed_cameras, camera_id)
 
 
 @dataclass
@@ -508,6 +534,7 @@ class WebConfig:
     management_allowed_hosts: list[str] = field(default_factory=list)
     management_allow_http: bool = False
     external_origin: str = ""
+    external_origins: list[str] = field(default_factory=list)
 
 
 MIN_ANALYZE_WIDTH = 320
@@ -516,6 +543,8 @@ MIN_ANALYZE_WIDTH = 320
 DEFAULT_AUDIO_VAD_MIN_DBFS = -45.0
 DEFAULT_AUDIO_VAD_YAMNET_THRESHOLD = 0.20
 DEFAULT_AUDIO_ALARMS_MIN_DBFS = -42.0
+DEFAULT_TRANSCODE_BITRATE_KBPS = 8000
+DEFAULT_TRANSCODE_MAXRATE_KBPS = 12000
 
 
 @dataclass(frozen=True)
@@ -543,7 +572,7 @@ class OnvifMotionSource:
 class AiPortConfig:
     enabled: bool = False
     hostname: str = f"{DEFAULT_HOSTNAME}-aiport"
-    model: str = "UP AI PORT X"  # Supports up to 10x 1080p ONVIF cameras (3.0 capacity pts)
+    model: str = "UP AI PORT X"  # Protect allows 3.0 points for this profile.
     sysid: str = "0xa5f5"
     firmware_version: str = "5.0.0"
     mac: str = ""  # Auto-generated and persisted under <state_dir>/aiport if blank
@@ -591,6 +620,7 @@ class AiPortConfig:
     # motion blobs with the shared CLIP encoder to catch wildlife COCO YOLOX misses (e.g. squirrels).
     motion_crop_clip_animals: bool = True
     motion_threshold: float = 1.8
+    motion_jpeg_draft: bool = False
     confidence_threshold: float = 0.55
     leave_grace_seconds: float = 3.5
     reentry_seconds: float = 0.0
@@ -659,6 +689,8 @@ class AiPortConfig:
     package_clip_min_margin: float = 0.02
     package_scan_interval_seconds: float = 2.0
     package_threads: int = 2
+    transcode_bitrate_kbps: int = DEFAULT_TRANSCODE_BITRATE_KBPS
+    transcode_maxrate_kbps: int = DEFAULT_TRANSCODE_MAXRATE_KBPS
 
 
 @dataclass
@@ -767,6 +799,8 @@ class Config:
 
     def validate_controller(self) -> None:
         """Normalize and validate controller.* settings."""
+        if type(self.controller.media_max_bytes) is not int or self.controller.media_max_bytes <= 0:
+            raise ValueError("controller.media_max_bytes must be a positive integer")
         profile = (self.controller.control_profile or "device-service").strip().lower()
         if profile not in CONTROL_PROFILES:
             raise ValueError(
@@ -810,16 +844,19 @@ class Config:
         self.web.management_trusted_clients = normalize_management_networks(self.web.management_trusted_clients)
         self.web.management_allowed_hosts = normalize_management_hosts(self.web.management_allowed_hosts)
         origin = self.web.external_origin
-        if origin != "":
-            try:
-                url = URL(origin)
-                if (
-                    url.scheme != "https" or str(url.origin()) != origin
-                    or "*" in origin or any(c.isspace() for c in origin)
-                ):
-                    raise ValueError
-            except (TypeError, ValueError) as exc:
-                raise ValueError("web.external_origin must be an exact HTTPS origin, e.g. https://dashboard.example") from exc
+        if origin != "" and not _is_exact_origin(origin, legacy=True):
+            raise ValueError("web.external_origin must be an exact HTTPS origin, e.g. https://dashboard.example")
+
+        origins = self.web.external_origins
+        if not isinstance(origins, list) or any(not isinstance(entry, str) for entry in origins):
+            raise ValueError("web.external_origins must be a list of exact origins")
+        for index, entry in enumerate(origins):
+            if not _is_exact_origin(entry):
+                raise ValueError(
+                    f"web.external_origins[{index}] must be an exact HTTP(S) origin, "
+                    "e.g. http://192.0.2.10:8088 or https://dashboard.example"
+                )
+        self.web.external_origins = list(dict.fromkeys(origins))
 
         try:
             self.web.allowed_clients = normalize_trusted_peers(self.web.allowed_clients)
@@ -864,6 +901,7 @@ class Config:
             raise ValueError(window_error) from exc
         if stt.window_seconds != 0 and not 1 <= stt.window_seconds <= 30:
             raise ValueError(window_error)
+        stt.allowed_cameras = _normalize_allowed_cameras(stt.allowed_cameras, "stt.allowed_cameras")
 
     def validate_lpr(self) -> None:
         """Normalize lpr.* settings (raises ValueError on invalid values)."""
@@ -997,6 +1035,11 @@ class Config:
             if canonical not in thumbnail_priority:
                 thumbnail_priority.append(canonical)
         self.aiport.thumbnail_priority = thumbnail_priority
+        draft = self.aiport.motion_jpeg_draft
+        if isinstance(draft, str) and draft.strip().lower() in _BOOL_STRINGS:
+            self.aiport.motion_jpeg_draft = _as_bool(draft)
+        if not isinstance(self.aiport.motion_jpeg_draft, bool):
+            raise ValueError("aiport.motion_jpeg_draft must be a boolean")
         if isinstance(self.aiport.substream_discovery, str):
             self.aiport.substream_discovery = _as_bool(self.aiport.substream_discovery)
         if not isinstance(self.aiport.substream_discovery, bool):
@@ -1017,6 +1060,16 @@ class Config:
             if not 5 <= timeout <= 60:
                 raise ValueError(f"aiport.{key} must be between 5 and 60")
             setattr(self.aiport, key, timeout)
+
+        for key in ("transcode_bitrate_kbps", "transcode_maxrate_kbps"):
+            value = getattr(self.aiport, key)
+            if isinstance(value, str) and value.strip().isdecimal():
+                value = int(value)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"aiport.{key} must be a positive integer")
+            setattr(self.aiport, key, value)
+        if self.aiport.transcode_maxrate_kbps < self.aiport.transcode_bitrate_kbps:
+            raise ValueError("aiport.transcode_maxrate_kbps must be >= aiport.transcode_bitrate_kbps")
         self.validate_aiport_audio()
         self.validate_aiport_animals()
         self.validate_aiport_package()
@@ -1174,6 +1227,7 @@ class Config:
         enh.idle_unload_seconds = int(enh.idle_unload_seconds or 0)
         if enh.idle_unload_seconds < 0:
             raise ValueError("enhance.idle_unload_seconds must be >= 0")
+        enh.allowed_cameras = _normalize_allowed_cameras(enh.allowed_cameras, "enhance.allowed_cameras")
 
     def validate_acceleration(self) -> None:
         """Normalize and validate acceleration.* (raises ValueError on invalid values)."""
@@ -1347,21 +1401,9 @@ class Config:
             if kind not in normalized:
                 normalized.append(kind)
         self.vision.caption_object_types = normalized
-        allowed_cameras = self.vision.allowed_cameras
-        if isinstance(allowed_cameras, str):
-            allowed_cameras = allowed_cameras.split(",")
-        if not isinstance(allowed_cameras, list):
-            raise ValueError(
-                f"vision.allowed_cameras must be a list or comma-separated string (got {allowed_cameras!r})"
-            )
-        cameras_by_id: dict[str, str] = {}
-        for value in allowed_cameras:
-            if isinstance(value, bool) or not isinstance(value, (str, int)):
-                raise ValueError(f"vision.allowed_cameras has invalid camera ID {value!r}")
-            camera_id = str(value).strip()
-            if camera_id:
-                cameras_by_id.setdefault(normalize_camera_id(camera_id), camera_id)
-        self.vision.allowed_cameras = list(cameras_by_id.values())
+        self.vision.allowed_cameras = _normalize_allowed_cameras(
+            self.vision.allowed_cameras, "vision.allowed_cameras"
+        )
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
         if self.vision.provider == "openvino" and self.vision.frame_layout == "separate":
             # One labelled strip keeps prefill short on a local model: Qwen3-VL spends a token per
@@ -1404,6 +1446,23 @@ _BOOL_STRINGS = frozenset({"1", "true", "yes", "on", "0", "false", "no", "off"})
 
 def _as_bool(val: str) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _is_exact_origin(origin: str, *, legacy: bool = False) -> bool:
+    """Keep the original HTTPS-only rules for web.external_origin."""
+    try:
+        url = URL(origin)
+        if str(url.origin()) != origin or "*" in origin or any(c.isspace() for c in origin):
+            return False
+        if legacy:
+            return url.scheme == "https"
+        # Browsers parse hosts ending in a number as IPv4 and expand shorthand that yarl preserves.
+        host = url.raw_host or ""
+        if re.search(r"(?:^|\.)(?:[0-9]+|0x[0-9a-f]*)\.?$", host):
+            IPv4Address(host)
+        return url.scheme in ("http", "https")
+    except (TypeError, ValueError):
+        return False
 
 
 def _as_str_list(val: str) -> list[str]:
@@ -1535,6 +1594,11 @@ _UNRAID_DROPDOWN_ENV = {"VISION_PROVIDER", "ACCEL_PROVIDER", "ACCEL_FFMPEG_HWACC
 
 
 def _format_override_value(attr: str, value: Any) -> str:
+    # An override can replace an unvalidated YAML list containing a full URL with credentials.
+    if attr == "external_origins" and (
+        not isinstance(value, list) or not all(_is_exact_origin(entry) for entry in value)
+    ):
+        return "***"
     if (
         attr in {"api_key", "password", "token", "postgres_admin_url", "webhook_url"}
         or (attr.endswith(("_api_key", "_password", "_token")) and attr != "sync_postgres_password")
@@ -1589,6 +1653,7 @@ def load_config(
         ("CONTROLLER_CONTROL_PORT", cfg.controller, "control_port", int),
         ("CONTROLLER_SEARCH_PORT", cfg.controller, "search_port", int),
         ("CONTROLLER_MEDIA_PORT", cfg.controller, "media_port", int),
+        ("CONTROLLER_MEDIA_MAX_BYTES", cfg.controller, "media_max_bytes", int),
         ("CONTROLLER_PROFILE", cfg.controller, "control_profile", str),
         ("CONTROLLER_FINGERPRINT", cfg.controller, "control_fingerprint", str),
         ("CONTROLLER_SEARCH_FINGERPRINT", cfg.controller, "search_fingerprint", str),
@@ -1662,6 +1727,8 @@ def load_config(
         ("AIPORT_PROFILE_VERIFICATION_TIMEOUT_SECONDS", cfg.aiport, "profile_verification_timeout_seconds", int),
         ("AIPORT_ANALYSIS_ACTIVATION_TIMEOUT_SECONDS", cfg.aiport, "analysis_activation_timeout_seconds", int),
         ("AIPORT_REVALIDATE_CHANGED_PROFILES", cfg.aiport, "revalidate_changed_profiles", _as_bool),
+        ("AIPORT_TRANSCODE_BITRATE_KBPS", cfg.aiport, "transcode_bitrate_kbps", int),
+        ("AIPORT_TRANSCODE_MAXRATE_KBPS", cfg.aiport, "transcode_maxrate_kbps", int),
         ("AIPORT_ANIMAL_CLIP_VERIFY", cfg.aiport, "animal_clip_verify", _as_bool),
         ("AIPORT_ANIMAL_CLIP_MIN_MARGIN", cfg.aiport, "animal_clip_min_margin", float),
         ("AIPORT_ANIMAL_CLIP_TIMEOUT_SECONDS", cfg.aiport, "animal_clip_timeout_seconds", float),
@@ -1794,6 +1861,7 @@ def load_config(
         ("ENHANCE_MAX_OUTPUT_SIDE", cfg.enhance, "max_output_side", int),
         ("ENHANCE_JPEG_QUALITY", cfg.enhance, "jpeg_quality", int),
         ("ENHANCE_IDLE_UNLOAD_SECONDS", cfg.enhance, "idle_unload_seconds", int),
+        ("ENHANCE_ALLOWED_CAMERAS", cfg.enhance, "allowed_cameras", str),
         ("STT_ENABLED", cfg.stt, "enabled", _as_bool),
         ("STT_BACKEND", cfg.stt, "backend", str),
         ("STT_MODEL", cfg.stt, "model", str),
@@ -1808,6 +1876,7 @@ def load_config(
         ("STT_TIMEOUT", cfg.stt, "timeout_seconds", float),
         ("STT_MAX_AUDIO_SECONDS", cfg.stt, "max_audio_seconds", float),
         ("STT_WINDOW_SECONDS", cfg.stt, "window_seconds", float),
+        ("STT_ALLOWED_CAMERAS", cfg.stt, "allowed_cameras", str),
         ("LPR_ENABLED", cfg.lpr, "enabled", _as_bool),
         ("LPR_NATIVE_PROTECT", cfg.lpr, "native_protect", _as_bool),
         ("LPR_DETECTOR", cfg.lpr, "detector", str),
@@ -1846,6 +1915,7 @@ def load_config(
         ("WEB_MANAGEMENT_ALLOW_HTTP", cfg.web, "management_allow_http", _as_bool),
         ("WEB_MANAGEMENT_TRUSTED_PROXIES", cfg.web, "management_trusted_proxies", str),
         ("WEB_EXTERNAL_ORIGIN", cfg.web, "external_origin", str),
+        ("WEB_EXTERNAL_ORIGINS", cfg.web, "external_origins", _as_str_list),
     ]
     # Dotted paths of every nested section, so an option such as search.translation.enabled
     # can be reported; a top-level-only map raised KeyError for those at startup.

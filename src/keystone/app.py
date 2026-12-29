@@ -630,6 +630,7 @@ class KeystoneRuntime:
                 management_allow_http=self.config.web.management_allow_http,
                 management_trusted_proxies=self.config.web.management_trusted_proxies,
                 external_origin=self.config.web.external_origin,
+                external_origins=self.config.web.external_origins,
                 vision_slot=self.worker.dashboard_vision_slot if self.worker else None,
                 perception=PerceptionService(
                     self.vision, detectors={"yolox": live_detector}, max_concurrent_analyses=2,
