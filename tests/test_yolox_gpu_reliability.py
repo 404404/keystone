@@ -303,3 +303,49 @@ def test_runtime_failure_does_not_expose_exception_text(monkeypatch):
         session.run(None, {})
     assert "sensitive-test-marker" not in (session.last_error or "")
     assert "sensitive-test-marker" not in (session.fallback_reason or "")
+
+
+def test_recovery_state_follows_effective_backend_not_historical_count():
+    cpu = Session(lambda *_: prediction())
+    gpu = Session(lambda *_: prediction())
+    cpu_only = GuardedSession(cpu, label="test:cpu", provider=CPU_EP)
+    assert cpu_only.reliability_status()["recoveryState"] == "not_requested"
+
+    fallback = GuardedSession(cpu, label="test:init", provider=CPU_EP,
+                             requested_provider=OPENVINO_EP + "(GPU)", fallback_reason="GPU unavailable")
+    assert fallback.reliability_status()["fallbackCount"] == 0
+    assert fallback.reliability_status()["recoveryState"] == "cpu_fallback"
+
+    recoverable = GuardedSession(gpu, label="test:recover", provider="CUDAExecutionProvider",
+                                 cpu_fallback=lambda: cpu, accelerated_factory=lambda: gpu,
+                                 output_validator=lambda _: None)
+    assert recoverable.reliability_status()["recoveryState"] == "active"
+    recoverable._validated_switch_to_cpu(gpu, lambda: cpu, "test failure", RuntimeError())
+    assert recoverable.reliability_status()["recoveryState"] == "cpu_fallback"
+    recoverable._retrying = True
+    assert recoverable.reliability_status()["recoveryState"] == "recovering"
+    recoverable._finish_gpu_retry(gpu, None)
+    status = recoverable.reliability_status()
+    assert status["fallbackCount"] == 1
+    assert status["recoveryState"] == "active"
+    assert status["effectiveProvider"] == "CUDAExecutionProvider"
+    assert recoverable.fallback_reason is None
+
+
+def test_failed_cpu_initialization_reports_backoff(monkeypatch):
+    monkeypatch.setattr(ort_runtime.GPU_WATCHDOG, "report", lambda *_: None)
+
+    def fail_gpu(*_):
+        raise RuntimeError("GPU failed")
+
+    def fail_cpu():
+        raise RuntimeError("CPU initialization failed")
+
+    session = GuardedSession(Session(fail_gpu), label="test:backoff",
+                             provider=OPENVINO_EP + "(GPU)", cpu_fallback=fail_cpu,
+                             output_validator=lambda _: None)
+    with pytest.raises(RuntimeError, match="CPU fallback initialization failed"):
+        session.run(None, {})
+    status = session.reliability_status()
+    assert status["effectiveProvider"] == OPENVINO_EP + "(GPU)"
+    assert status["recoveryState"] == "cpu_fallback_backoff"

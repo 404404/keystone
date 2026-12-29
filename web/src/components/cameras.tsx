@@ -20,6 +20,15 @@ import { cameraTotals } from "@/lib/derive"
 import { fmtBytes, fmtInt, fmtLatency, fmtShortDateTime } from "@/lib/format"
 import { dashboardErrorText, safeDashboardErrorCode, useI18n, type Translate } from "@/lib/i18n"
 
+const RECOVERY_LABELS = {
+  not_requested: "Not requested",
+  active: "Active",
+  cpu_fallback: "CPU fallback",
+  cpu_fallback_backoff: "CPU fallback backoff",
+  cpu_fallback_pending: "CPU fallback pending",
+  recovering: "Recovering",
+} as const
+
 const DETECTION_META: Record<DetectionKey, { icon: LucideIcon; label: string }> = {
   person: { icon: User, label: "Person" },
   vehicle: { icon: Car, label: "Vehicle" },
@@ -485,6 +494,9 @@ export function CameraAnalysisSettings({ camera, refresh, updateProfile, authent
               {" · "}{t("Requested")}: {analysis.modelStatus.acceleration.requestedProvider}
               {analysis.modelStatus.acceleration.precision && ` · ${analysis.modelStatus.acceleration.precision}`}
               {analysis.modelStatus.acceleration.fallbackReason && ` · ${t("Fallback")}: ${t(analysis.modelStatus.acceleration.fallbackReason)}`}
+              {analysis.modelStatus.acceleration.recoveryState && (
+                <> · {t("Recovery state")}: {t(RECOVERY_LABELS[analysis.modelStatus.acceleration.recoveryState])}</>
+              )}
             </p>
           )}
           {analysis?.decoderAcceleration && (

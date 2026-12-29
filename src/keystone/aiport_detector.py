@@ -40,6 +40,8 @@ from .lpr import PlateDetection, plate_recognition_attrs
 from .native_face import build_face_track_attributes, face_mask, link_person_tracker
 from .ort_runtime import (
     CPU_EP,
+    CUDA_EP,
+    MIGRAPHX_EP,
     OPENVINO_EP,
     GuardedSession,
     InvalidInferenceOutput,
@@ -47,6 +49,7 @@ from .ort_runtime import (
     create_onnx_session,
     forces_cpu,
     openvino_targets_gpu,
+    provider_uses_gpu,
     session_provider_label,
 )
 
@@ -268,13 +271,18 @@ class YoloxDetector:
         session = self._session
         if not isinstance(session, GuardedSession) or session.provider != CPU_EP:
             return False
-        if session.reliability_status()["fallbackCount"]:
-            return True
         label = f"aiport:{self.variant}"
         return bool(
-            session.fallback_reason and session.requested_provider.startswith(OPENVINO_EP)
-            and self.acceleration is not None and not forces_cpu(self.acceleration, label)
-            and openvino_targets_gpu(self.acceleration.openvino_device)
+            (session.fallback_reason or session.reliability_status()["fallbackCount"])
+            and not forces_cpu(self.acceleration, label)
+            and (
+                provider_uses_gpu(session.requested_provider)
+                or session.requested_provider in {CUDA_EP, MIGRAPHX_EP}
+                or (
+                    session.requested_provider == OPENVINO_EP
+                    and openvino_targets_gpu(getattr(self.acceleration, "openvino_device", ""))
+                )
+            )
         )
 
     @property
@@ -284,8 +292,11 @@ class YoloxDetector:
 
     def status(self) -> dict[str, Any]:
         reason = getattr(self._session, "fallback_reason", None)
+        reliability = self._session.reliability_status() if isinstance(self._session, GuardedSession) else {}
         fallback = None
-        if reason:
+        if reliability.get("recoveryState") in {"cpu_fallback_backoff", "cpu_fallback_pending"}:
+            fallback = "cpu_fallback_initialization_failure"
+        elif reason:
             text = reason.lower()
             fallback = (
                 "device_unavailable" if "unavailable" in text or "not found" in text
@@ -304,13 +315,15 @@ class YoloxDetector:
             "lastErrorType": self._last_error_type,
             "acceleration": {
                 "requestedProvider": (
-                    getattr(self.acceleration, "provider", "auto")
+                    self._session.requested_provider if isinstance(self._session, GuardedSession)
+                    else getattr(self.acceleration, "provider", "auto")
                     if getattr(self.acceleration, "enabled", True) else "cpu"
                 ),
-                "precision": getattr(self.acceleration, "openvino_precision", None),
+                "precision": reliability.get("executionPrecision"),
+                "requestedPrecision": getattr(self.acceleration, "openvino_precision", None),
                 "actualProvider": self.active_provider,
                 "fallbackReason": fallback,
-                **(self._session.reliability_status() if isinstance(self._session, GuardedSession) else {}),
+                **reliability,
             },
         }
 

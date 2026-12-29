@@ -539,6 +539,9 @@ export interface AnalysisStreamStatus {
       precision: string | null
       actualProvider: string
       fallbackReason: string | null
+      recoveryState?: "not_requested" | "active" | "cpu_fallback" | "cpu_fallback_backoff" | "cpu_fallback_pending" | "recovering"
+      gpuRetryScheduled?: boolean
+      fallbackRetryAfterMs?: number | null
     }
   }
   analysisLagMs?: number

@@ -566,6 +566,19 @@ class GuardedSession:
     def reliability_status(self) -> dict[str, Any]:
         with self._lock:
             session = self._backend[0]
+            if self._retrying:
+                recovery_state = "recovering"
+            elif self._fallback_init_error:
+                recovery_state = (
+                    "cpu_fallback_backoff" if _monotonic() < self._fallback_retry_at
+                    else "cpu_fallback_pending"
+                )
+            elif self.provider == CPU_EP and self.fallback_reason:
+                recovery_state = "cpu_fallback"
+            elif self.provider != CPU_EP:
+                recovery_state = "active"
+            else:
+                recovery_state = "not_requested"
             return {
                 "requestedExecutionProvider": self.requested_provider, "effectiveProvider": self.provider,
                 "executionDevices": (["CPU"] if self.provider == CPU_EP
@@ -574,7 +587,12 @@ class GuardedSession:
                 "fallbackCount": self._fallback_count, "nonFiniteOutputCount": self._nonfinite_count,
                 "cpuRetrySuccess": self._cpu_retry_success, "cpuRetryFailure": self._cpu_retry_failure,
                 "backendGeneration": self._backend_generation, "lastTransitionTime": self._transition_at,
-                "recoveryState": "cpu_fallback" if self._fallback_count else "not_requested",
+                "recoveryState": recovery_state,
+                "gpuRetryScheduled": self._retry_at is not None,
+                "fallbackRetryAfterMs": (
+                    max(0, round((self._fallback_retry_at - _monotonic()) * 1000))
+                    if self._fallback_init_error else None
+                ),
             }
 
     def _run_with_fallback(self, session: Any, *args: Any, **kwargs: Any) -> Any:

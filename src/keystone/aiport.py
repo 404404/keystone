@@ -9083,8 +9083,10 @@ class AiPortService:
                     def admit_inference() -> bool:
                         if not self.config.aiport.gpu_fallback_limit_fps:
                             return True
+                        # Live arrival time stays monotonic across source-clock recalibration.
+                        # Replays use their recording timeline, which can run faster than wall time.
                         timestamp_ms = (
-                            frame.frame_mono_ms if frame.frame_mono_ms is not None
+                            frame.frame_mono_ms if replay_video is not None and frame.frame_mono_ms is not None
                             else frame.received_mono * 1000
                         )
                         return limiter.admit(
