@@ -1,0 +1,30 @@
+name: Upstream audit candidate
+
+# Enable the schedule only after review on the default branch.
+# schedule:
+#   - cron: '0 0 * * *'  # 08:00 Asia/Shanghai
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch upstream metadata
+        run: git fetch --no-tags https://github.com/seeARMS/keystone.git main:refs/remotes/upstream/main
+      - name: Generate report
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/check_upstream_sync.py --personal HEAD --github --output upstream-audit.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: upstream-audit
+          path: upstream-audit.json

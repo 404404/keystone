@@ -52,3 +52,11 @@ Always deploy strictly through GitHub `origin/main`:
 - Use synthetic credentials for tests. Keep sensitive diagnostic directories at 0700
   and reports at 0600. Never commit credentials or host-specific operational details.
 - Follow the user's authorization boundaries for production changes and credential rotation.
+
+## Personal fork upstream maintenance
+
+- Before feature development, inspect upstream/main, relevant merged and open PRs, and accepted issues. Prefer an existing implementation when it meets the requirements.
+- Record personal differences and their validation in the development feature matrix. Review upstream changes before every release.
+- Use independent integration branches and preserve contributor history. Review semantic conflicts in automatically merged files.
+- Prefer GitHub Actions for full image builds. Keep audit workflows read-only and require separate authorization for merging, publishing, and deployment.
+- Preserve the diagnostic safety rules above. Never commit production data, credentials, private endpoints, or local operational reports.

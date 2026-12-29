@@ -521,7 +521,7 @@ keystone_intel_render_node "$1" "$2"
     assert result.stdout.strip() == (str(dri / "renderD129") if found else "")
 
 
-def _resolve_accel(script: str, *, platform: str, mode: str) -> subprocess.CompletedProcess[str]:
+def _resolve_accel(script: str, *, platform: str, mode: str, cuda_legacy: bool = False) -> subprocess.CompletedProcess[str]:
     """Run install.sh's accel selection with ``uname -sm`` faked; stdout is the chosen accel_mode."""
     return subprocess.run(
         ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r'''
@@ -529,7 +529,12 @@ uname() { printf '%s\n' "$PLATFORM"; }
 ''' + script + r'''
 printf '%s\n' "$accel_mode"
 '''],
-        env={**os.environ, "PLATFORM": platform, "KEYSTONE_ACCEL": mode},
+        env={
+            **os.environ,
+            "PLATFORM": platform,
+            "KEYSTONE_ACCEL": mode,
+            **({"KEYSTONE_CUDA_LEGACY": "1"} if cuda_legacy else {}),
+        },
         capture_output=True,
         text=True,
         check=False,
@@ -554,6 +559,22 @@ def test_native_accel_selection_by_platform(platform, mode, expected):
     assert result.stdout.strip() == expected
     if not expected:
         assert "CUDA installation requires Linux" in result.stderr
+
+
+def test_native_accel_legacy_cuda_needs_x86_64():
+    # The legacy CUDA 12.8 wheels for pre-Turing GPUs have no ARM64 build.
+    result = _resolve_accel(
+        "keystone_intel_render_node() { return 1; }\nkeystone_resolve_accel 0 false true",
+        platform="Linux aarch64", mode="cuda", cuda_legacy=True,
+    )
+    assert result.returncode == 1
+    assert "KEYSTONE_CUDA_LEGACY=1 requires Linux x86-64" in result.stderr
+    result = _resolve_accel(
+        "keystone_intel_render_node() { return 1; }\nkeystone_resolve_accel 0 false true",
+        platform="Linux x86_64", mode="cuda", cuda_legacy=True,
+    )
+    assert result.returncode == 0
+    assert result.stdout.strip() == "cuda"
 
 
 @pytest.mark.parametrize(
@@ -600,24 +621,25 @@ def _trace_native_pip(venv):
 
 
 @pytest.mark.parametrize(
-    ("mode", "preinstalled", "expected"), [
-        ("", "", "cpu"),
-        ("auto", "", "cpu"),
-        ("intel", "", "intel"),
-        ("openvino", "", "intel"),
-        ("", "onnxruntime-openvino", "intel"),
-        ("auto", "onnxruntime-openvino", "intel"),
-        ("cpu", "onnxruntime-openvino", "cpu"),
-        ("cuda", "", "cuda"),
-        ("", "onnxruntime-gpu", "cuda"),
-        ("auto", "onnxruntime-gpu onnxruntime", "cuda"),
-        ("cuda", "onnxruntime-openvino", "cuda"),
-        ("cpu", "onnxruntime-gpu onnxruntime", "cpu"),
-        ("intel", "onnxruntime-gpu", "intel"),
-        ("", "onnxruntime-gpu onnxruntime-openvino", "intel"),
+    ("mode", "preinstalled", "expected", "cuda_legacy"), [
+        ("", "", "cpu", False),
+        ("auto", "", "cpu", False),
+        ("intel", "", "intel", False),
+        ("openvino", "", "intel", False),
+        ("", "onnxruntime-openvino", "intel", False),
+        ("auto", "onnxruntime-openvino", "intel", False),
+        ("cpu", "onnxruntime-openvino", "cpu", False),
+        ("cuda", "", "cuda", False),
+        ("cuda", "", "cuda", True),
+        ("", "onnxruntime-gpu", "cuda", False),
+        ("auto", "onnxruntime-gpu onnxruntime", "cuda", False),
+        ("cuda", "onnxruntime-openvino", "cuda", False),
+        ("cpu", "onnxruntime-gpu onnxruntime", "cpu", False),
+        ("intel", "onnxruntime-gpu", "intel", False),
+        ("", "onnxruntime-gpu onnxruntime-openvino", "intel", False),
     ],
 )
-def test_native_install_selects_onnx_runtime_and_device_groups(tmp_path, mode, preinstalled, expected):
+def test_native_install_selects_onnx_runtime_and_device_groups(tmp_path, mode, preinstalled, expected, cuda_legacy):
     installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
     marker = '\n[ -x "$VENV/bin/python" ]'
     _, start, tail = installer.partition(marker)
@@ -673,6 +695,7 @@ write_if_changed() { cat >"$1"; }
             "HOME": str(tmp_path),
             "LANG": "C.UTF-8",
             "KEYSTONE_ACCEL": mode,
+            "KEYSTONE_CUDA_LEGACY": "1" if cuda_legacy else "0",
             "PREINSTALLED": preinstalled,
             "PYTHONPATH": str(Path(yaml.__file__).parent.parent),
             "TRACE": str(trace),
@@ -748,8 +771,9 @@ write_if_changed() { cat >"$1"; }
         if mode == "cuda" or "onnxruntime" in preinstalled.split():
             download, *actions = actions
             assert download.startswith("pip download --quiet --disable-pip-version-check --only-binary=:all: --dest ")
+            requirements = "cuda-legacy-requirements.txt" if cuda_legacy else "cuda-requirements.txt"
             reqs = (
-                f"-r {REPO / 'docker/cuda-requirements.txt'}" if mode == "cuda"
+                f"-r {REPO / 'docker' / requirements}" if mode == "cuda"
                 else "--no-deps onnxruntime-gpu==1.26.0"
             )
             assert download.endswith(f" {reqs}")
