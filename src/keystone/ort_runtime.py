@@ -19,6 +19,7 @@ import time
 import weakref
 from collections import deque
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -28,6 +29,7 @@ from keystone_perception.onnx_models import _cpu_isa, _probe_run
 
 from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_videotoolbox as probe_videotoolbox
+from .native_watchdog import NativeCallMonitor
 
 if TYPE_CHECKING:
     from .config import AccelerationConfig
@@ -363,6 +365,9 @@ class GuardedSession:
         self._cpu_retry_success = 0
         self._cpu_retry_failure = 0
         self._transition_at: int | None = None
+        self._activity: dict[object, float] = {}
+        self._last_started_at: int | None = None
+        self._last_finished_at: int | None = None
         # Rebuilds the accelerated session after an inference fallback (CUDA and
         # MIGraphX only). It raises unless the new session activates ``provider``.
         self._gpu_provider = provider
@@ -389,6 +394,22 @@ class GuardedSession:
             _REGISTRY.setdefault(label, weakref.WeakSet()).add(self)
 
     def run(
+        self, *args: Any, check_openvino_outputs: bool = True,
+        result_is_current: Callable[[], bool] | None = None, **kwargs: Any,
+    ) -> Any:
+        token = object()
+        with self._lock:
+            self._activity[token] = time.monotonic()
+            self._last_started_at = _now_ms()
+        try:
+            return self._run(*args, check_openvino_outputs=check_openvino_outputs,
+                             result_is_current=result_is_current, **kwargs)
+        finally:
+            with self._lock:
+                self._activity.pop(token, None)
+                self._last_finished_at = _now_ms()
+
+    def _run(
         self, *args: Any, check_openvino_outputs: bool = True,
         result_is_current: Callable[[], bool] | None = None, **kwargs: Any,
     ) -> Any:
@@ -472,7 +493,14 @@ class GuardedSession:
 
         require_current()
         try:
-            out = session.run(*args, **kwargs)
+            gpu = provider_uses_gpu(provider) or provider in {CUDA_EP, MIGRAPHX_EP}
+            with self._lock:
+                cpu_after_fallback = provider == CPU_EP and self._fallback_count > 0
+            guard = (NATIVE_MONITOR.track(self.label, "gpu_inference", 30) if gpu else
+                     NATIVE_MONITOR.track(self.label, "cpu_fallback_inference", 60) if cpu_after_fallback else
+                     nullcontext())
+            with guard:
+                out = session.run(*args, **kwargs)
             self._output_validator(out)
         except Exception as exc:
             if isinstance(exc, InvalidInferenceOutput) and "non-finite" in str(exc):
@@ -527,7 +555,8 @@ class GuardedSession:
                 safe_error = "DEVICE_LOST" if is_device_lost_error(str(error)) else type(error).__name__
                 GPU_WATCHDOG.report(self.label, self.provider, safe_error)
             try:
-                cpu = factory()
+                with NATIVE_MONITOR.track(self.label, "cpu_fallback_initialization", 120):
+                    cpu = factory()
             except Exception as exc:
                 with self._lock:
                     self._fallback_init_error = f"CPU fallback initialization failed ({type(exc).__name__})"
@@ -551,7 +580,8 @@ class GuardedSession:
 
     def _validated_cpu_retry(self, session: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         try:
-            out = session.run(*args, **kwargs)
+            with NATIVE_MONITOR.track(self.label, "cpu_fallback_inference", 60):
+                out = session.run(*args, **kwargs)
             self._output_validator(out)
         except Exception:
             with self._lock:
@@ -584,6 +614,15 @@ class GuardedSession:
                 "executionDevices": (["CPU"] if self.provider == CPU_EP
                                      else getattr(session, "execution_devices", None)),
                 "executionPrecision": getattr(session, "inference_precision", None),
+                "inferenceActivity": {
+                    "active": len(self._activity),
+                    "oldestMs": round(max((time.monotonic() - t for t in self._activity.values()), default=0) * 1000),
+                    "lastStartedAt": self._last_started_at,
+                    "lastFinishedAt": self._last_finished_at,
+                },
+                "nativeWatchdog": NATIVE_MONITOR.status(self.label),
+                "gpuWatchdog": {"enabled": GPU_WATCHDOG.enabled, "suspended": GPU_WATCHDOG.suspended,
+                                "triggered": GPU_WATCHDOG.triggered},
                 "fallbackCount": self._fallback_count, "nonFiniteOutputCount": self._nonfinite_count,
                 "cpuRetrySuccess": self._cpu_retry_success, "cpuRetryFailure": self._cpu_retry_failure,
                 "backendGeneration": self._backend_generation, "lastTransitionTime": self._transition_at,
@@ -874,6 +913,11 @@ class GpuWatchdog:
                 self.window_minutes,
             )
 
+    def begin_stop(self) -> None:
+        """Disarm emergency exits as soon as an operator requests shutdown."""
+        with self._lock:
+            self.stopping = True
+
     def clear_history(self) -> None:
         """Forget past GPU-loss restarts (an operator stopped Keystone on purpose).
 
@@ -943,6 +987,12 @@ class GpuWatchdog:
             "Every GPU model in this process will keep failing until it restarts.",
         )
 
+    def report_native_stall(self, label: str, stage: str) -> None:
+        """A native call is still running after its deadline and grace period."""
+        if self.stopping:
+            return
+        self._trigger(label, stage, f"Native inference call stalled in {stage}; supervised restart required.")
+
     def report_hang(self, label: str, provider: str, error: str) -> None:
         """A GPU run never returned (stuck in the driver): only a new process frees its thread."""
         if self.stopping or not provider_uses_gpu(provider):
@@ -951,7 +1001,7 @@ class GpuWatchdog:
 
     def _trigger(self, label: str, error: str, headline: str) -> None:
         with self._lock:
-            if self.triggered:
+            if self.triggered or self.stopping:
                 return
             self.triggered = True
             self.loss_detected_at = _now_ms()
@@ -989,6 +1039,10 @@ class GpuWatchdog:
 
 
 GPU_WATCHDOG = GpuWatchdog()
+NATIVE_MONITOR = NativeCallMonitor(
+    lambda label, stage: GPU_WATCHDOG.report_native_stall(label, stage),
+    external_armed=lambda: GPU_WATCHDOG.enabled and not GPU_WATCHDOG.stopping,
+)
 
 
 def _make_session_options(ort: Any, threads: int, *, allow_spinning: bool = True) -> Any:
@@ -1375,10 +1429,15 @@ def create_onnx_session(
     fallback_reason = None
 
     def create_cpu() -> Any:
-        return _cached_session(
-            ort, Path(model_path), n_threads, graph_cache_dir, allow_spinning=allow_spinning,
-            basic_optimization=basic_optimization, providers=[CPU_EP]
-        )
+        gpu_requested = (provider_uses_gpu(requested_provider) or requested_provider in {CUDA_EP, MIGRAPHX_EP}
+                         or (requested_provider == OPENVINO_EP and openvino_targets_gpu(device)))
+        guard = (NATIVE_MONITOR.track(tag, "cpu_fallback_initialization", 120)
+                 if output_validator is not None and gpu_requested else nullcontext())
+        with guard:
+            return _cached_session(
+                ort, Path(model_path), n_threads, graph_cache_dir, allow_spinning=allow_spinning,
+                basic_optimization=basic_optimization, providers=[CPU_EP]
+            )
 
     def try_accelerated(
         ep: str, options: Callable[[], dict[str, str]], *, usable: bool = True
@@ -1392,11 +1451,14 @@ def create_onnx_session(
         else:
 
             def create(*, retry: bool = False) -> tuple[Any, str]:
-                session = _cached_session(
-                    ort, Path(model_path), n_threads, graph_cache_dir, allow_spinning=allow_spinning,
-                    basic_optimization=basic_optimization, providers=[ep, CPU_EP],
-                    provider_options=[options(), {}],
-                )
+                guard = (NATIVE_MONITOR.track(tag, "gpu_initialization", 300)
+                         if output_validator is not None and ep in {CUDA_EP, MIGRAPHX_EP} else nullcontext())
+                with guard:
+                    session = _cached_session(
+                        ort, Path(model_path), n_threads, graph_cache_dir, allow_spinning=allow_spinning,
+                        basic_optimization=basic_optimization, providers=[ep, CPU_EP],
+                        provider_options=[options(), {}],
+                    )
                 active = session_provider_label(session)
                 if active == ep:
                     session.disable_fallback()
@@ -1478,10 +1540,13 @@ def create_onnx_session(
         # No fallback to ONNX Runtime's OpenVINO provider: it would bring back the second GPU plugin.
         for large_allocations in dict.fromkeys((gpu_large_allocations, False)):
             try:
-                session = _OpenVinoGpuSession(
-                    path_str, resolved_device, cache_dir=cache_dir, precision=precision,
-                    large_allocations=large_allocations, input_shapes=input_shapes,
-                )
+                guard = (NATIVE_MONITOR.track(tag, "gpu_initialization", 300)
+                         if output_validator is not None and openvino_targets_gpu(resolved_device) else nullcontext())
+                with guard:
+                    session = _OpenVinoGpuSession(
+                        path_str, resolved_device, cache_dir=cache_dir, precision=precision,
+                        large_allocations=large_allocations, input_shapes=input_shapes,
+                    )
             except Exception as exc:
                 if large_allocations and _is_load_config_rejection(exc):
                     LOG.warning(
@@ -1522,11 +1587,14 @@ def create_onnx_session(
         for options in attempts:
             with_load_config = "load_config" in options
             try:
-                sess = _cached_session(
-                    ort, Path(model_path), n_threads, graph_cache_dir, allow_spinning=allow_spinning,
-                    basic_optimization=basic_optimization, providers=[OPENVINO_EP, CPU_EP],
-                    provider_options=[options, {}],
-                )
+                guard = (NATIVE_MONITOR.track(tag, "gpu_initialization", 300)
+                         if output_validator is not None and openvino_targets_gpu(resolved_device) else nullcontext())
+                with guard:
+                    sess = _cached_session(
+                        ort, Path(model_path), n_threads, graph_cache_dir, allow_spinning=allow_spinning,
+                        basic_optimization=basic_optimization, providers=[OPENVINO_EP, CPU_EP],
+                        provider_options=[options, {}],
+                    )
             except Exception as exc:
                 if with_load_config and _is_load_config_rejection(exc):
                     LOG.warning(

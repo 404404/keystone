@@ -252,7 +252,11 @@ case "$(cat)" in
 esac
 """,
         "pg_ctl": 'kill "$(cat "$PGDATA/test.pid")"; rm "$PGDATA/test.pid"',
-        "python3": """if [ "$*" = "-I -" ]; then
+        "python3": """if [ "$1" = "-m" ] && [ "$2" = "keystone.native_watchdog_process" ]; then
+    sleep 0.1
+    exit 75
+fi
+if [ "$*" = "-I -" ]; then
     exec "$TEST_PYTHON" -I -c '
 import os
 import sys
@@ -281,6 +285,8 @@ fi
 exec "$TEST_PYTHON" "$@"
 """,
         "keystone": """test "$1" = run || exit 1
+if [ -n "${TEST_KEYSTONE_EXIT:-}" ]; then exit "$TEST_KEYSTONE_EXIT"; fi
+if [ -n "${TEST_KEYSTONE_WAIT:-}" ]; then exec sleep 15; fi
 if [ -n "${KEYSTONE_POSTGRES_HOST:-}" ]; then
     test "$PGPASSWORD" = "$TEST_PG_PASSWORD" || exit 1
     test -z "${KEYSTONE_POSTGRES_PASSWORD+x}" || exit 1
@@ -308,6 +314,7 @@ PY
         path.chmod(0o755)
     env = {
         "PATH": f"{bin_dir}{os.pathsep}{os.defpath}",
+        "KEYSTONE_NATIVE_WATCHDOG_EXTERNAL": "0",
         "EXAMPLE_CONFIG": str(EXAMPLE_CONFIG),
         "TEST_PYTHON": sys.executable,
         "TEST_PG_TLS": "ready",
@@ -768,3 +775,17 @@ def test_aio_uses_yaml_url_with_explicit_provider(aio_start, provider):
     assert vision["enabled"]
     assert vision["provider"] == provider
     assert vision["base_url"] == VISION_URL
+
+
+def test_aio_propagates_watchdog_exit_after_stopping_postgres(aio_run):
+    run, config_path = aio_run
+    result = run(TEST_KEYSTONE_EXIT="75")
+    assert result.returncode == 75
+    assert not (config_path.with_name("postgres") / "test.pid").exists()
+
+def test_aio_external_watchdog_kills_only_app_then_stops_database(aio_run, tmp_path):
+    run, config_path = aio_run
+    result = run(KEYSTONE_NATIVE_WATCHDOG_EXTERNAL="1", TEST_KEYSTONE_WAIT="1", TMPDIR=str(tmp_path))
+    assert result.returncode == 75
+    assert not (config_path.with_name("postgres") / "test.pid").exists()
+    assert not list(tmp_path.glob("keystone-native.*"))

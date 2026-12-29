@@ -99,6 +99,7 @@ from .aiport_pipeline import (
     analysis_result_expiry_reason,
     analysis_result_is_valid,
     bound_jpeg_buffer,
+    consumer_stall_due,
 )
 from .aiport_profile_probe import (
     probe_paired_relay,
@@ -158,7 +159,7 @@ from .onvif_substream import (
     discover_onvif_substream,
     profile_view_compatibility_result,
 )
-from .ort_runtime import StaleInferenceResult
+from .ort_runtime import GPU_WATCHDOG, NATIVE_MONITOR, StaleInferenceResult
 from .plate_osd import OsdConfig, OsdWorker
 from .protect_overlay import ProtectOverlayRelay
 from .tls import (
@@ -9584,6 +9585,28 @@ class AiPortService:
                         )
                     chunk = stdout_read_task.result()
                     stdout_read_task = None
+                    # Reader output alone does not prove the consumer is making
+                    # progress. Recover a stalled pipeline without touching video1.
+                    # Native calls have their own longer/shorter bounded watchdog;
+                    # do not cancel or restart their reader while they are in flight.
+                    if (
+                        chunk and GPU_WATCHDOG.enabled and not run_state["park"] and not cam.analysis_blocked
+                        and consumer_stall_due(
+                            now=time.monotonic(), started=cam.analysis_reader_started_mono,
+                            last_completed=cam.analysis_consumer_last_completed_mono,
+                            reader_frames=cam.analysis_reader_current_run_frames,
+                            timeout=ANALYZER_STALL_SECONDS,
+                        )
+                    ):
+                        provider = str(getattr(self.detector, "active_provider", "")).upper()
+                        accelerated = (
+                            "GPU" in provider or "CUDA" in provider or "MIGRAPHX" in provider
+                            or bool(getattr(self.detector, "gpu_fallback_active", False))
+                        )
+                        label = f"aiport:{getattr(self.detector, 'variant', '')}"
+                        if accelerated and not NATIVE_MONITOR.status(label)["active"]:
+                            exit_initiator = "consumer_stalled"
+                            raise TimeoutError("analyzer_consumer_stalled")
                     chunk_read_wait_ms = (time.monotonic() - read_started_at) * 1000
                     read_wait_ms += chunk_read_wait_ms
                     read_started_at = None

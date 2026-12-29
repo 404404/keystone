@@ -41,7 +41,9 @@ from .native_face import build_face_track_attributes, face_mask, link_person_tra
 from .ort_runtime import (
     CPU_EP,
     CUDA_EP,
+    GPU_WATCHDOG,
     MIGRAPHX_EP,
+    NATIVE_MONITOR,
     OPENVINO_EP,
     GuardedSession,
     InvalidInferenceOutput,
@@ -323,6 +325,9 @@ class YoloxDetector:
                 "requestedPrecision": getattr(self.acceleration, "openvino_precision", None),
                 "actualProvider": self.active_provider,
                 "fallbackReason": fallback,
+                "nativeWatchdog": NATIVE_MONITOR.status(f"aiport:{self.variant}"),
+                "gpuWatchdog": {"enabled": GPU_WATCHDOG.enabled, "suspended": GPU_WATCHDOG.suspended,
+                                "triggered": GPU_WATCHDOG.triggered},
                 **reliability,
             },
         }

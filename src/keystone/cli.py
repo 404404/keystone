@@ -68,9 +68,13 @@ async def _run_daemon(config: Config) -> None:
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
 
+    def request_stop() -> None:
+        GPU_WATCHDOG.begin_stop()
+        stop_event.set()
+
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(sig, stop_event.set)
+            loop.add_signal_handler(sig, request_stop)
         except NotImplementedError:
             pass
 
