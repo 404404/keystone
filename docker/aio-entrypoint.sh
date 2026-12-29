@@ -171,7 +171,12 @@ if $external_postgres; then
 fi
 
 if [ "${KEYSTONE_NATIVE_WATCHDOG_EXTERNAL:-1}" = 1 ]; then
-  native_dir=$(mktemp -d "${TMPDIR:-/tmp}/keystone-native.XXXXXX")
+  # Keep frequent deadline updates off the container's writable layer.
+  native_base=${TMPDIR:-/dev/shm}
+  if [ ! -d "$native_base" ] || [ ! -w "$native_base" ]; then
+    native_base=/tmp
+  fi
+  native_dir=$(mktemp -d "$native_base/keystone-native.XXXXXX")
   chown keystone:keystone "$native_dir"
   export KEYSTONE_NATIVE_WATCHDOG_DIR="$native_dir"
 else
