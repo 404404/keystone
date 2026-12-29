@@ -95,6 +95,7 @@ If `keystone doctor` warns about `aiport.firmware_version`, restore the default 
 
 ## Faces, license plates, or packages stay at 0 [#missing-detections]
 
+- **AI Port face events appear in playback but not in Protect's Faces:** Allow Keystone → Protect on **TCP 6666** for snapshot uploads, including face crops. If blocked, Keystone can send the face detection event while `AI Port RPC GetRequest failed` logs report connection timeouts to `https://<protect-host>:6666/internal/camera-upload/…`. See [Required network ports](/docs/networking/ports-and-vlans/#ports).
 - **G6 and AI series cameras:** G6 cameras run face and plate recognition on-camera, so Protect does not send them to the AI Key. Enable recognition in each G6 camera's own Protect settings. (Keystone still matches your local gallery and `vehicles:` map for captions.) See [Supported cameras](/docs/cameras/#common-questions).
 - **License plates on Protect 7.4:** If the dashboard's **License plates** card shows **Off in Protect** even though **Legacy Camera Enhancement → License Plate Recognition** is enabled, switch at least one G4/G5 camera from **On Detect Only** to **All Motion**. See [License plates](/docs/features/license-plates/).
 - **Face Recognition card stuck on "Off" in Protect:** Toggle **Legacy Camera Enhancement → Face Recognition** off in Protect, apply, then turn it back on and apply again. No re-adoption needed.
