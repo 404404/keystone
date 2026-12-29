@@ -413,6 +413,14 @@ jobs:
             exit 1
           fi
 
+      - name: Verify committed Dashboard bundle
+        if: ${{ inputs.personal_qualification }}
+        run: |
+          git diff --quiet -- src/keystone/ui/index.html || {
+            echo 'DASHBOARD_BUNDLE_MISMATCH'
+            exit 1
+          }
+
       - name: Upload Dashboard logs and environment
         if: always()
         uses: actions/upload-artifact@v4

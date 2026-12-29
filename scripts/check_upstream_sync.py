@@ -14,6 +14,7 @@ from pathlib import Path
 
 UPSTREAM = "seeARMS/keystone"
 TOPICS = re.compile(r"\b(gpu|openvino|yolox|onvif|rtsp|relay|watchdog|profile|timestamp)\b", re.I)
+WATCHED_ITEMS = (438, 505, 536)
 
 
 def git(*args: str) -> subprocess.CompletedProcess[bytes]:
@@ -60,6 +61,66 @@ def api(path: str) -> object:
         return json.load(response)
 
 
+def github_metadata(upstream_commits: list[str]) -> dict:
+    """Read public metadata only. Bound scans and report when a scan is incomplete."""
+    repo = api(f"repos/{UPSTREAM}")
+    release = api(f"repos/{UPSTREAM}/releases/latest")
+    pulls = api(f"repos/{UPSTREAM}/pulls?state=open&per_page=100")
+    if (
+        not isinstance(repo, dict)
+        or not isinstance(pulls, list)
+        or not all(isinstance(p, dict) for p in pulls)
+    ):
+        raise ValueError("invalid GitHub metadata")
+    default = repo.get("default_branch")
+    if not isinstance(default, str) or not re.fullmatch(r"[A-Za-z0-9_./-]{1,100}", default):
+        raise ValueError("invalid default branch")
+    tag = release.get("tag_name") if isinstance(release, dict) else None
+    commits = set(upstream_commits)
+    merged = []
+    truncated = False
+    for page in range(1, 4):
+        items = api(
+            f"repos/{UPSTREAM}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}"
+        )
+        if not isinstance(items, list) or not all(isinstance(p, dict) for p in items):
+            raise ValueError("invalid pull request list")
+        for item in items:
+            if (
+                type(item.get("number")) is int
+                and item.get("merged_at")
+                and isinstance(item.get("merge_commit_sha"), str)
+                and item.get("merge_commit_sha") in commits
+            ):
+                merged.append(item["number"])
+        if len(items) < 100:
+            break
+        truncated = page == 3
+    watched = {}
+    for number in WATCHED_ITEMS:
+        item = api(f"repos/{UPSTREAM}/issues/{number}")
+        if not isinstance(item, dict) or item.get("state") not in {"open", "closed"}:
+            raise ValueError("invalid watched item")
+        state = {"state": item["state"], "is_pull_request": "pull_request" in item}
+        if state["is_pull_request"]:
+            pr = api(f"repos/{UPSTREAM}/pulls/{number}")
+            if not isinstance(pr, dict):
+                raise ValueError("invalid watched pull request")
+            state["merged"] = bool(pr.get("merged_at"))
+        watched[str(number)] = state
+    return {
+        "upstream_default_branch": default,
+        "latest_release": tag
+        if isinstance(tag, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", tag)
+        else None,
+        "related_open_prs": relevant_pulls(pulls),
+        "open_pr_scan_limited_to_first_100": len(pulls) == 100,
+        "new_merged_prs": sorted(set(merged)),
+        "merged_pr_scan_truncated": truncated,
+        "watched_items": watched,
+    }
+
+
 def audit(personal: str, upstream: str) -> dict:
     base = git_text("merge-base", personal, upstream)
     counts = git_text("rev-list", "--left-right", "--count", f"{personal}...{upstream}").split()
@@ -96,18 +157,7 @@ def main() -> int:
     try:
         result = audit(args.personal, args.upstream)
         if args.github:
-            release = api(f"repos/{UPSTREAM}/releases/latest")
-            pulls = api(f"repos/{UPSTREAM}/pulls?state=open&per_page=100")
-            tag = release.get("tag_name") if isinstance(release, dict) else None
-            result["latest_release"] = (
-                tag
-                if isinstance(tag, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", tag)
-                else None
-            )
-            result["related_open_prs"] = relevant_pulls(pulls) if isinstance(pulls, list) else []
-            result["open_pr_scan_limited_to_first_100"] = (
-                isinstance(pulls, list) and len(pulls) == 100
-            )
+            result.update(github_metadata(result["upstream_commit_shas"]))
         args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     except (OSError, ValueError, RuntimeError, urllib.error.URLError):
         # Never emit subprocess output, request headers, or exception text.
@@ -124,6 +174,8 @@ def main() -> int:
                 f"- Textual conflicts: {result['textual_merge_conflicts']}\n"
                 f"- Latest release: {result.get('latest_release') or 'unknown'}\n"
                 f"- Related open PRs: {result.get('related_open_prs', [])}\n"
+                f"- New merged PRs: {result.get('new_merged_prs', [])}\n"
+                f"- Watched items: {result.get('watched_items', {})}\n"
             )
     return 0
 

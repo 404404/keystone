@@ -23,3 +23,36 @@ def test_relevant_pulls_returns_only_numbers():
             {"number": "4", "title": "RTSP"},
         ]
     ) == [3]
+
+
+def test_github_metadata_tracks_merged_and_watched_items(monkeypatch):
+    def fake_api(path):
+        if path.endswith("releases/latest"):
+            return {"tag_name": "v2.3"}
+        if "state=open" in path:
+            return [{"number": 505, "title": "GPU fallback"}]
+        if "state=closed" in path:
+            return [{"number": 490, "merged_at": "date", "merge_commit_sha": "a" * 40}]
+        if "/issues/" in path:
+            return {"state": "open", "pull_request": {}}
+        if "/pulls/" in path:
+            return {"merged_at": None}
+        return {"default_branch": "main"}
+
+    monkeypatch.setattr(audit, "api", fake_api)
+    result = audit.github_metadata(["a" * 40])
+    assert result["upstream_default_branch"] == "main"
+    assert result["latest_release"] == "v2.3"
+    assert result["related_open_prs"] == [505]
+    assert result["new_merged_prs"] == [490]
+    assert set(result["watched_items"]) == {"438", "505", "536"}
+    assert all(not item["merged"] for item in result["watched_items"].values())
+    assert not result["merged_pr_scan_truncated"]
+
+
+def test_github_metadata_rejects_malformed_responses(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(audit, "api", lambda _: None)
+    with pytest.raises(ValueError):
+        audit.github_metadata([])
