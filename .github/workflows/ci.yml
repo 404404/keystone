@@ -12,6 +12,11 @@ on:
         required: false
         type: boolean
         default: false
+      personal_qualification:
+        description: Run the scoped personal Linux qualification without platform-only jobs
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,6 +28,7 @@ concurrency:
 
 jobs:
   home-assistant-app:
+    if: ${{ !inputs.personal_qualification }}
     strategy:
       fail-fast: false
       matrix:
@@ -176,7 +182,7 @@ jobs:
 
   lint-and-test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: ${{ inputs.personal_qualification && 45 || 15 }}
     strategy:
       fail-fast: false
       matrix:
@@ -219,6 +225,7 @@ jobs:
         run: mkdir -p "$RUNNER_TEMP/python-report"
 
       - name: Record Python environment and run Ruff plus the full suite
+        if: ${{ !inputs.personal_qualification }}
         shell: bash
         env:
           SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
@@ -250,8 +257,16 @@ jobs:
           printf 'Ruff exit: %s; full pytest exit: %s\n' "$ruff_status" "$pytest_status" >> "$GITHUB_STEP_SUMMARY"
           test "$ruff_status" -eq 0 && test "$pytest_status" -eq 0
 
+      - name: Run personal Ruff and full Python suite with safe summaries
+        if: ${{ inputs.personal_qualification }}
+        run: |
+          set -euo pipefail
+          ruff check src tests packages/keystone-perception scripts/ci_safe_pytest.py > /dev/null 2>&1 || { echo 'RUFF_FAILED'; exit 1; }
+          echo 'RUFF_PASSED'
+          python scripts/ci_safe_pytest.py | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Upload Python CI logs and environment
-        if: always()
+        if: ${{ always() && !inputs.personal_qualification }}
         uses: actions/upload-artifact@v4
         with:
           name: python-ci-${{ inputs.source_sha || github.sha }}-${{ matrix.python-version }}
@@ -429,6 +444,7 @@ jobs:
     needs: [home-assistant-app, compose-setup, lint-and-test, macos-test, dashboard]
     if: >-
       ${{ always() && !cancelled() &&
+          !inputs.personal_qualification &&
           needs.home-assistant-app.result == 'success' &&
           needs.compose-setup.result == 'success' &&
           needs.lint-and-test.result == 'success' &&
@@ -579,3 +595,19 @@ jobs:
           path: ${{ runner.temp }}/aio-qualification/
           if-no-files-found: warn
           retention-days: 30
+
+  personal-required-result:
+    if: ${{ always() && inputs.personal_qualification }}
+    needs: [compose-setup, lint-and-test, dashboard]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all personal CI checks
+        env:
+          COMPOSE_RESULT: ${{ needs.compose-setup.result }}
+          PYTHON_RESULT: ${{ needs.lint-and-test.result }}
+          DASHBOARD_RESULT: ${{ needs.dashboard.result }}
+        run: |
+          set -euo pipefail
+          test "$COMPOSE_RESULT" = success
+          test "$PYTHON_RESULT" = success
+          test "$DASHBOARD_RESULT" = success

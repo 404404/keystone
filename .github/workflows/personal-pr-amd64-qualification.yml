@@ -97,3 +97,154 @@ jobs:
             grep -Fxq "RTSP_${pair}_SWITCH_CYCLES_OK" <<< "$output"
           done
           bash scripts/qualify_profile_restart.sh "$image"
+
+  source-guard:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.repository == '404404/keystone' &&
+      github.event.pull_request.base.ref == 'develop' &&
+      github.event.pull_request.head.repo.full_name == '404404/keystone' &&
+      github.event.pull_request.head.ref == 'feature/r221-gpu-runtime-reliability'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify exact personal candidate
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+
+  r221-qualification:
+    needs: source-guard
+    uses: ./.github/workflows/ci.yml
+    with:
+      source_sha: ${{ github.event.pull_request.head.sha }}
+      linux_amd64_preview: true
+      personal_qualification: true
+    permissions:
+      contents: read
+
+  r221-linux-amd64-baseline:
+    needs: source-guard
+    uses: ./.github/workflows/docker-amd64-qualification.yml
+    with:
+      source_sha: ${{ github.event.pull_request.head.sha }}
+    permissions:
+      contents: read
+
+  r221-aio-variants:
+    needs: [r221-qualification, r221-linux-amd64-baseline]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [cpu, intel]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify exact candidate
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: actions/download-artifact@v4
+        with:
+          name: dashboard-bundle-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/qualified-dashboard
+      - name: Stage qualified Dashboard bundle
+        run: |
+          set -euo pipefail
+          test -s "$RUNNER_TEMP/qualified-dashboard/index.html"
+          cp "$RUNNER_TEMP/qualified-dashboard/index.html" src/keystone/ui/index.html
+      - uses: docker/setup-buildx-action@v3
+      - name: Build full AIO locally on the runner
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          docker buildx build --pull --load --platform linux/amd64 --target "$VARIANT" \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --tag "keystone-qualification:$VARIANT-$SOURCE_SHA" --file docker/Dockerfile.aio .
+      - name: Verify image and synthetic runtime
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          image="keystone-qualification:$VARIANT-$SOURCE_SHA"
+          test "$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
+          test "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$SOURCE_SHA"
+          docker run --rm -i --network none --entrypoint python "$image" - "$VARIANT" < scripts/qualify_r21_runtime.py
+          docker run --rm -i --network none --entrypoint python "$image" - <<'PY'
+          from keystone.aio_qualification import verify_aio_image
+          verify_aio_image()
+          print('AIO_METADATA_OK')
+          PY
+          bash scripts/qualify_personal_aio.sh "$image"
+      - name: Verify RTSP and Profile lifecycle
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          image="keystone-qualification:$VARIANT-$SOURCE_SHA"
+          result=$(mktemp)
+          trap 'rm -f "$result"' EXIT
+          docker run --rm --network none --entrypoint python "$image" /app/scripts/rtsp_safety_smoke.py > "$result" 2>&1
+          grep -Fxq 'RTSP_SAFETY_REGRESSION_OK' "$result"
+          for pair in H264_H264 H264_HEVC HEVC_H264 HEVC_HEVC; do
+            grep -Fxq "RTSP_${pair}_SWITCH_CYCLES_OK" "$result"
+          done
+          bash scripts/qualify_profile_restart.sh "$image" > /dev/null 2>&1
+      - uses: actions/setup-node@v4
+        if: matrix.variant == 'cpu'
+        with:
+          node-version: "22"
+      - name: Verify browser against isolated AIO fixture
+        if: matrix.variant == 'cpu'
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          cd web
+          npm ci
+          npm install --no-save --package-lock=false playwright@1.65.0
+          bash ../scripts/install-playwright-chromium.sh
+          cd ..
+          bash scripts/qualify_profile_browser.sh "keystone-qualification:cpu-$SOURCE_SHA" > /dev/null 2>&1
+
+  r221-required-result:
+    if: >-
+      always() &&
+      github.event_name == 'pull_request' &&
+      github.repository == '404404/keystone' &&
+      github.event.pull_request.base.ref == 'develop' &&
+      github.event.pull_request.head.repo.full_name == '404404/keystone' &&
+      github.event.pull_request.head.ref == 'feature/r221-gpu-runtime-reliability'
+    needs: [source-guard, r221-qualification, r221-linux-amd64-baseline, r221-aio-variants]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every qualification job to succeed
+        env:
+          SOURCE_RESULT: ${{ needs.source-guard.result }}
+          CI_RESULT: ${{ needs.r221-qualification.result }}
+          BASELINE_RESULT: ${{ needs.r221-linux-amd64-baseline.result }}
+          AIO_RESULT: ${{ needs.r221-aio-variants.result }}
+        run: |
+          set -euo pipefail
+          test "$SOURCE_RESULT" = success
+          test "$CI_RESULT" = success
+          test "$BASELINE_RESULT" = success
+          test "$AIO_RESULT" = success

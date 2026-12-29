@@ -15,7 +15,25 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The personal GPU PR has its own read-only AMD64 qualification workflow.
+  personal-handoff:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.repository == '404404/keystone' &&
+      github.event.pull_request.head.repo.full_name == '404404/keystone' &&
+      github.event.pull_request.head.ref == 'feature/r221-gpu-runtime-reliability' &&
+      github.event.pull_request.base.ref == 'develop'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo 'Personal AMD64 qualification runs in the dedicated PR workflow.'
+
   gate:
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.repository != '404404/keystone' ||
+      github.event.pull_request.head.repo.full_name != '404404/keystone' ||
+      github.event.pull_request.head.ref != 'feature/r221-gpu-runtime-reliability' ||
+      github.event.pull_request.base.ref != 'develop'
     runs-on: ubuntu-latest
     permissions:
       contents: read
