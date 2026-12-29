@@ -24,11 +24,29 @@ def safe_nodeid(nodeid: str) -> str:
     return "OTHER_TEST"
 
 
+def skip_category(longrepr: object) -> str:
+    """Classify skip reasons without emitting their potentially sensitive text."""
+    if not isinstance(longrepr, tuple) or len(longrepr) != 3 or not isinstance(longrepr[2], str):
+        return "unknown"
+    reason = longrepr[2].lower()
+    for category, terms in (
+        ("platform", ("platform", "macos", "windows", "linux only", "darwin")),
+        ("executable", ("ffmpeg", "ffprobe", "tesseract", "executable")),
+        ("model_or_asset", ("model", "weights", "fixture", "checkpoint")),
+        ("dependency", ("module", "import", "not installed", "dependency")),
+        ("environment", ("environment", "permission", "not available", "docker", "gpu")),
+    ):
+        if any(term in reason for term in terms):
+            return category
+    return "other"
+
+
 class Results:
     def __init__(self) -> None:
         self.items: dict[str, dict[str, str]] = {}
         self.deselected: set[str] = set()
         self.collection_errors = 0
+        self.skips: collections.Counter[tuple[str, str, str]] = collections.Counter()
 
     def pytest_itemcollected(self, item: pytest.Item) -> None:
         self.items[item.nodeid] = {}
@@ -44,6 +62,8 @@ class Results:
         if hasattr(report, "wasxfail"):
             outcome = "xfailed" if report.skipped else "xpassed"
         self.items.setdefault(report.nodeid, {})[report.when] = outcome
+        if outcome == "skipped":
+            self.skips[(safe_nodeid(report.nodeid), report.when, skip_category(getattr(report, "longrepr", None)))] += 1
 
     def summary(self) -> dict:
         counts: collections.Counter[str] = collections.Counter()
@@ -73,6 +93,10 @@ class Results:
             "failures": [
                 {"test": name, "phase": phase, "count": count}
                 for (name, phase), count in sorted(failures.items())
+            ],
+            "skips": [
+                {"test": name, "phase": phase, "category": category, "count": count}
+                for (name, phase, category), count in sorted(self.skips.items())
             ],
         }
 
