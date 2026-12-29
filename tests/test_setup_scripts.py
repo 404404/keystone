@@ -71,6 +71,7 @@ def setup_compose(tmp_path, monkeypatch):
     (tmp_path / "docker-compose.yml").write_bytes((REPO / "docker-compose.yml").read_bytes())
     monkeypatch.setattr(module, "REPO", tmp_path)
     monkeypatch.setattr(module, "subprocess", SimpleNamespace(run=Mock()))
+    monkeypatch.setattr(module, "render_device_gid", lambda: None)
     monkeypatch.setattr(
         "builtins.input", Mock(side_effect=AssertionError("Unexpected setup prompt"))
     )
@@ -288,6 +289,24 @@ def test_compose_rerun_preserves_existing_files(setup_compose, tmp_path):
 
     for path, contents in files.items():
         assert path.read_text(encoding="utf-8") == contents
+
+
+@pytest.mark.parametrize("existing_gid", [None, "12345"])
+def test_compose_rerun_adds_only_missing_render_group(
+    setup_compose, tmp_path, monkeypatch, existing_gid
+):
+    monkeypatch.setattr(setup_compose, "render_device_gid", lambda: 109)
+    env = tmp_path / ".env"
+    original = f"KEYSTONE_CONTROLLER_IP={CONTROLLER}\nKEYSTONE_CONFIG_GID=10001\n"
+    if existing_gid is not None:
+        original += f"KEYSTONE_RENDER_GID={existing_gid}\n"
+    env.write_text(original, encoding="utf-8")
+    (tmp_path / "config.yaml").write_text("# Existing config\n", encoding="utf-8")
+    setup_compose.main()
+    expected = original if existing_gid is not None else original + "KEYSTONE_RENDER_GID=109\n"
+    assert env.read_text(encoding="utf-8") == expected
+    setup_compose.main()
+    assert env.read_text(encoding="utf-8") == expected
 
 
 @pytest.mark.parametrize(("vision_env", "provider", "base_url"), VISION_ENV_CASES)
@@ -641,6 +660,7 @@ apt-cache() {
     if [ "$2" = libze-intel-gpu1 ]; then echo "  Candidate: (none)"
     else echo "  Candidate: 1"; fi
 }
+dpkg-query() { return 1; }
 apt-get() { printf 'apt-get %s\n' "$*" >>"$TRACE"; }
 getent() { [ "$1" = group ]; }
 install() { mkdir -p "${@: -1}"; }
@@ -649,8 +669,10 @@ usermod() { printf 'usermod %s\n' "$*" >>"$TRACE"; }
 write_if_changed() { cat >"$1"; }
 ''' + start + body + "\nwrite_unit\n"],
         env={
-            **os.environ,
-            **({"KEYSTONE_ACCEL": mode} if mode else {}),
+            "PATH": os.defpath,
+            "HOME": str(tmp_path),
+            "LANG": "C.UTF-8",
+            "KEYSTONE_ACCEL": mode,
             "PREINSTALLED": preinstalled,
             "PYTHONPATH": str(Path(yaml.__file__).parent.parent),
             "TRACE": str(trace),
@@ -846,6 +868,42 @@ install_intel_drivers
         ]
         assert "does not support --drivers-only" in result.stderr
         assert "KEYSTONE_REF=main" in result.stderr
+
+
+@pytest.mark.parametrize("candidate", [False, True])
+@pytest.mark.parametrize("installed", [False, True])
+def test_install_intel_drivers_libze_availability_is_isolated(tmp_path, candidate, installed):
+    trace = tmp_path / "trace"
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r'''
+uname() { echo "Linux x86_64"; }
+apt-cache() {
+    if [ "$2" = libze-intel-gpu1 ] && [ "$HAS_CANDIDATE" = 0 ]; then
+        echo "  Candidate: (none)"
+    else echo "  Candidate: 1"; fi
+}
+dpkg-query() {
+    if [ "$HAS_INSTALLED" = 1 ]; then echo "install ok installed"; else return 1; fi
+}
+apt-get() { printf '%s\n' "$*" >"$TRACE"; }
+install_intel_drivers
+'''],
+        env={
+            "PATH": os.defpath,
+            "HOME": str(tmp_path),
+            "LANG": "C.UTF-8",
+            "SRC_DIR": str(REPO),
+            "TRACE": str(trace),
+            "HAS_CANDIDATE": str(int(candidate)),
+            "HAS_INSTALLED": str(int(installed)),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    packages = trace.read_text(encoding="utf-8").split()
+    assert ("libze-intel-gpu1" in packages) == candidate
+    assert ("libze-intel-gpu1 is unavailable" in result.stderr) == (not candidate and not installed)
 
 
 def test_native_install_cpu_cleans_up_lingering_openvino_packages(tmp_path):

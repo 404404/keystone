@@ -182,3 +182,27 @@ def test_delivery_van_stays_quiet_while_parked(step, offset, expected_visits, de
         if obj["objectType"] == "vehicle"
     ]
     assert parked_vehicle_reports == [departure_ms]
+
+
+def test_person_walk_keeps_event_order_across_gpu_fallback():
+    from keystone.inference_policy import FallbackInferenceLimiter
+
+    samples = _samples("person_walk")
+    tracker = SmartDetectTracker("test", SnapshotRingBuffer(), frame_aspect=16 / 9)
+    limiter = FallbackInferenceLimiter()
+    events = []
+    for ms in range(0, max(samples) + 30_000, 500):
+        if not limiter.admit(ms, 2.0, ms >= 10_000):
+            continue
+        detections = samples.get(ms, [])
+        events.extend(
+            tracker.update(
+                detections,
+                _painted_person_jpeg(detections),
+                wall_ms=100_000 + ms,
+                stream_ms=ms,
+            )
+        )
+    visits = _visits(events)
+    assert len(visits) == 3
+    assert all(enter["clockStream"] <= leave["clockStream"] for enter, leave in visits)

@@ -1,10 +1,50 @@
 """Per-camera inference scheduling and detection-zone diagnostics."""
 
 from collections.abc import Collection, Sequence
+from dataclasses import dataclass, field
+from math import isfinite
 from typing import Protocol
 
 BASIC_TYPES = ("person", "vehicle", "animal")
 INFERENCE_MODES = ("adaptive", "fixed")
+
+
+@dataclass
+class FallbackInferenceLimiter:
+    """Limit inference after GPU fallback without changing the reader timeline."""
+
+    last_admitted_ms: float | None = None
+    _last_seen_ms: float | None = field(default=None, init=False, repr=False)
+    _next_due_ms: float | None = field(default=None, init=False, repr=False)
+
+    def admit(self, timestamp_ms: float, configured_fps: float, fallback_active: bool) -> bool:
+        if not isfinite(timestamp_ms):
+            return False
+        if not fallback_active or configured_fps <= 1:
+            self.last_admitted_ms = self._last_seen_ms = timestamp_ms
+            self._next_due_ms = None
+            return True
+
+        if self._last_seen_ms is not None:
+            if timestamp_ms <= self._last_seen_ms:
+                if self._last_seen_ms - timestamp_ms < 1000:
+                    # Ignore duplicate or slightly reordered frames. A small
+                    # clock reset can delay admission by at most one period.
+                    return False
+                # A new clock epoch cannot be compared with the previous one.
+                self.last_admitted_ms = self._next_due_ms = None
+        self._last_seen_ms = timestamp_ms
+        if self._next_due_ms is None:
+            self._next_due_ms = (
+                self.last_admitted_ms + 1000 if self.last_admitted_ms is not None else timestamp_ms
+            )
+        # Allow small arrival jitter without accumulating drift at 5 FPS.
+        if timestamp_ms + 20 < self._next_due_ms:
+            return False
+        periods = max(0, int((timestamp_ms - self._next_due_ms) // 1000))
+        self._next_due_ms += (periods + 1) * 1000
+        self.last_admitted_ms = timestamp_ms
+        return True
 
 
 class Zone(Protocol):

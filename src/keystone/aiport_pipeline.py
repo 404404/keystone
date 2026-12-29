@@ -328,3 +328,13 @@ def bound_jpeg_buffer(buffer: bytearray, max_bytes: int = ANALYZER_MAX_JPEG_BUFF
     else:
         buffer.clear()
     return True
+
+
+def consumer_stall_due(*, now: float, started: float, last_completed: float, reader_frames: int,
+                       timeout: float) -> bool:
+    """A live reader has supplied frames but its consumer has stopped completing."""
+    return (
+        started > 0
+        and reader_frames > 0
+        and now - max(started, last_completed) >= timeout
+    )

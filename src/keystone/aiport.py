@@ -24,6 +24,7 @@ import uuid
 import zlib
 from collections import Counter, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from io import BytesIO
@@ -98,6 +99,7 @@ from .aiport_pipeline import (
     analysis_result_expiry_reason,
     analysis_result_is_valid,
     bound_jpeg_buffer,
+    consumer_stall_due,
 )
 from .aiport_profile_probe import (
     probe_paired_relay,
@@ -134,7 +136,12 @@ from .hd_snapshot import HdSnapshots
 from .history import HistoryStore
 from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_video_decode
-from .inference_policy import BASIC_TYPES, detection_coverage, inference_trigger
+from .inference_policy import (
+    BASIC_TYPES,
+    FallbackInferenceLimiter,
+    detection_coverage,
+    inference_trigger,
+)
 from .launchd import AIPORT_SOCKET, activated_sockets
 from .live_preview import LivePreviews, boxes_at
 from .lpr import (
@@ -152,6 +159,7 @@ from .onvif_substream import (
     discover_onvif_substream,
     profile_view_compatibility_result,
 )
+from .ort_runtime import GPU_WATCHDOG, NATIVE_MONITOR, StaleInferenceResult
 from .plate_osd import OsdConfig, OsdWorker
 from .protect_overlay import ProtectOverlayRelay
 from .tls import (
@@ -164,6 +172,19 @@ from .tls import (
 from .worker import ACTIVITY_MAX_ITEMS, append_activity
 
 LOG = logging.getLogger(__name__)
+
+_INFERENCE_FRAME_CURRENT: ContextVar[Callable[[], bool] | None] = ContextVar(
+    "inference_frame_current", default=None,
+)
+
+
+@contextlib.contextmanager
+def _inference_frame_scope(current: Callable[[], bool]) -> Iterator[None]:
+    token = _INFERENCE_FRAME_CURRENT.set(current)
+    try:
+        yield
+    finally:
+        _INFERENCE_FRAME_CURRENT.reset(token)
 
 # Protect's RTSPS restream port (same stream tokens as its plain RTSP restream on 7447).
 PROTECT_RTSPS_PORT = 7441
@@ -6565,6 +6586,15 @@ class AiPortService:
             "analysisResolutionMeasuredAt": cam.analysis_output_measured_at,
             "analysisMaxWidth": self._effective_analysis_width(cam),
             "analysisFpsTarget": target_fps,
+            "configuredInferenceFps": target_fps,
+            "effectiveInferenceFps": (
+                min(target_fps, 1.0) if self.config.aiport.gpu_fallback_limit_fps
+                and isinstance(self.detector, YoloxDetector) and self.detector.gpu_fallback_active else target_fps
+            ),
+            "gpuFallbackFpsLimitActive": (
+                self.config.aiport.gpu_fallback_limit_fps and target_fps > 1
+                and isinstance(self.detector, YoloxDetector) and self.detector.gpu_fallback_active
+            ),
             "sourceFpsNominal": nominal_fps,
             "analysisSourceRateLimited": source_limited,
             "configuredAnalysisFps": cam.analysis_detect_fps,
@@ -8470,6 +8500,7 @@ class AiPortService:
         self, cam: PairedCameraState, frame: bytes, now_mono: float, animal_decisions: list[AnimalDecision],
         crops: MotionCrops | None = None,
     ) -> list[Detection]:
+        result_is_current = _INFERENCE_FRAME_CURRENT.get()
         started = time.monotonic()
         threshold = self._camera_confidence_threshold(cam.device_id)
         cam.inference_work_counts["requested"] += 1
@@ -8479,7 +8510,11 @@ class AiPortService:
             cam.inference_work_counts["executed"] += 1
             cam.inference_gate_waits.append((began, (began - started) * 1000))
             try:
-                result = await self.detector.detect(frame, confidence_threshold=threshold)
+                options = ({"result_is_current": result_is_current}
+                           if result_is_current is not None and isinstance(self.detector, YoloxDetector) else {})
+                result = await self.detector.detect(frame, confidence_threshold=threshold, **options)
+            except StaleInferenceResult:
+                raise
             except Exception:
                 cam.inference_work_counts["failed"] += 1
                 raise
@@ -8493,6 +8528,8 @@ class AiPortService:
         try:
             async with self._reader_operation(cam, "yolox"):
                 detections = await self._basic_inference_gate.run(cam.device_id, infer)
+        except StaleInferenceResult:
+            raise
         except Exception:
             cam.analysis_inference_failures += 1
             raise
@@ -8509,7 +8546,7 @@ class AiPortService:
             )
         if crops is not None:
             extra = await self._detect_in_motion_crops(
-                cam, crops, detections, confidence_threshold=threshold
+                cam, crops, detections, confidence_threshold=threshold, result_is_current=result_is_current
             )
             if verify and extra:
                 extra = await self.animal_verifier.filter(
@@ -8526,6 +8563,7 @@ class AiPortService:
         found: list[Detection],
         *,
         confidence_threshold: float | Mapping[str, float] | None = None,
+        result_is_current: Callable[[], bool] | None = None,
     ) -> list[Detection]:
         """Scan snapshot-resolution crops around unexplained compact foreground motion."""
         limit = self.config.aiport.motion_crops
@@ -8562,8 +8600,10 @@ class AiPortService:
                     crop_rects.append(rect)
             if crop_rects:
                 self.motion_crop_scans += len(crop_rects)
+                options = ({"result_is_current": result_is_current}
+                           if result_is_current is not None and isinstance(self.detector, YoloxDetector) else {})
                 raw = await self.detector.detect_crops(
-                    crops.image, crop_rects, confidence_threshold=confidence_threshold
+                    crops.image, crop_rects, confidence_threshold=confidence_threshold, **options
                 )
                 nms_thresh = self.detector.nms_threshold
                 for d in raw:
@@ -8930,6 +8970,7 @@ class AiPortService:
                     )
                 buf = bytearray()
                 last_forced_infer = 0.0
+                fallback_limiter = FallbackInferenceLimiter()
                 read_wait_ms = 0.0
                 run_timeline_start_ms = cam.analyzer_timeline_ms
                 frame_buffer = cam.analysis_frame_buffer = BoundedAnalysisFrameBuffer()
@@ -9029,17 +9070,38 @@ class AiPortService:
                     snapshots=snapshot_frames,
                     state=run_state,
                     replay_video=video,
+                    limiter=fallback_limiter,
                 ) -> str:
                     nonlocal baseline_seeded, last_forced_infer, read_clock_epoch
                     nonlocal read_clock_offset_ms
                     nonlocal zone_mask_key, zone_mask, quiet_ref, quiet_ref_at, last_idle_ref
+
+                    def current_inference_frame() -> bool:
+                        return frame_is_current(frame) and analysis_result_expiry_reason(
+                            frame, processing_started_mono, time.monotonic(),
+                        ) is None
+
+                    def admit_inference() -> bool:
+                        if not self.config.aiport.gpu_fallback_limit_fps:
+                            return True
+                        # Live arrival time stays monotonic across source-clock recalibration.
+                        # Replays use their recording timeline, which can run faster than wall time.
+                        timestamp_ms = (
+                            frame.frame_mono_ms if replay_video is not None and frame.frame_mono_ms is not None
+                            else frame.received_mono * 1000
+                        )
+                        return limiter.admit(
+                            timestamp_ms, detect_fps,
+                            isinstance(self.detector, YoloxDetector) and self.detector.gpu_fallback_active,
+                        )
+
                     if not frame_is_current(frame):
                         return FRAME_PROCESS_GENERATION_INVALIDATED
                     if cam.analysis_pending_generation == frame.analysis_generation:
                         # Exercise the actual consumer before committing the route.
                         # Warm-up frames must not mutate tracking or emit events.
                         if self._basic_inference_needed(cam):
-                            with self._live_detection():
+                            with self._live_detection(), _inference_frame_scope(current_inference_frame):
                                 await self._detect_objects(cam, frame.jpeg, frame.received_mono, animal_decisions)
                         if not frame_is_current(frame):
                             return FRAME_PROCESS_GENERATION_INVALIDATED
@@ -9142,9 +9204,12 @@ class AiPortService:
                     has_motion = motion_gate.has_motion(frame_bytes) or cam.tracker.camera_motion is True
                     last_idle_ref = None
                     if inference_needed and not baseline_seeded and cam.tracker.camera_motion is not True and not motion_clock_changed:
+                        if not admit_inference():
+                            cam.inference_schedule_counts["skip_gpu_fallback_limit"] += 1
+                            return FRAME_PROCESS_COMPLETED
                         cam.inference_schedule_counts["baseline"] += 1
                         last_forced_infer = now_mono
-                        with self._live_detection():
+                        with self._live_detection(), _inference_frame_scope(current_inference_frame):
                             dets = await self._detect_objects(cam, frame_bytes, now_mono, animal_decisions)
                         if not frame_is_current(frame):
                             return FRAME_PROCESS_GENERATION_INVALIDATED
@@ -9200,6 +9265,11 @@ class AiPortService:
                         forced=now_mono - last_forced_infer >= FORCED_INFERENCE_INTERVAL_S,
                     ) if inference_needed else ""
                     should_infer = bool(trigger)
+                    if should_infer and not admit_inference():
+                        cam.inference_schedule_counts["skip_gpu_fallback_limit"] += 1
+                        # A deliberately unsampled frame is not an empty detection.
+                        # Keep the tracker state until the next admitted observation.
+                        return FRAME_PROCESS_COMPLETED
                     if trigger:
                         cam.inference_schedule_counts[trigger] += 1
                     else:
@@ -9248,7 +9318,8 @@ class AiPortService:
                                         motion_gate, crop_image, crop_size, image_size, crop_types, zone_mask,
                                         quiet_ref or None,
                                     )
-                            dets = await self._detect_objects(cam, frame_bytes, now_mono, animal_decisions, crops)
+                            with _inference_frame_scope(current_inference_frame):
+                                dets = await self._detect_objects(cam, frame_bytes, now_mono, animal_decisions, crops)
                             if quiet_ref_due and not dets and not has_motion and not small_motion and not tracking:
                                 quiet_ref = crops.image if crops else frame_bytes
                                 quiet_ref_at = now_mono
@@ -9430,6 +9501,11 @@ class AiPortService:
                                 record_consumer_completion(frame, processing_started)
                                 clear_consumer_active()
                             raise
+                        except StaleInferenceResult:
+                            processing_result = (
+                                analysis_result_expiry_reason(frame, processing_started, time.monotonic())
+                                if frame_is_current(frame) else None
+                            ) or FRAME_PROCESS_GENERATION_INVALIDATED
                         except Exception as exc:
                             if state["committed"]:
                                 record_consumer_completion(frame, processing_started)
@@ -9509,6 +9585,28 @@ class AiPortService:
                         )
                     chunk = stdout_read_task.result()
                     stdout_read_task = None
+                    # Reader output alone does not prove the consumer is making
+                    # progress. Recover a stalled pipeline without touching video1.
+                    # Native calls have their own longer/shorter bounded watchdog;
+                    # do not cancel or restart their reader while they are in flight.
+                    if (
+                        chunk and GPU_WATCHDOG.enabled and not run_state["park"] and not cam.analysis_blocked
+                        and consumer_stall_due(
+                            now=time.monotonic(), started=cam.analysis_reader_started_mono,
+                            last_completed=cam.analysis_consumer_last_completed_mono,
+                            reader_frames=cam.analysis_reader_current_run_frames,
+                            timeout=ANALYZER_STALL_SECONDS,
+                        )
+                    ):
+                        provider = str(getattr(self.detector, "active_provider", "")).upper()
+                        accelerated = (
+                            "GPU" in provider or "CUDA" in provider or "MIGRAPHX" in provider
+                            or bool(getattr(self.detector, "gpu_fallback_active", False))
+                        )
+                        label = f"aiport:{getattr(self.detector, 'variant', '')}"
+                        if accelerated and not NATIVE_MONITOR.status(label)["active"]:
+                            exit_initiator = "consumer_stalled"
+                            raise TimeoutError("analyzer_consumer_stalled")
                     chunk_read_wait_ms = (time.monotonic() - read_started_at) * 1000
                     read_wait_ms += chunk_read_wait_ms
                     read_started_at = None

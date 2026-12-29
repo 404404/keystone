@@ -13,10 +13,25 @@ pg() { as_postgres psql -h "$SOCKET_DIR" -v ON_ERROR_STOP=1 -qtA "$@"; }
 external_postgres=false
 db_pid=
 ks_pid=
+watch_pid=
+native_dir=
 
 stop_all() {
+  if [ -n "$watch_pid" ]; then
+    kill -TERM "$watch_pid" 2>/dev/null || true
+    wait "$watch_pid" 2>/dev/null || true
+  fi
   if [ -n "$ks_pid" ]; then
     kill -TERM "$ks_pid" 2>/dev/null || true
+    # A native call may hold the GIL and ignore graceful shutdown. Bound
+    # the wait so PostgreSQL still gets its own clean shutdown.
+    for _ in {1..20}; do
+      kill -0 "$ks_pid" 2>/dev/null || break
+      sleep 1
+    done
+    if kill -0 "$ks_pid" 2>/dev/null; then
+      kill -KILL "$ks_pid" 2>/dev/null || true
+    fi
     wait "$ks_pid" 2>/dev/null || true
   fi
   if [ -n "$db_pid" ]; then
@@ -26,6 +41,11 @@ stop_all() {
       as_postgres pg_ctl -D "$PGDATA" -m fast -w stop >/dev/null 2>&1 || true
     fi
     wait "$db_pid" 2>/dev/null || true
+  fi
+  if [ -n "$native_dir" ]; then
+    setpriv --reuid=keystone --regid=keystone --init-groups -- \
+      rm -f -- "$native_dir/watchdog.json" "$native_dir/watchdog.tmp" "$native_dir/observer.status" || true
+    rmdir -- "$native_dir" 2>/dev/null || true
   fi
 }
 trap 'stop_all; exit 0' TERM INT
@@ -151,6 +171,19 @@ if $external_postgres; then
   db_pid=$!
 fi
 
+if [ "${KEYSTONE_NATIVE_WATCHDOG_EXTERNAL:-1}" = 1 ]; then
+  # Keep frequent deadline updates off the container's writable layer.
+  native_base=${TMPDIR:-/dev/shm}
+  if [ ! -d "$native_base" ] || [ ! -w "$native_base" ]; then
+    native_base=/tmp
+  fi
+  native_dir=$(mktemp -d "$native_base/keystone-native.XXXXXX")
+  chown keystone:keystone "$native_dir"
+  export KEYSTONE_NATIVE_WATCHDOG_DIR="$native_dir"
+else
+  unset KEYSTONE_NATIVE_WATCHDOG_DIR
+fi
+
 # Resolve container-only vision defaults on every start. The YAML stays editable
 # and adding a URL later takes effect without undoing a persisted setting.
 (
@@ -191,7 +224,65 @@ PY
 ks_pid=$!
 
 status=0
-wait -n "$db_pid" "$ks_pid" || status=$?
+if [ -n "$native_dir" ]; then
+  # Write status as the application user, never as root in its writable directory.
+  observer_status() {
+    setpriv --reuid=keystone --regid=keystone --init-groups -- \
+      sh -c 'printf "%s\n" "$1" > "$2/observer.status"' sh "$1" "$native_dir"
+  }
+  start_observer() {
+    observer_status running
+    KEYSTONE_NATIVE_WATCHDOG_HISTORY="$KEYSTONE_STATE_DIR" \
+      setpriv --reuid=keystone --regid=keystone --init-groups -- \
+      python3 -m keystone.native_watchdog_process "$ks_pid" "$native_dir" &
+    watch_pid=$!
+  }
+  observer_failures=0
+  start_observer
+  while :; do
+    status=0
+    wait -n -p finished_pid "$db_pid" "$ks_pid" "$watch_pid" || status=$?
+    if [ "${finished_pid:-}" != "$watch_pid" ]; then
+      break
+    fi
+    watch_pid=
+    if ! kill -0 "$ks_pid" 2>/dev/null; then
+      status=0
+      wait "$ks_pid" || status=$?
+      break
+    fi
+    if [ "$status" = 75 ]; then
+      # Only a confirmed native deadline may terminate the application.
+      # Never trust a PID from the application-writable deadline file.
+      kill -KILL "$ks_pid" 2>/dev/null || true
+      status=75
+      break
+    fi
+    observer_failures=$((observer_failures + 1))
+    if (( observer_failures >= 3 )); then
+      observer_status degraded
+      echo "Native watchdog observer degraded; application remains running." >&2
+      status=0
+      wait -n "$db_pid" "$ks_pid" || status=$?
+      break
+    fi
+    observer_status restarting
+    sleep "$observer_failures"
+    if ! kill -0 "$ks_pid" 2>/dev/null; then
+      status=0
+      wait "$ks_pid" || status=$?
+      break
+    fi
+    if ! kill -0 "$db_pid" 2>/dev/null; then
+      status=0
+      wait "$db_pid" || status=$?
+      break
+    fi
+    start_observer
+  done
+else
+  wait -n "$db_pid" "$ks_pid" || status=$?
+fi
 echo "A process exited (status $status); stopping the container." >&2
 stop_all
 exit "$status"

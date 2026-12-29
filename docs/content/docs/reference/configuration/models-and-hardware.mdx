@@ -33,6 +33,16 @@ Hardware acceleration for ONNX Runtime inference and AI Port FFmpeg decode. Inst
 | `gpu_loss_max_restarts` | `3` | — | After this many GPU-loss restarts within `gpu_loss_window_minutes`, start on the CPU instead (no restart loop). At least `1`. |
 | `gpu_loss_window_minutes` | `30` | — | Window for `gpu_loss_max_restarts`. At least `1`. |
 
+GPU fallback is reported in the model status under `acceleration`. A CPU override
+is reported as CPU-only. A failed CPU fallback initialization reports a pending
+or backoff state. A successful fallback stays on CPU until a controlled restart
+or other supported recovery. The optional AI Port fallback FPS limit applies
+only after a GPU fallback and does not change the configured target.
+
+A watchdog exit requires a service supervisor or manual restart when the
+container has `restart: "no"`. Configure and verify supervision before relying
+on unattended recovery.
+
 See [GPU resets](/docs/hardware/intel/#gpu-resets).
 
 ## animal_reid [#animal_reid]
