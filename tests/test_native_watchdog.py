@@ -150,7 +150,7 @@ def test_external_observer_handles_cleared_and_invalid_deadlines(tmp_path):
     alive = iter([True, False])
     assert observe(2, tmp_path, alive=lambda: next(alive), sleep=lambda _: None) == 0
     path.write_text("invalid")
-    assert observe(2, tmp_path, alive=lambda: True, sleep=lambda _: None) == 75
+    assert observe(2, tmp_path, alive=lambda: True, sleep=lambda _: None) == 76
 
 
 def test_consumer_stall_requires_live_reader_and_sustained_no_progress():
@@ -171,3 +171,18 @@ def test_native_restart_history_coalesces_only_the_same_hang(tmp_path):
     assert len(record_gpu_restart(path, native=True)) == 1
     assert len(record_gpu_restart(path)) == 2
     assert path.stat().st_mode & 0o077 == 0
+
+
+def test_external_observer_status_is_bounded_and_allowlisted(tmp_path, monkeypatch):
+    from keystone.native_watchdog import NativeCallMonitor
+
+    monkeypatch.setenv("KEYSTONE_NATIVE_WATCHDOG_DIR", str(tmp_path))
+    status = tmp_path / "observer.status"
+    assert NativeCallMonitor._external_status() == "unknown"
+    status.write_text("degraded\n")
+    assert NativeCallMonitor._external_status() == "degraded"
+    status.write_text("unexpected" * 20)
+    assert NativeCallMonitor._external_status() == "unknown"
+    status.unlink()
+    status.symlink_to(tmp_path / "missing")
+    assert NativeCallMonitor._external_status() == "unknown"

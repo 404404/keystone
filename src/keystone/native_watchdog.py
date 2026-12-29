@@ -126,6 +126,26 @@ class NativeCallMonitor:
                 self._last_stall[label] = stage
             self._on_stall(label, stage)
 
+    @staticmethod
+    def _external_status() -> str:
+        directory = os.environ.get("KEYSTONE_NATIVE_WATCHDOG_DIR")
+        if not directory:
+            return "disabled"
+        try:
+            fd = os.open(Path(directory) / "observer.status", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                import stat
+
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_size > 32:
+                    return "unknown"
+                value = os.read(fd, 32).decode("ascii").strip()
+            finally:
+                os.close(fd)
+        except (OSError, UnicodeError):
+            return "unknown"
+        return value if value in {"running", "restarting", "degraded"} else "unknown"
+
     def status(self, label: str) -> dict[str, object]:
         with self._condition:
             now = self._clock()
@@ -135,4 +155,5 @@ class NativeCallMonitor:
                 "oldestMs": round(max((now - c.started for c in calls), default=0) * 1000),
                 "overdue": any(now - c.started >= c.timeout for c in calls),
                 "lastStallStage": self._last_stall.get(label),
+                "externalObserver": self._external_status(),
             }

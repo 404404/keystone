@@ -13,13 +13,14 @@ from pathlib import Path
 from .gpu_restart_history import record_gpu_restart
 
 GPU_LOSS_EXIT_CODE = 75
+OBSERVER_ERROR_EXIT_CODE = 76
 
 
 def observe(
     pid: int, directory: Path, *, clock=time.monotonic, sleep=time.sleep, alive=None
 ) -> int:
     if pid <= 1:
-        return GPU_LOSS_EXIT_CODE
+        return OBSERVER_ERROR_EXIT_CODE
     if alive is None:
 
         def alive():
@@ -52,7 +53,7 @@ def observe(
         except (OSError, ValueError, KeyError, TypeError):
             errors += 1
             if errors >= 3:
-                return GPU_LOSS_EXIT_CODE
+                return OBSERVER_ERROR_EXIT_CODE
         sleep(1)
     return 0
 
@@ -60,7 +61,7 @@ def observe(
 def main() -> int:
     try:
         if len(sys.argv) != 3:
-            return GPU_LOSS_EXIT_CODE
+            return OBSERVER_ERROR_EXIT_CODE
         code = observe(int(sys.argv[1]), Path(sys.argv[2]))
         if code == GPU_LOSS_EXIT_CODE:
             history = os.environ.get("KEYSTONE_NATIVE_WATCHDOG_HISTORY")
@@ -72,7 +73,7 @@ def main() -> int:
                     pass
         return code
     except (OSError, ValueError):
-        return GPU_LOSS_EXIT_CODE
+        return OBSERVER_ERROR_EXIT_CODE
 
 
 if __name__ == "__main__":

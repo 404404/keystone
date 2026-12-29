@@ -43,7 +43,8 @@ stop_all() {
     wait "$db_pid" 2>/dev/null || true
   fi
   if [ -n "$native_dir" ]; then
-    rm -f -- "$native_dir/watchdog.json" "$native_dir/watchdog.tmp"
+    setpriv --reuid=keystone --regid=keystone --init-groups -- \
+      rm -f -- "$native_dir/watchdog.json" "$native_dir/watchdog.tmp" "$native_dir/observer.status" || true
     rmdir -- "$native_dir" 2>/dev/null || true
   fi
 }
@@ -224,22 +225,61 @@ ks_pid=$!
 
 status=0
 if [ -n "$native_dir" ]; then
-  KEYSTONE_NATIVE_WATCHDOG_HISTORY="$KEYSTONE_STATE_DIR" \
+  # Write status as the application user, never as root in its writable directory.
+  observer_status() {
     setpriv --reuid=keystone --regid=keystone --init-groups -- \
-    python3 -m keystone.native_watchdog_process "$ks_pid" "$native_dir" &
-  watch_pid=$!
-  wait -n -p finished_pid "$db_pid" "$ks_pid" "$watch_pid" || status=$?
-  if [ "${finished_pid:-}" = "$watch_pid" ]; then
-    if kill -0 "$ks_pid" 2>/dev/null; then
-      # Only the known application child is killed. Never trust a PID from
-      # the application-writable deadline file.
-      kill -KILL "$ks_pid" 2>/dev/null || true
-      status=75
-    else
+      sh -c 'printf "%s\n" "$1" > "$2/observer.status"' sh "$1" "$native_dir"
+  }
+  start_observer() {
+    observer_status running
+    KEYSTONE_NATIVE_WATCHDOG_HISTORY="$KEYSTONE_STATE_DIR" \
+      setpriv --reuid=keystone --regid=keystone --init-groups -- \
+      python3 -m keystone.native_watchdog_process "$ks_pid" "$native_dir" &
+    watch_pid=$!
+  }
+  observer_failures=0
+  start_observer
+  while :; do
+    status=0
+    wait -n -p finished_pid "$db_pid" "$ks_pid" "$watch_pid" || status=$?
+    if [ "${finished_pid:-}" != "$watch_pid" ]; then
+      break
+    fi
+    watch_pid=
+    if ! kill -0 "$ks_pid" 2>/dev/null; then
       status=0
       wait "$ks_pid" || status=$?
+      break
     fi
-  fi
+    if [ "$status" = 75 ]; then
+      # Only a confirmed native deadline may terminate the application.
+      # Never trust a PID from the application-writable deadline file.
+      kill -KILL "$ks_pid" 2>/dev/null || true
+      status=75
+      break
+    fi
+    observer_failures=$((observer_failures + 1))
+    if (( observer_failures >= 3 )); then
+      observer_status degraded
+      echo "Native watchdog observer degraded; application remains running." >&2
+      status=0
+      wait -n "$db_pid" "$ks_pid" || status=$?
+      break
+    fi
+    observer_status restarting
+    sleep "$observer_failures"
+    if ! kill -0 "$ks_pid" 2>/dev/null; then
+      status=0
+      wait "$ks_pid" || status=$?
+      break
+    fi
+    if ! kill -0 "$db_pid" 2>/dev/null; then
+      status=0
+      wait "$db_pid" || status=$?
+      break
+    fi
+    start_observer
+  done
 else
   wait -n "$db_pid" "$ks_pid" || status=$?
 fi

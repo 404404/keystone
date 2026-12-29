@@ -254,7 +254,7 @@ esac
         "pg_ctl": 'kill "$(cat "$PGDATA/test.pid")"; rm "$PGDATA/test.pid"',
         "python3": """if [ "$1" = "-m" ] && [ "$2" = "keystone.native_watchdog_process" ]; then
     sleep 0.1
-    exit 75
+    exit "${TEST_WATCH_EXIT:-75}"
 fi
 if [ "$*" = "-I -" ]; then
     exec "$TEST_PYTHON" -I -c '
@@ -287,6 +287,7 @@ exec "$TEST_PYTHON" "$@"
         "keystone": """test "$1" = run || exit 1
 if [ -n "${TEST_KEYSTONE_EXIT:-}" ]; then exit "$TEST_KEYSTONE_EXIT"; fi
 if [ -n "${TEST_KEYSTONE_WAIT:-}" ]; then exec sleep 15; fi
+if [ -n "${TEST_KEYSTONE_DELAY:-}" ]; then sleep "$TEST_KEYSTONE_DELAY"; exit 0; fi
 if [ -n "${KEYSTONE_POSTGRES_HOST:-}" ]; then
     test "$PGPASSWORD" = "$TEST_PG_PASSWORD" || exit 1
     test -z "${KEYSTONE_POSTGRES_PASSWORD+x}" || exit 1
@@ -787,5 +788,19 @@ def test_aio_external_watchdog_kills_only_app_then_stops_database(aio_run, tmp_p
     run, config_path = aio_run
     result = run(KEYSTONE_NATIVE_WATCHDOG_EXTERNAL="1", TEST_KEYSTONE_WAIT="1", TMPDIR=str(tmp_path))
     assert result.returncode == 75
+    assert not (config_path.with_name("postgres") / "test.pid").exists()
+    assert not list(tmp_path.glob("keystone-native.*"))
+
+
+def test_aio_observer_failure_does_not_kill_healthy_application(aio_run, tmp_path):
+    run, config_path = aio_run
+    result = run(
+        KEYSTONE_NATIVE_WATCHDOG_EXTERNAL="1",
+        TEST_WATCH_EXIT="76",
+        TEST_KEYSTONE_DELAY="4",
+        TMPDIR=str(tmp_path),
+    )
+    assert result.returncode == 0
+    assert "Native watchdog observer degraded" in result.stderr
     assert not (config_path.with_name("postgres") / "test.pid").exists()
     assert not list(tmp_path.glob("keystone-native.*"))
