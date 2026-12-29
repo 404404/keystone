@@ -108,7 +108,12 @@ m = NativeCallMonitor(lambda *_: None, autostart=False, grace=0,
 with m.track("detector", "gpu_inference", 0.05):
     ctypes.PyDLL(None).sleep(20)
 """
-    env = {**os.environ, "KEYSTONE_NATIVE_WATCHDOG_DIR": str(tmp_path)}
+    history = tmp_path / "history"
+    env = {
+        **os.environ,
+        "KEYSTONE_NATIVE_WATCHDOG_DIR": str(tmp_path),
+        "KEYSTONE_NATIVE_WATCHDOG_HISTORY": str(history),
+    }
     child = subprocess.Popen(
         [sys.executable, "-c", code], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
@@ -126,6 +131,9 @@ with m.track("detector", "gpu_inference", 0.05):
             timeout=8,
         )
         assert observer.returncode == 75
+        import json
+
+        assert len(json.loads((history / "gpu-device-loss.json").read_text())["restarts"]) == 1
         assert child.poll() is None
     finally:
         child.kill()
@@ -153,3 +161,13 @@ def test_consumer_stall_requires_live_reader_and_sustained_no_progress():
     assert not consumer_stall_due(**{**values, "reader_frames": 0})
     assert not consumer_stall_due(**{**values, "last_completed": 100})
     assert not consumer_stall_due(**{**values, "started": 0})
+
+
+def test_native_restart_history_coalesces_only_the_same_hang(tmp_path):
+    from keystone.gpu_restart_history import record_gpu_restart
+
+    path = tmp_path / "gpu-device-loss.json"
+    assert len(record_gpu_restart(path, native=True)) == 1
+    assert len(record_gpu_restart(path, native=True)) == 1
+    assert len(record_gpu_restart(path)) == 2
+    assert path.stat().st_mode & 0o077 == 0

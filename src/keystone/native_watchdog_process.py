@@ -10,6 +10,8 @@ import sys
 import time
 from pathlib import Path
 
+from .gpu_restart_history import record_gpu_restart
+
 GPU_LOSS_EXIT_CODE = 75
 
 
@@ -59,7 +61,16 @@ def main() -> int:
     try:
         if len(sys.argv) != 3:
             return GPU_LOSS_EXIT_CODE
-        return observe(int(sys.argv[1]), Path(sys.argv[2]))
+        code = observe(int(sys.argv[1]), Path(sys.argv[2]))
+        if code == GPU_LOSS_EXIT_CODE:
+            history = os.environ.get("KEYSTONE_NATIVE_WATCHDOG_HISTORY")
+            if history:
+                try:
+                    record_gpu_restart(Path(history) / "gpu-device-loss.json", limit=1024, native=True)
+                except (OSError, ValueError, TypeError, ImportError):
+                    # Never print a path or raw exception from the observer.
+                    pass
+        return code
     except (OSError, ValueError):
         return GPU_LOSS_EXIT_CODE
 

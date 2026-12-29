@@ -224,7 +224,8 @@ ks_pid=$!
 
 status=0
 if [ -n "$native_dir" ]; then
-  setpriv --reuid=keystone --regid=keystone --init-groups -- \
+  KEYSTONE_NATIVE_WATCHDOG_HISTORY="$KEYSTONE_STATE_DIR" \
+    setpriv --reuid=keystone --regid=keystone --init-groups -- \
     python3 -m keystone.native_watchdog_process "$ks_pid" "$native_dir" &
   watch_pid=$!
   wait -n -p finished_pid "$db_pid" "$ks_pid" "$watch_pid" || status=$?

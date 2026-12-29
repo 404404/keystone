@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from keystone_perception.onnx_models import _cpu_isa, _probe_run
 
+from .gpu_restart_history import record_gpu_restart
 from .hw_probe import probe_vaapi_device as probe_vaapi_device
 from .hw_probe import probe_videotoolbox as probe_videotoolbox
 from .native_watchdog import NativeCallMonitor
@@ -950,18 +951,15 @@ class GpuWatchdog:
         cutoff = _now_ms() - self.window_minutes * 60_000
         return sorted(t for t in restarts if t >= cutoff)
 
-    def _record_restart(self) -> None:
+    def _record_restart(self, *, native: bool = False) -> None:
         if self.state_path is None:
             return
-        history = sorted([*self._read_history(), _now_ms()])[-max(20, self.max_restarts) :]
-        self.restart_history = history
         try:
-            self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.state_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"restarts": history}), encoding="utf-8")
-            os.replace(tmp, self.state_path)
-        except OSError as exc:
-            LOG.warning("Could not record GPU restart in %s: %s", self.state_path, exc)
+            self.restart_history = record_gpu_restart(
+                self.state_path, limit=self.max_restarts, native=native,
+            )
+        except (OSError, ValueError, TypeError, ImportError) as exc:
+            LOG.warning("Could not record GPU restart history (%s)", type(exc).__name__)
 
     def report_success(self) -> None:
         """A GPU run succeeded, so the context is alive: earlier errors were not a loss."""
@@ -1012,7 +1010,9 @@ class GpuWatchdog:
         if not self.enabled:
             LOG.critical("acceleration.restart_on_gpu_loss is off; staying up with the GPU unusable.")
             return
-        self._record_restart()
+        self._record_restart(native=error in {
+            "gpu_inference", "gpu_initialization", "cpu_fallback_initialization", "cpu_fallback_inference",
+        })
         if handler is None:
             LOG.critical("No restart handler installed (not running as the daemon); not exiting.")
             return
