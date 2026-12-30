@@ -1105,6 +1105,62 @@ async def test_person_thumbnail_tag_respects_explicit_empty_scene(worker, subjec
     assert thumbnail["imgEmbed"] == VECTOR
 
 
+@pytest.mark.parametrize(
+    ("description", "subjects", "expected_present", "expected_absent"),
+    [
+        (
+            "No vehicle or person visible in backyard patio area.",
+            [],
+            {"backyard", "area"},
+            {"person", "vehicle", "animal", "package"},
+        ),
+        (
+            "Person on deck moves slightly; no vehicle.",
+            ["person"],
+            {"person", "deck"},
+            {"vehicle"},
+        ),
+    ],
+)
+async def test_absent_subjects_excluded_from_negated_caption_tags(
+    worker, description, subjects, expected_present, expected_absent
+):
+    worker.vision.describe.return_value = VisionResult(description=description, subjects=subjects)
+    await execute(worker, "recognizeKeyFrames", {
+        "ramType": "video", "reqUrl": "/export", "resUrl": "/result", "camera": "cam",
+        "event": "evt-neg", "start": 1000, "end": 5000, "keyMoments": [3000],
+        "thumbnailMeta": [{"ts": 3000, "roi": {
+            "trackerId": 1, "coord": [600, 146, 68, 198], "objectType": "person",
+        }}],
+    })
+    payload = worker._post_ram_callback.await_args.args[1]
+    scene_tags = {t["tag"] for t in payload["keyMomentsTags"][0]["tags"]}
+    thumb_tags = {t["tag"] for t in payload["thumbnailTags"][0]["tags"]}
+    assert expected_present <= scene_tags
+    assert not (expected_absent & scene_tags)
+    assert not (expected_absent & thumb_tags)
+
+
+async def test_empty_caption_preserves_out_of_window_thumbnail_class_tag(worker, long_recognize_event):
+    worker.config.vision.max_frames = 1
+    body = long_recognize_event
+    body["thumbnailMeta"] = [
+        object_meta(1, EXPORT_START + 3500, "person"),
+        object_meta(2, EXPORT_START + 25_000, "vehicle"),
+    ]
+    worker.vision.describe.return_value = VisionResult(
+        description="No vehicle or person visible in driveway.",
+        subjects=[],
+    )
+    await execute(worker, "recognizeKeyFrames", body)
+    tags_by_id = {
+        t["trackerID"]: {tag["tag"] for tag in t["tags"]}
+        for t in worker._post_ram_callback.await_args.args[1]["thumbnailTags"]
+    }
+    assert "person" not in tags_by_id[1]
+    assert tags_by_id[2] == {"vehicle"}
+
+
 async def test_tiny_animal_crop_skips_clip_wildlife_classification(worker):
     worker.wildlife.classify = AsyncMock(
         return_value=WildlifeResult("bobcat", 0.29, True, ("animal",))
