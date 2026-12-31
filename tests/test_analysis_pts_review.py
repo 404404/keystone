@@ -33,6 +33,7 @@ async def test_review_skipped_pts_with_live_reader(tmp_path, monkeypatch, fps, s
     cam.relay = SimpleNamespace(stream_established=True, restarts=1)
     local = SimpleNamespace(
         closed=False, overflowed=False, source_ended=True, camera_clock=None,
+        initialized=True, live=True,
         feed=AsyncMock(), close=Mock(), frame_timing=lambda *_: None,
         frame_wall_ms=lambda pts: 100_000 + pts - stamps[0],
     )
@@ -120,6 +121,7 @@ async def test_slow_analysis_keeps_event_and_recording_epoch(tmp_path, monkeypat
     cam.relay = SimpleNamespace(stream_established=True, restarts=1)
     local = SimpleNamespace(
         closed=False, overflowed=False, source_ended=True, camera_clock=None,
+        initialized=True, live=True,
         feed=AsyncMock(), close=Mock(), frame_timing=lambda *_: None,
         frame_wall_ms=lambda pts: 100_000 + pts,
     )
