@@ -1593,6 +1593,11 @@ class FlvStreamRelay:
     def _record_video_timestamp(self, ts_ms: int, now_mono: float) -> None:
         stamps = self._video_timestamps
         if stamps:
+            if ts_ms == stamps[-1]:
+                # A repeated PTS is neither a new media generation nor a fresh video
+                # clock anchor. Keep the previous anchor so an expired stream cannot
+                # regain freshness merely by resending the same timestamp.
+                return
             elapsed_ms = (now_mono - self._last_video_timestamp_mono) * 1000
             interval = (stamps[-1] - stamps[0]) / (len(stamps) - 1) if len(stamps) > 1 else 0
             gap = ts_ms - stamps[-1]

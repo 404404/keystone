@@ -2,8 +2,10 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import test_aiport_flv_timing
+from test_aiport import _analyzer_camera
 from test_aiport_flv_timing import (
     _AUDIO,
     _AVC_SEQUENCE,
@@ -104,3 +106,44 @@ def test_consistent_slow_video_cadence_is_learned(monkeypatch):
         now[0] += 4
     assert relay.observed_video_fps == .25
     assert len(relay._video_timestamps) >= 2
+
+
+
+def _expired_anchor_relay():
+    """Real relay clock code backed by an expired monotonic anchor."""
+    import time
+
+    relay = make_relay()
+    relay._stream_established = True
+    relay.last_video_wall_clock_ms = 100_000
+    relay.last_video_stream_clock_ms = 100_000
+    relay._video_timestamps.extend([0, 1000])
+    relay._last_video_timestamp_mono = time.monotonic() - 30.0
+    return relay
+
+
+async def test_expired_recording_anchor_blocks_analysis_events(monkeypatch, tmp_path):
+    """An expired recording video anchor cannot emit an independent analysis event."""
+    from keystone import aiport
+
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.analysis_stream = "substream"
+    cam.analysis_dimensions = (640, 360)
+    relay = _expired_anchor_relay()
+    cam.relay = relay
+    cam.analysis_relay = SimpleNamespace(
+        stream_established=True, restarts=1, media_generation=0,
+        observed_video_fps=2, video_dimensions=(640, 360),
+        current_video_clocks=lambda: (100_000, 100_000),
+        subscribe_local=lambda: SimpleNamespace(closed=False, overflowed=False),
+    )
+    emit = AsyncMock()
+    monkeypatch.setattr(svc, "_emit_smart_event", emit)
+
+    async def sleep_once(_delay):
+        svc._cameras.clear()
+
+    monkeypatch.setattr(aiport.asyncio, "sleep", sleep_once)
+    await svc._analyze_camera_loop(cam)
+    emit.assert_not_awaited()
+    assert relay.fresh_video_clocks() is None
