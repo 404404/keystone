@@ -62,8 +62,8 @@ async def test_review_skipped_pts_with_live_reader(tmp_path, monkeypatch, fps, s
         if len(visited) == 1:
             entered.set()
             await release.wait()
-            return []
-        return [Detection("person", .95, (100, 200, 200, 600), (.1, .2, .3, .8))]
+            return [], None
+        return [Detection("person", .95, (100, 200, 200, 600), (.1, .2, .3, .8))], None
 
     monkeypatch.setattr(svc, "_detect_objects", detect)
     proc = _analyzer_stream_process()
@@ -148,11 +148,11 @@ async def test_slow_analysis_keeps_event_and_recording_epoch(tmp_path, monkeypat
         calls.append(None)
         if len(calls) == 1:
             baseline.set()
-            return []
+            return [], None
         if len(calls) == 3:
             busy.set()
             await release.wait()
-        return [person]
+        return [person], None
 
     async def emit(_cam, event):
         if event["edgeType"] == "enter":

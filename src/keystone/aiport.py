@@ -4999,7 +4999,7 @@ class AiPortService:
         self, cam: PairedCameraState, frame: bytes, now_mono: float, animal_decisions: list[AnimalDecision],
         crops: MotionCrops | None = None,
         *, check_frame: Callable[[], None] | None = None,
-    ) -> tuple[list[Detection], list[BackgroundFixture] | None] | list[Detection]:
+    ) -> tuple[list[Detection], list[BackgroundFixture] | None]:
         cam.detector_frames += 1
         threshold = self._camera_confidence_threshold(cam.device_id)
         detect_with_fixtures = getattr(self.detector, "detect_with_fixtures", None)
@@ -5657,15 +5657,9 @@ class AiPortService:
                             last_forced_infer = now_mono
                             if not camera_idle and camera_motion is not True and not motion_clock_changed:
                                 with self._live_detection():
-                                    detection_result = await self._detect_objects(
+                                    dets, seed_fixtures = await self._detect_objects(
                                         cam, frame, now_mono, animal_decisions, **frame_checks
                                     )
-                                if isinstance(detection_result, tuple):
-                                    dets, seed_fixtures = detection_result
-                                else:
-                                    # Keep compatibility with older test doubles and detector shims
-                                    # that still return a list of detections.
-                                    dets, seed_fixtures = detection_result, None
                                 if check_frame:
                                     check_frame()
                                 cam.tracker.seed_baseline(dets, wall_ms=wall_ms, fixtures=seed_fixtures or ())
@@ -5782,13 +5776,9 @@ class AiPortService:
                                             zone_mask,
                                             quiet_ref or None,
                                         )
-                                detection_result = await self._detect_objects(
+                                dets, fixtures = await self._detect_objects(
                                     cam, frame, now_mono, animal_decisions, crops, **frame_checks
                                 )
-                                if isinstance(detection_result, tuple):
-                                    dets, fixtures = detection_result
-                                else:
-                                    dets, fixtures = detection_result, None
                                 if check_frame:
                                     check_frame()
                                 if (

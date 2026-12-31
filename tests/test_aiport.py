@@ -9225,7 +9225,7 @@ async def test_independent_analysis_records_lag_and_rejects_old_relay_frames(tmp
     clock = SimpleNamespace(frame_stats_args=lambda args: args, take_frame_pts=AsyncMock(side_effect=[9000, 9500]))
     monkeypatch.setattr(aiport, "CameraClock", lambda: clock)
     monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
-    monkeypatch.setattr(svc, "_detect_objects", AsyncMock(return_value=[]))
+    monkeypatch.setattr(svc, "_detect_objects", AsyncMock(return_value=([], None)))
     builder = Mock(wraps=aiport.build_analyzer_ffmpeg_args)
     monkeypatch.setattr(aiport, "build_analyzer_ffmpeg_args", builder)
     proc = _analyzer_stream_process()
@@ -9324,7 +9324,7 @@ async def test_independent_frame_revalidated_after_await(tmp_path, monkeypatch, 
     monkeypatch.setattr(aiport, "CameraClock", lambda: clock)
     monkeypatch.setattr(aiport, "AnalyzerSnapshotFrames", lambda: snapshots)
     monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
-    monkeypatch.setattr(svc, "_detect_objects", lambda *args, **kwargs: wait_at_boundary("detect", []))
+    monkeypatch.setattr(svc, "_detect_objects", lambda *args, **kwargs: wait_at_boundary("detect", ([], None)))
     seed = cam.tracker.seed_baseline = Mock(wraps=cam.tracker.seed_baseline)
     update = cam.tracker.update = Mock(wraps=cam.tracker.update)
     emit = AsyncMock()
@@ -9616,7 +9616,7 @@ async def test_independent_pts_discontinuity_releases_decoder(tmp_path, monkeypa
     monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
     monkeypatch.setattr(aiport, "CameraClock", lambda: clock)
     monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
-    detect = AsyncMock(return_value=[])
+    detect = AsyncMock(return_value=([], None))
     monkeypatch.setattr(svc, "_detect_objects", detect)
     monkeypatch.setattr(aiport, "terminate_process", AsyncMock(side_effect=lambda proc: svc._cameras.clear()))
 
@@ -9674,7 +9674,7 @@ async def test_committed_event_batch_finishes_before_stale_frame_is_discarded(tm
         box_has_motion=lambda *a: False, box_has_foreground=lambda *a: False,
     ))
     monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
-    monkeypatch.setattr(svc, "_detect_objects", AsyncMock(return_value=[]))
+    monkeypatch.setattr(svc, "_detect_objects", AsyncMock(return_value=([], None)))
     monkeypatch.setattr(cam.tracker, "seed_baseline", Mock())
     events = [{"edgeType": "enter"}, {"edgeType": "moving"}]
     monkeypatch.setattr(cam.tracker, "update", Mock(return_value=events))
